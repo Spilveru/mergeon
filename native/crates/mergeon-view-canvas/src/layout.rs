@@ -46,7 +46,7 @@ pub const HUB_CLEARANCE: f32 = 56.0;
 /// File satellite card dimensions.
 pub const SATELLITE_WIDTH: f32 = 236.0;
 pub const SATELLITE_HEIGHT: f32 = 54.0;
-pub const SATELLITE_GAP_Y: f32 = 12.0;
+pub const SATELLITE_GAP_Y: f32 = 14.0;
 pub const SATELLITE_COL_GAP_X: f32 = 22.0;
 pub const OVERFLOW_HEIGHT: f32 = 34.0;
 
@@ -60,7 +60,7 @@ pub const FILE_LIST_CARD_HEIGHT: f32 = 276.0;
 /// Linked worktree mini-hub card dimensions.
 pub const WORKTREE_BADGE_WIDTH: f32 = 204.0;
 pub const WORKTREE_BADGE_HEIGHT: f32 = 58.0;
-pub const WORKTREE_BADGE_GAP: f32 = 14.0;
+pub const WORKTREE_BADGE_GAP: f32 = 24.0;
 
 /// Default commit depth shown on the Live Canvas to keep graphs focused.
 pub const DEFAULT_CANVAS_DEPTH: usize = 25;
@@ -242,20 +242,27 @@ pub struct CanvasManualOffsets {
     pub commits: HashMap<String, (f32, f32)>,
     pub hub: (f32, f32),
     pub satellites: HashMap<String, (f32, f32)>,
+    pub file_list: (f32, f32),
+    pub worktrees: HashMap<String, (f32, f32)>,
 }
 
 impl CanvasManualOffsets {
     pub fn is_empty(&self) -> bool {
         self.commits.is_empty()
             && self.satellites.is_empty()
+            && self.worktrees.is_empty()
             && self.hub.0.abs() < 0.01
             && self.hub.1.abs() < 0.01
+            && self.file_list.0.abs() < 0.01
+            && self.file_list.1.abs() < 0.01
     }
 
     pub fn clear(&mut self) {
         self.commits.clear();
         self.hub = (0.0, 0.0);
         self.satellites.clear();
+        self.file_list = (0.0, 0.0);
+        self.worktrees.clear();
     }
 
     pub fn translate_commit(&mut self, full_hash: &str, dx: f32, dy: f32) {
@@ -277,6 +284,17 @@ impl CanvasManualOffsets {
             .satellites
             .entry(path.to_string())
             .or_insert((0.0, 0.0));
+        entry.0 += dx;
+        entry.1 += dy;
+    }
+
+    pub fn translate_file_list(&mut self, dx: f32, dy: f32) {
+        self.file_list.0 += dx;
+        self.file_list.1 += dy;
+    }
+
+    pub fn translate_worktree(&mut self, path: &str, dx: f32, dy: f32) {
+        let entry = self.worktrees.entry(path.to_string()).or_insert((0.0, 0.0));
         entry.0 += dx;
         entry.1 += dy;
     }
@@ -785,6 +803,7 @@ impl CanvasScene {
                 &working_hub,
                 base_commit_bounds,
                 orientation,
+                offsets,
             )
         } else {
             Vec::new()
@@ -1257,7 +1276,7 @@ fn layout_working_hub(
                 .max(base_head_pos.0 + 216.0);
             let hub_y = base_head_pos.1;
             let rect = CanvasRect::new(safe_hub_x, hub_y - HUB_HEIGHT * 0.5, HUB_WIDTH, HUB_HEIGHT);
-            (rect, rect.right() + 58.0, hub_y - sat_block_height * 0.5)
+            (rect, rect.right() + 66.0, hub_y - sat_block_height * 0.5)
         }
         CanvasOrientation::Vertical => {
             // All commits flow downward (`y >= commit_bounds.y`). Reserve an open
@@ -1277,7 +1296,7 @@ fn layout_working_hub(
             );
             (
                 rect,
-                rect.right() + 56.0,
+                rect.right() + 66.0,
                 cluster_center_y - sat_block_height * 0.5,
             )
         }
@@ -1331,9 +1350,10 @@ fn layout_working_hub(
     };
 
     let (file_list_rect, file_list_hub_exit, file_list_anchor) = if use_scrollable_list {
+        let (fl_dx, fl_dy) = offsets.file_list;
         let rect = CanvasRect::new(
-            sat_origin_x_base + hub_dx,
-            sat_start_y_base + hub_dy,
+            sat_origin_x_base + hub_dx + fl_dx,
+            sat_start_y_base + hub_dy + fl_dy,
             FILE_LIST_CARD_WIDTH,
             FILE_LIST_CARD_HEIGHT,
         );
@@ -1785,6 +1805,7 @@ fn layout_linked_worktrees(
     working_hub: &WorkingHubLayout,
     base_commit_bounds: Option<CanvasRect>,
     orientation: CanvasOrientation,
+    offsets: &CanvasManualOffsets,
 ) -> Vec<WorktreeBadgeNode> {
     let mut matched: Vec<(&ObservedWorktree, &CommitCardNode)> = Vec::new();
     for wt in worktrees {
@@ -1843,11 +1864,26 @@ fn layout_linked_worktrees(
                 let desired_y = commit.node_pos.1 - WORKTREE_BADGE_HEIGHT * 0.5;
                 let y = desired_y.max(next_min_y);
                 next_min_y = y + WORKTREE_BADGE_HEIGHT + WORKTREE_BADGE_GAP;
-                let rect = CanvasRect::new(badge_x, y, WORKTREE_BADGE_WIDTH, WORKTREE_BADGE_HEIGHT);
+                let (wt_dx, wt_dy) = offsets
+                    .worktrees
+                    .get(&wt.path)
+                    .copied()
+                    .unwrap_or((0.0, 0.0));
+                let rect = CanvasRect::new(
+                    badge_x + wt_dx,
+                    y + wt_dy,
+                    WORKTREE_BADGE_WIDTH,
+                    WORKTREE_BADGE_HEIGHT,
+                );
                 let start = commit.node_pos;
-                let end = (rect.right(), rect.center().1);
+                let end = if rect.center().0 <= start.0 {
+                    (rect.right(), rect.center().1)
+                } else {
+                    (rect.x, rect.center().1)
+                };
                 let dx = (start.0 - end.0).abs().max(36.0);
                 let handle = (dx * 0.45).min(120.0);
+                let dir = if end.0 <= start.0 { -1.0 } else { 1.0 };
                 badges.push(WorktreeBadgeNode {
                     name: wt.name.clone(),
                     path: wt.path.clone(),
@@ -1858,8 +1894,8 @@ fn layout_linked_worktrees(
                     deletions: wt.deletions,
                     rect,
                     wire_from_commit: (start, end),
-                    wire_ctrl1: (start.0 - handle, start.1),
-                    wire_ctrl2: (end.0 + handle, end.1),
+                    wire_ctrl1: (start.0 + dir * handle, start.1),
+                    wire_ctrl2: (end.0 - dir * handle, end.1),
                 });
             }
         }
@@ -1882,11 +1918,26 @@ fn layout_linked_worktrees(
             for (wt, commit) in matched {
                 let y = next_y;
                 next_y = y + WORKTREE_BADGE_HEIGHT + WORKTREE_BADGE_GAP;
-                let rect = CanvasRect::new(badge_x, y, WORKTREE_BADGE_WIDTH, WORKTREE_BADGE_HEIGHT);
+                let (wt_dx, wt_dy) = offsets
+                    .worktrees
+                    .get(&wt.path)
+                    .copied()
+                    .unwrap_or((0.0, 0.0));
+                let rect = CanvasRect::new(
+                    badge_x + wt_dx,
+                    y + wt_dy,
+                    WORKTREE_BADGE_WIDTH,
+                    WORKTREE_BADGE_HEIGHT,
+                );
                 let start = commit.node_pos;
-                let end = (rect.x, rect.center().1);
+                let end = if rect.center().0 >= start.0 {
+                    (rect.x, rect.center().1)
+                } else {
+                    (rect.right(), rect.center().1)
+                };
                 let dx = (end.0 - start.0).abs().max(40.0);
                 let handle = (dx * 0.45).min(180.0);
+                let dir = if end.0 >= start.0 { 1.0 } else { -1.0 };
                 badges.push(WorktreeBadgeNode {
                     name: wt.name.clone(),
                     path: wt.path.clone(),
@@ -1897,8 +1948,8 @@ fn layout_linked_worktrees(
                     deletions: wt.deletions,
                     rect,
                     wire_from_commit: (start, end),
-                    wire_ctrl1: (start.0 + handle, start.1),
-                    wire_ctrl2: (end.0 - handle, end.1),
+                    wire_ctrl1: (start.0 + dir * handle, start.1),
+                    wire_ctrl2: (end.0 - dir * handle, end.1),
                 });
             }
         }

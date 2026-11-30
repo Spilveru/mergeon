@@ -105,6 +105,191 @@ enum CanvasDragTarget {
     Commit(String),
     WorkingHub,
     Satellite(String),
+    FileList,
+    Worktree(String),
+}
+
+/// Zoom thresholds where Canvas cards transition to compact or folded forms so
+/// screen-space boxes never overlap even down to `MIN_ZOOM` (35%).
+const HUB_COMPACT_ZOOM_THRESHOLD: f32 = 0.78;
+const SATELLITE_COMPACT_ZOOM_THRESHOLD: f32 = 0.78;
+const SATELLITE_FOLD_ZOOM_THRESHOLD: f32 = 0.50;
+const FILE_LIST_FOLD_ZOOM_THRESHOLD: f32 = 0.56;
+const WORKTREE_COMPACT_ZOOM_THRESHOLD: f32 = 0.72;
+
+fn commit_screen_rect(
+    commit: &CommitCardNode,
+    camera: &Camera,
+    orientation: CanvasOrientation,
+    show_commit_details: bool,
+) -> CanvasRect {
+    match camera.zoom_tier() {
+        ZoomTier::Overview => {
+            let (nx, ny) = camera.world_to_screen(commit.node_pos);
+            let pill_max_w = match orientation {
+                CanvasOrientation::Horizontal => {
+                    (crate::layout::H_STEP_X * camera.zoom - 16.0).clamp(68.0, 148.0)
+                }
+                CanvasOrientation::Vertical => {
+                    (crate::layout::V_LANE_STEP_X * camera.zoom - 26.0).clamp(68.0, 148.0)
+                }
+            };
+            let pill_x = match orientation {
+                CanvasOrientation::Horizontal => nx - pill_max_w * 0.5,
+                CanvasOrientation::Vertical => nx + 14.0,
+            };
+            let pill_y = match orientation {
+                CanvasOrientation::Horizontal => ny + 10.0,
+                CanvasOrientation::Vertical => ny - 13.0,
+            };
+            CanvasRect::new(pill_x, pill_y, pill_max_w, 24.0)
+        }
+        ZoomTier::Standard | ZoomTier::Detail => {
+            let (sx, _) = camera.world_to_screen((commit.card_rect.x, commit.card_rect.y));
+            let (_, cy) = camera.world_to_screen(commit.card_rect.center());
+            let w = (commit.card_rect.width * camera.zoom).max(150.0);
+            let h = if show_commit_details {
+                (commit.card_rect.height * camera.zoom).max(88.0)
+            } else {
+                (commit.card_rect.height * camera.zoom).max(38.0)
+            };
+            CanvasRect::new(sx, cy - h * 0.5, w, h)
+        }
+    }
+}
+
+fn hub_screen_rect(
+    scene: &CanvasScene,
+    camera: &Camera,
+    orientation: CanvasOrientation,
+) -> CanvasRect {
+    let hub = scene.working_hub.hub_rect;
+    let (sx, _) = camera.world_to_screen((hub.x, hub.y));
+    let (_, cy) = camera.world_to_screen(hub.center());
+    let (_, bottom_y) = camera.world_to_screen((hub.x, hub.bottom()));
+    if camera.zoom < HUB_COMPACT_ZOOM_THRESHOLD {
+        let w = if scene.working_hub.is_clean() {
+            176.0
+        } else {
+            206.0
+        };
+        let h = 32.0;
+        let top = match orientation {
+            CanvasOrientation::Vertical => bottom_y - h,
+            CanvasOrientation::Horizontal => cy - h * 0.5,
+        };
+        CanvasRect::new(sx, top, w, h)
+    } else {
+        let w = (hub.width * camera.zoom).max(186.0);
+        let h = (hub.height * camera.zoom).max(84.0);
+        let top = match orientation {
+            CanvasOrientation::Vertical => bottom_y - h,
+            CanvasOrientation::Horizontal => cy - h * 0.5,
+        };
+        CanvasRect::new(sx, top, w, h)
+    }
+}
+
+fn satellite_screen_rect(
+    sat: &FileSatelliteNode,
+    hub_sr: CanvasRect,
+    camera: &Camera,
+    has_manual_offset: bool,
+) -> CanvasRect {
+    let (sx, _) = camera.world_to_screen((sat.rect.x, sat.rect.y));
+    let (_, cy) = camera.world_to_screen(sat.rect.center());
+    let (w, h) = if camera.zoom < SATELLITE_COMPACT_ZOOM_THRESHOLD {
+        ((sat.rect.width * camera.zoom).clamp(156.0, 200.0), 26.0)
+    } else {
+        (
+            (sat.rect.width * camera.zoom).max(176.0),
+            (sat.rect.height * camera.zoom).max(46.0),
+        )
+    };
+    let x = if has_manual_offset {
+        sx
+    } else {
+        sx.max(hub_sr.right() + 24.0)
+    };
+    CanvasRect::new(x, cy - h * 0.5, w, h)
+}
+
+fn folded_satellites_summary_screen_rect(hub_sr: CanvasRect) -> CanvasRect {
+    let h = 30.0;
+    CanvasRect::new(hub_sr.right() + 24.0, hub_sr.center().1 - h * 0.5, 176.0, h)
+}
+
+fn file_list_screen_rect(
+    world_rect: CanvasRect,
+    hub_sr: CanvasRect,
+    head_commit_sr: Option<CanvasRect>,
+    camera: &Camera,
+    orientation: CanvasOrientation,
+    has_manual_offset: bool,
+) -> CanvasRect {
+    let (sx, _) = camera.world_to_screen((world_rect.x, world_rect.y));
+    let (_, cy) = camera.world_to_screen(world_rect.center());
+    if camera.zoom < FILE_LIST_FOLD_ZOOM_THRESHOLD {
+        let w = 196.0;
+        let h = 32.0;
+        if has_manual_offset {
+            CanvasRect::new(sx, cy - h * 0.5, w, h)
+        } else {
+            CanvasRect::new(hub_sr.right() + 24.0, hub_sr.center().1 - h * 0.5, w, h)
+        }
+    } else {
+        let w = (world_rect.width * camera.zoom).clamp(220.0, 380.0);
+        let h = (world_rect.height * camera.zoom).clamp(160.0, 360.0);
+        let x = if has_manual_offset {
+            sx
+        } else {
+            sx.max(hub_sr.right() + 24.0)
+        };
+        let mut top = cy - h * 0.5;
+        if !has_manual_offset
+            && orientation == CanvasOrientation::Vertical
+            && let Some(head_sr) = head_commit_sr
+        {
+            top = top.min(head_sr.y - h - 18.0);
+        }
+        CanvasRect::new(x, top, w, h)
+    }
+}
+
+fn worktree_screen_rect(
+    wt: &WorktreeBadgeNode,
+    camera: &Camera,
+    orientation: CanvasOrientation,
+    has_manual_offset: bool,
+) -> CanvasRect {
+    let (sx, _) = camera.world_to_screen((wt.rect.x, wt.rect.y));
+    let (right_x, _) = camera.world_to_screen((wt.rect.right(), wt.rect.y));
+    let (_, cy) = camera.world_to_screen(wt.rect.center());
+    let (w, h) = if camera.zoom < WORKTREE_COMPACT_ZOOM_THRESHOLD {
+        (168.0, 24.0)
+    } else {
+        (
+            (wt.rect.width * camera.zoom).max(162.0),
+            (wt.rect.height * camera.zoom).max(50.0),
+        )
+    };
+    let x = if has_manual_offset {
+        sx
+    } else {
+        match orientation {
+            CanvasOrientation::Vertical => right_x - w,
+            CanvasOrientation::Horizontal => sx,
+        }
+    };
+    CanvasRect::new(x, cy - h * 0.5, w, h)
+}
+
+fn screen_connector_endpoints(from: CanvasRect, to: CanvasRect) -> ((f32, f32), (f32, f32)) {
+    if to.center().0 >= from.center().0 {
+        ((from.right(), from.center().1), (to.x, to.center().1))
+    } else {
+        ((from.x, from.center().1), (to.right(), to.center().1))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1125,6 +1310,8 @@ impl CanvasView {
         let palette = *cx.palette();
         let camera = self.camera;
         let scene = self.scene.clone();
+        let show_commit_details = self.filter.show_commit_details;
+        let manual_offsets = self.manual_offsets.clone();
         let viewport_cell = Rc::clone(&self.viewport_bounds);
         let highlighted = self.active_branch_highlight().cloned();
         let wire_phase = self.animator.wire_flow_phase(now);
@@ -1213,6 +1400,21 @@ impl CanvasView {
                                 CanvasDragTarget::Satellite(path) => {
                                     this.suppress_next_click = true;
                                     this.manual_offsets.translate_satellite(
+                                        &path,
+                                        dx / zoom,
+                                        dy / zoom,
+                                    );
+                                    this.rebuild_scene();
+                                }
+                                CanvasDragTarget::FileList => {
+                                    this.suppress_next_click = true;
+                                    this.manual_offsets
+                                        .translate_file_list(dx / zoom, dy / zoom);
+                                    this.rebuild_scene();
+                                }
+                                CanvasDragTarget::Worktree(path) => {
+                                    this.suppress_next_click = true;
+                                    this.manual_offsets.translate_worktree(
                                         &path,
                                         dx / zoom,
                                         dy / zoom,
@@ -1410,84 +1612,128 @@ impl CanvasView {
                         }
                     }
 
+                    let hub_sr = hub_screen_rect(&scene, &camera, scene.orientation);
+                    let head_commit_sr = scene
+                        .commits
+                        .iter()
+                        .find(|c| c.is_head)
+                        .or_else(|| scene.commits.first())
+                        .map(|c| {
+                            commit_screen_rect(c, &camera, scene.orientation, show_commit_details)
+                        });
+                    let screen_pt = |(x, y): (f32, f32)| {
+                        point(bounds.origin.x + px(x), bounds.origin.y + px(y))
+                    };
+
                     // 4. Hub -> File Satellite delicate curved connectors & glow halos
-                    for (idx, sat) in scene.working_hub.satellites.iter().enumerate() {
-                        if !sat.rect.expanded(120.0).intersects(&world_viewport)
-                            && !scene
-                                .working_hub
-                                .hub_rect
-                                .expanded(120.0)
-                                .intersects(&world_viewport)
-                        {
-                            continue;
-                        }
-                        let hub_out = to_screen(sat.hub_exit);
-                        let anchor = to_screen(sat.anchor);
-                        let raw_dx = f32::from(anchor.x - hub_out.x);
-                        let dir = if raw_dx >= 0.0 { 1.0 } else { -1.0 };
-                        let dx = raw_dx.abs().max(28.0);
-                        let c1 = point(hub_out.x + px(dir * dx * 0.48), hub_out.y);
-                        let c2 = point(anchor.x - px(dir * dx * 0.42), anchor.y);
-
-                        let (conn_color, conn_width) = match sat_glows[idx] {
-                            Some((kind, intensity)) => {
-                                let glow_col = delta_kind_color(kind, &palette);
-                                (
-                                    with_alpha(glow_col, 0.35 + 0.55 * intensity),
-                                    (1.5 + 1.4 * intensity) * camera.zoom,
-                                )
-                            }
-                            None => (
-                                with_alpha(palette.border_control, 0.42),
-                                (1.25 * camera.zoom).clamp(0.9, 2.0),
-                            ),
-                        };
-
-                        let mut path = PathBuilder::stroke(px(conn_width.clamp(1.0, 3.2)));
+                    if !scene.working_hub.satellites.is_empty()
+                        && camera.zoom < SATELLITE_FOLD_ZOOM_THRESHOLD
+                    {
+                        let summary_sr = folded_satellites_summary_screen_rect(hub_sr);
+                        let (exit_s, anchor_s) = screen_connector_endpoints(hub_sr, summary_sr);
+                        let hub_out = screen_pt(exit_s);
+                        let anchor = screen_pt(anchor_s);
+                        let dx = f32::from(anchor.x - hub_out.x).abs().max(24.0);
+                        let c1 = point(hub_out.x + px(dx * 0.45), hub_out.y);
+                        let c2 = point(anchor.x - px(dx * 0.42), anchor.y);
+                        let mut path = PathBuilder::stroke(px(1.3));
                         path.move_to(hub_out);
                         path.cubic_bezier_to(anchor, c1, c2);
                         if let Ok(built) = path.build() {
-                            window.paint_path(built, conn_color);
+                            window.paint_path(built, with_alpha(palette.primary, 0.48));
                         }
+                    } else {
+                        for (idx, sat) in scene.working_hub.satellites.iter().enumerate() {
+                            if !sat.rect.expanded(120.0).intersects(&world_viewport)
+                                && !scene
+                                    .working_hub
+                                    .hub_rect
+                                    .expanded(120.0)
+                                    .intersects(&world_viewport)
+                            {
+                                continue;
+                            }
+                            let sat_has_offset = manual_offsets.satellites.contains_key(&sat.path);
+                            let sat_sr =
+                                satellite_screen_rect(sat, hub_sr, &camera, sat_has_offset);
+                            let (exit_s, anchor_s) = screen_connector_endpoints(hub_sr, sat_sr);
+                            let hub_out = screen_pt(exit_s);
+                            let anchor = screen_pt(anchor_s);
+                            let raw_dx = f32::from(anchor.x - hub_out.x);
+                            let dir = if raw_dx >= 0.0 { 1.0 } else { -1.0 };
+                            let dx = raw_dx.abs().max(24.0);
+                            let c1 = point(hub_out.x + px(dir * dx * 0.48), hub_out.y);
+                            let c2 = point(anchor.x - px(dir * dx * 0.42), anchor.y);
 
-                        // Soft glowing aura behind recently modified satellite cards
-                        if let Some((kind, intensity)) = sat_glows[idx] {
-                            let glow_col = delta_kind_color(kind, &palette);
-                            let tl = to_screen((sat.rect.x, sat.rect.y));
-                            let pad = (6.0 + 8.0 * intensity) * camera.zoom;
-                            let sw = sat.rect.width * camera.zoom;
-                            let sh = sat.rect.height * camera.zoom;
-                            window.paint_quad(quad(
-                                Bounds::new(
-                                    point(tl.x - px(pad), tl.y - px(pad)),
-                                    size(px(sw + pad * 2.0), px(sh + pad * 2.0)),
+                            let (conn_color, conn_width) = match sat_glows[idx] {
+                                Some((kind, intensity)) => {
+                                    let glow_col = delta_kind_color(kind, &palette);
+                                    (
+                                        with_alpha(glow_col, 0.35 + 0.55 * intensity),
+                                        (1.5 + 1.4 * intensity) * camera.zoom,
+                                    )
+                                }
+                                None => (
+                                    with_alpha(palette.border_control, 0.42),
+                                    (1.25 * camera.zoom).clamp(0.9, 2.0),
                                 ),
-                                px((10.0 * camera.zoom).clamp(4.0, 14.0)),
-                                with_alpha(glow_col, 0.16 * intensity),
-                                px(1.5),
-                                with_alpha(glow_col, 0.42 * intensity),
-                                BorderStyle::Solid,
-                            ));
+                            };
+
+                            let mut path = PathBuilder::stroke(px(conn_width.clamp(1.0, 3.2)));
+                            path.move_to(hub_out);
+                            path.cubic_bezier_to(anchor, c1, c2);
+                            if let Ok(built) = path.build() {
+                                window.paint_path(built, conn_color);
+                            }
+
+                            // Soft glowing aura behind recently modified satellite cards
+                            if let Some((kind, intensity)) = sat_glows[idx] {
+                                let glow_col = delta_kind_color(kind, &palette);
+                                let tl = screen_pt((sat_sr.x, sat_sr.y));
+                                let pad = (6.0 + 8.0 * intensity) * camera.zoom;
+                                window.paint_quad(quad(
+                                    Bounds::new(
+                                        point(tl.x - px(pad), tl.y - px(pad)),
+                                        size(
+                                            px(sat_sr.width + pad * 2.0),
+                                            px(sat_sr.height + pad * 2.0),
+                                        ),
+                                    ),
+                                    px((10.0 * camera.zoom).clamp(4.0, 14.0)),
+                                    with_alpha(glow_col, 0.16 * intensity),
+                                    px(1.5),
+                                    with_alpha(glow_col, 0.42 * intensity),
+                                    BorderStyle::Solid,
+                                ));
+                            }
                         }
                     }
 
                     // 4a. Hub -> Scrollable Changed Files card connector (when 6+ files)
-                    if let (Some(list_rect), Some(hub_exit_w), Some(anchor_w)) = (
-                        scene.working_hub.file_list_rect,
-                        scene.working_hub.file_list_hub_exit,
-                        scene.working_hub.file_list_anchor,
-                    ) && (list_rect.expanded(120.0).intersects(&world_viewport)
-                        || scene
-                            .working_hub
-                            .hub_rect
-                            .expanded(120.0)
-                            .intersects(&world_viewport))
+                    if let Some(list_rect) = scene.working_hub.file_list_rect
+                        && (list_rect.expanded(120.0).intersects(&world_viewport)
+                            || scene
+                                .working_hub
+                                .hub_rect
+                                .expanded(120.0)
+                                .intersects(&world_viewport))
                     {
-                        let hub_out = to_screen(hub_exit_w);
-                        let anchor = to_screen(anchor_w);
+                        let has_fl_offset = manual_offsets.file_list.0.abs() >= 0.01
+                            || manual_offsets.file_list.1.abs() >= 0.01;
+                        let list_sr = file_list_screen_rect(
+                            list_rect,
+                            hub_sr,
+                            head_commit_sr,
+                            &camera,
+                            scene.orientation,
+                            has_fl_offset,
+                        );
+                        let (exit_s, anchor_s) = screen_connector_endpoints(hub_sr, list_sr);
+                        let hub_out = screen_pt(exit_s);
+                        let anchor = screen_pt(anchor_s);
                         let raw_dx = f32::from(anchor.x - hub_out.x);
                         let dir = if raw_dx >= 0.0 { 1.0 } else { -1.0 };
-                        let dx = raw_dx.abs().max(28.0);
+                        let dx = raw_dx.abs().max(24.0);
                         let c1 = point(hub_out.x + px(dir * dx * 0.48), hub_out.y);
                         let c2 = point(anchor.x - px(dir * dx * 0.42), anchor.y);
                         let mut path = PathBuilder::stroke(px((1.6 * camera.zoom).clamp(1.0, 2.4)));
@@ -1503,10 +1749,22 @@ impl CanvasView {
                         if !wt.rect.expanded(120.0).intersects(&world_viewport) {
                             continue;
                         }
+                        let wt_has_offset = manual_offsets.worktrees.contains_key(&wt.path);
+                        let wt_sr =
+                            worktree_screen_rect(wt, &camera, scene.orientation, wt_has_offset);
                         let wt_start = to_screen(wt.wire_from_commit.0);
-                        let wt_end = to_screen(wt.wire_from_commit.1);
-                        let wt_c1 = to_screen(wt.wire_ctrl1);
-                        let wt_c2 = to_screen(wt.wire_ctrl2);
+                        let wt_start_x = f32::from(wt_start.x - bounds.origin.x);
+                        let end_s = if wt_sr.center().0 <= wt_start_x {
+                            (wt_sr.right(), wt_sr.center().1)
+                        } else {
+                            (wt_sr.x, wt_sr.center().1)
+                        };
+                        let wt_end = screen_pt(end_s);
+                        let raw_dx = f32::from(wt_end.x - wt_start.x);
+                        let dir = if raw_dx >= 0.0 { 1.0 } else { -1.0 };
+                        let handle = (raw_dx.abs().max(28.0) * 0.45).min(150.0);
+                        let wt_c1 = point(wt_start.x + px(dir * handle), wt_start.y);
+                        let wt_c2 = point(wt_end.x - px(dir * handle), wt_end.y);
                         let wt_color: Hsla = if wt.is_clean() {
                             with_alpha(palette.info, 0.55)
                         } else {
@@ -1674,7 +1932,23 @@ impl CanvasView {
             elements.push(self.render_commit_card(commit, tier, cx));
         }
 
-        // Live Working Tree Hub
+        let hub_sr = hub_screen_rect(&self.scene, &self.camera, self.orientation);
+        let head_commit_sr = self
+            .scene
+            .commits
+            .iter()
+            .find(|c| c.is_head)
+            .or_else(|| self.scene.commits.first())
+            .map(|c| {
+                commit_screen_rect(
+                    c,
+                    &self.camera,
+                    self.orientation,
+                    self.filter.show_commit_details,
+                )
+            });
+
+        // Live Working Changes Hub
         if self
             .scene
             .working_hub
@@ -1682,17 +1956,31 @@ impl CanvasView {
             .expanded(120.0)
             .intersects(&viewport)
         {
-            elements.push(self.render_working_hub_card(now, cx));
+            elements.push(self.render_working_hub_card(hub_sr, now, cx));
         }
 
-        // Animated File Satellites + Floating Delta Pills
-        for sat in &self.scene.working_hub.satellites {
-            if !sat.rect.expanded(80.0).intersects(&viewport) {
-                continue;
-            }
-            elements.push(self.render_satellite_card(sat, now, cx));
-            for floater in self.animator.floating_deltas_for(&sat.path, now) {
-                elements.push(self.render_floating_delta(sat, floater, now, cx));
+        // Animated File Satellites + Floating Delta Pills (auto-fold to a clean
+        // summary pill below 50% zoom so stacked satellites never overlap)
+        if !self.scene.working_hub.satellites.is_empty()
+            && self.camera.zoom < SATELLITE_FOLD_ZOOM_THRESHOLD
+        {
+            let summary_sr = folded_satellites_summary_screen_rect(hub_sr);
+            elements.push(self.render_folded_satellites_pill(
+                summary_sr,
+                self.scene.working_hub.total_files,
+                cx,
+            ));
+        } else {
+            for sat in &self.scene.working_hub.satellites {
+                if !sat.rect.expanded(80.0).intersects(&viewport) {
+                    continue;
+                }
+                let sat_has_offset = self.manual_offsets.satellites.contains_key(&sat.path);
+                let sat_sr = satellite_screen_rect(sat, hub_sr, &self.camera, sat_has_offset);
+                elements.push(self.render_satellite_card(sat, sat_sr, now, cx));
+                for floater in self.animator.floating_deltas_for(&sat.path, now) {
+                    elements.push(self.render_floating_delta(sat, floater, now, cx));
+                }
             }
         }
 
@@ -1700,11 +1988,22 @@ impl CanvasView {
         if let Some(rect) = self.scene.working_hub.file_list_rect
             && rect.expanded(80.0).intersects(&viewport)
         {
-            elements.push(self.render_working_file_list_card(rect, now, cx));
+            let has_fl_offset = self.manual_offsets.file_list.0.abs() >= 0.01
+                || self.manual_offsets.file_list.1.abs() >= 0.01;
+            let list_sr = file_list_screen_rect(
+                rect,
+                hub_sr,
+                head_commit_sr,
+                &self.camera,
+                self.orientation,
+                has_fl_offset,
+            );
+            elements.push(self.render_working_file_list_card(list_sr, now, cx));
         }
 
         // Overflow pill (+N more files)
         if self.scene.working_hub.overflow_count > 0
+            && self.camera.zoom >= SATELLITE_FOLD_ZOOM_THRESHOLD
             && let Some(rect) = self.scene.working_hub.overflow_rect
             && rect.expanded(80.0).intersects(&viewport)
         {
@@ -1720,25 +2019,166 @@ impl CanvasView {
             if !wt.rect.expanded(80.0).intersects(&viewport) {
                 continue;
             }
-            elements.push(self.render_worktree_badge_card(wt, cx));
+            let wt_has_offset = self.manual_offsets.worktrees.contains_key(&wt.path);
+            let wt_sr = worktree_screen_rect(wt, &self.camera, self.orientation, wt_has_offset);
+            elements.push(self.render_worktree_badge_card(wt, wt_sr, cx));
         }
 
         elements
     }
 
+    fn render_folded_satellites_pill(
+        &self,
+        sr: CanvasRect,
+        total_files: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = *cx.palette();
+        let label = if total_files == 1 {
+            "1 changed file".to_string()
+        } else {
+            format!("{total_files} changed files")
+        };
+        div()
+            .id("canvas-sat-folded-summary")
+            .absolute()
+            .left(px(sr.x))
+            .top(px(sr.y))
+            .w(px(sr.width))
+            .h(px(sr.height))
+            .px(px(10.0))
+            .rounded(Radius::Lg.px(cx))
+            .bg(palette.card)
+            .border_1()
+            .border_color(palette.border_base)
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(2.0), palette.shadow_raised.into()).blur_radius(px(6.0)),
+            ])
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .tooltip(mergeon_ui::tooltip(
+                "Zoom in to see individual file cards, or click to inspect all changed files",
+            ))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_working_files_inspector(cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .min_w_0()
+                    .child(
+                        mergeon_ui::icon(Lucide::FileDiff)
+                            .size(px(12.0))
+                            .tone(IconTone::Active),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(text::CAPTION)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_1)
+                            .child(label),
+                    ),
+            )
+            .child(
+                mergeon_ui::icon(Lucide::ChevronRight)
+                    .size(px(11.0))
+                    .tone(IconTone::Muted),
+            )
+            .into_any_element()
+    }
+
     fn render_working_file_list_card(
         &self,
-        rect: CanvasRect,
+        sr: CanvasRect,
         now: Instant,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = *cx.palette();
-        let (sx, _) = self.camera.world_to_screen((rect.x, rect.y));
-        let (_, cy) = self.camera.world_to_screen(rect.center());
-        let w = (rect.width * self.camera.zoom).clamp(210.0, 380.0);
-        let h = (rect.height * self.camera.zoom).clamp(150.0, 360.0);
-        let sy = cy - h * 0.5;
         let files = &self.snapshot.working_tree.files;
+        let is_being_dragged =
+            matches!(self.drag_target, Some(CanvasDragTarget::FileList)) && self.drag_moved;
+
+        // When zoomed far out (< 56%), fold into a sleek draggable summary pill
+        // so the tall list card never crowds commits or `HEAD`.
+        if self.camera.zoom < FILE_LIST_FOLD_ZOOM_THRESHOLD {
+            return div()
+                .id("canvas-working-file-list")
+                .absolute()
+                .left(px(sr.x))
+                .top(px(sr.y))
+                .w(px(sr.width))
+                .h(px(sr.height))
+                .px(px(10.0))
+                .rounded(Radius::Lg.px(cx))
+                .bg(palette.card)
+                .border_1()
+                .border_color(if is_being_dragged {
+                    Hsla::from(palette.primary)
+                } else {
+                    palette.border_base.into()
+                })
+                .shadow(vec![
+                    BoxShadow::new(px(0.0), px(2.0), palette.shadow_raised.into())
+                        .blur_radius(px(8.0)),
+                ])
+                .when(is_being_dragged, |el| el.cursor_grabbing())
+                .when(!is_being_dragged, |el| el.cursor_grab())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .tooltip(mergeon_ui::tooltip(
+                    "Drag to move · Zoom in for scrollable list · Click to inspect",
+                ))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.start_drag(CanvasDragTarget::FileList, event.position, window, cx);
+                    }),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.take_suppressed_click() {
+                        return;
+                    }
+                    this.open_working_files_inspector(cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .min_w_0()
+                        .child(
+                            mergeon_ui::icon(Lucide::FileDiff)
+                                .size(px(12.0))
+                                .tone(IconTone::Active),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(text::CAPTION)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_1)
+                                .child(format!("Changed Files ({})", files.len())),
+                        ),
+                )
+                .child(
+                    mergeon_ui::icon(Lucide::ChevronRight)
+                        .size(px(11.0))
+                        .tone(IconTone::Muted),
+                )
+                .into_any_element();
+        }
 
         let rows: Vec<AnyElement> = files
             .iter()
@@ -1838,14 +2278,18 @@ impl CanvasView {
         div()
             .id("canvas-working-file-list")
             .absolute()
-            .left(px(sx))
-            .top(px(sy))
-            .w(px(w))
-            .h(px(h))
+            .left(px(sr.x))
+            .top(px(sr.y))
+            .w(px(sr.width))
+            .h(px(sr.height))
             .rounded(Radius::Xl.px(cx))
             .bg(palette.card)
             .border_1()
-            .border_color(palette.border_base)
+            .border_color(if is_being_dragged {
+                Hsla::from(palette.primary)
+            } else {
+                palette.border_base.into()
+            })
             .shadow(vec![
                 BoxShadow::new(px(0.0), px(4.0), palette.shadow_raised.into())
                     .blur_radius(px(14.0)),
@@ -1855,19 +2299,30 @@ impl CanvasView {
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            // Header
+            // Draggable Header
             .child(
                 div()
+                    .id("canvas-working-file-list-header")
                     .flex_none()
                     .px(px(10.0))
                     .py(px(7.0))
                     .border_b_1()
                     .border_color(palette.border_hair)
                     .bg(palette.bg_inset)
+                    .when(is_being_dragged, |el| el.cursor_grabbing())
+                    .when(!is_being_dragged, |el| el.cursor_grab())
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
+                    .tooltip(mergeon_ui::tooltip("Drag header to move · Press R to Tidy"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.start_drag(CanvasDragTarget::FileList, event.position, window, cx);
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1890,7 +2345,7 @@ impl CanvasView {
                         div()
                             .text_size(text::MICRO)
                             .text_color(palette.text_3)
-                            .child("Scroll · Click diff"),
+                            .child("Drag · Scroll"),
                     ),
             )
             // Scrollable file list body
@@ -1912,13 +2367,10 @@ impl CanvasView {
     fn render_worktree_badge_card(
         &self,
         wt: &WorktreeBadgeNode,
+        sr: CanvasRect,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = *cx.palette();
-        let (sx, sy) = self.camera.world_to_screen((wt.rect.x, wt.rect.y));
-        let (_, cy) = self.camera.world_to_screen(wt.rect.center());
-        let w = (wt.rect.width * self.camera.zoom).max(156.0);
-        let h = (wt.rect.height * self.camera.zoom).max(48.0);
         let is_clean = wt.is_clean();
         let accent: Hsla = if is_clean {
             palette.info.into()
@@ -1926,33 +2378,34 @@ impl CanvasView {
             palette.warning.into()
         };
         let commit_hash = wt.head_hash.clone();
+        let wt_path_drag = wt.path.clone();
+        let is_being_dragged = matches!(
+            &self.drag_target,
+            Some(CanvasDragTarget::Worktree(p)) if p == &wt.path && self.drag_moved
+        );
         let branch_label = wt.branch.clone().unwrap_or_else(|| "detached".to_string());
         let (primary_title, secondary_label) =
             worktree_display_labels(&wt.name, wt.branch.as_deref());
 
-        if self.camera.zoom < 0.72 {
-            let pill_w = 168.0;
-            let (right_x, _) = self.camera.world_to_screen((wt.rect.right(), wt.rect.y));
-            let pill_left = match self.orientation {
-                // In Vertical mode linked worktrees live strictly to the left of
-                // `HEAD`, so anchor the compact pill by its right edge to stay
-                // flush with the connector wire and never encroach on `HEAD`.
-                CanvasOrientation::Vertical => right_x - pill_w,
-                CanvasOrientation::Horizontal => sx,
-            };
+        if self.camera.zoom < WORKTREE_COMPACT_ZOOM_THRESHOLD {
             return div()
                 .id(SharedString::from(format!("canvas-wt-ov-{}", wt.path)))
                 .absolute()
-                .left(px(pill_left))
-                .top(px(cy - 14.0))
-                .w(px(pill_w))
+                .left(px(sr.x))
+                .top(px(sr.y))
+                .w(px(sr.width))
+                .h(px(sr.height))
                 .px(px(8.0))
-                .py(px(4.0))
                 .rounded(Radius::Md.px(cx))
                 .bg(palette.bg_raised)
                 .border_1()
-                .border_color(with_alpha(accent, 0.55))
-                .cursor_pointer()
+                .border_color(if is_being_dragged {
+                    Hsla::from(palette.primary)
+                } else {
+                    with_alpha(accent, 0.55)
+                })
+                .when(is_being_dragged, |el| el.cursor_grabbing())
+                .when(!is_being_dragged, |el| el.cursor_grab())
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1961,9 +2414,23 @@ impl CanvasView {
                     "Worktree: {}\nBranch: {}",
                     wt.path, branch_label
                 )))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.start_drag(
+                            CanvasDragTarget::Worktree(wt_path_drag.clone()),
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
+                    if this.take_suppressed_click() {
+                        return;
+                    }
                     this.select_commit(commit_hash.clone(), cx);
                 }))
                 .child(
@@ -2000,31 +2467,51 @@ impl CanvasView {
         div()
             .id(SharedString::from(format!("canvas-wt-{}", wt.path)))
             .absolute()
-            .left(px(sx))
-            .top(px(sy))
-            .w(px(w))
-            .min_h(px(h))
+            .left(px(sr.x))
+            .top(px(sr.y))
+            .w(px(sr.width))
+            .h(px(sr.height))
             .px(px(10.0))
-            .py(px(7.0))
+            .py(px(6.0))
             .rounded(Radius::Lg.px(cx))
             .bg(palette.bg_raised)
             .border_1()
-            .border_color(with_alpha(accent, 0.55))
+            .border_color(if is_being_dragged {
+                Hsla::from(palette.primary)
+            } else {
+                with_alpha(accent, 0.55)
+            })
             .shadow(vec![
                 BoxShadow::new(px(0.0), px(2.0), with_alpha(accent, 0.14)).blur_radius(px(10.0)),
             ])
-            .cursor_pointer()
+            .overflow_hidden()
+            .when(is_being_dragged, |el| el.cursor_grabbing())
+            .when(!is_being_dragged, |el| el.cursor_grab())
             .flex()
             .flex_col()
             .justify_between()
-            .gap(px(4.0))
+            .gap(px(3.0))
             .tooltip(mergeon_ui::tooltip(format!(
                 "Worktree: {}\nBranch: {}",
                 wt.path, branch_label
             )))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.start_drag(
+                        CanvasDragTarget::Worktree(wt_path_drag.clone()),
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
+                if this.take_suppressed_click() {
+                    return;
+                }
                 this.select_commit(commit_hash.clone(), cx);
             }))
             // Top row: folder icon + worktree name + dirty pill
@@ -2157,7 +2644,7 @@ impl CanvasView {
             &self.drag_target,
             Some(CanvasDragTarget::Commit(hash)) if hash == &commit.full_hash && self.drag_moved
         );
-        let (sx, sy) = self
+        let (sx, _sy) = self
             .camera
             .world_to_screen((commit.card_rect.x, commit.card_rect.y));
         let card_w = (commit.card_rect.width * self.camera.zoom).max(120.0);
@@ -2459,16 +2946,17 @@ impl CanvasView {
                     commit.description_preview.clone()
                 };
 
+                let detail_sr = commit_screen_rect(commit, &self.camera, self.orientation, true);
                 div()
                     .id(SharedString::from(format!(
                         "canvas-commit-{}",
                         commit.full_hash
                     )))
                     .absolute()
-                    .left(px(sx))
-                    .top(px(sy))
-                    .w(px(card_w))
-                    .h(px((commit.card_rect.height * self.camera.zoom).max(88.0)))
+                    .left(px(detail_sr.x))
+                    .top(px(detail_sr.y))
+                    .w(px(detail_sr.width))
+                    .h(px(detail_sr.height))
                     .rounded(Radius::Xl.px(cx))
                     .bg(bg_color)
                     .border_1()
@@ -2710,15 +3198,14 @@ impl CanvasView {
             .into_any_element()
     }
 
-    fn render_working_hub_card(&self, now: Instant, cx: &mut Context<Self>) -> AnyElement {
+    fn render_working_hub_card(
+        &self,
+        sr: CanvasRect,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let palette = *cx.palette();
         let hub = &self.scene.working_hub;
-        let (sx, sy) = self
-            .camera
-            .world_to_screen((hub.hub_rect.x, hub.hub_rect.y));
-        let (_, cy) = self.camera.world_to_screen(hub.hub_rect.center());
-        let w = (hub.hub_rect.width * self.camera.zoom).max(168.0);
-        let h = (hub.hub_rect.height * self.camera.zoom).max(74.0);
         let active_pulse = self.animator.wire_flow_phase(now).is_some();
         let is_clean = hub.is_clean();
 
@@ -2734,21 +3221,16 @@ impl CanvasView {
         // When zoomed out, render Working Changes as a compact single-row pill
         // anchored to its wire attachment edge so it never drops over `HEAD`
         // and the dashed connector always meets the pill seamlessly.
-        if self.camera.zoom < 0.78 {
-            let (_, bottom_y) = self
-                .camera
-                .world_to_screen((hub.hub_rect.x, hub.hub_rect.bottom()));
-            let pill_top = match self.orientation {
-                CanvasOrientation::Vertical => bottom_y - 32.0,
-                CanvasOrientation::Horizontal => cy - 16.0,
-            };
+        if self.camera.zoom < HUB_COMPACT_ZOOM_THRESHOLD {
             return div()
                 .id("canvas-working-hub")
                 .absolute()
-                .left(px(sx))
-                .top(px(pill_top))
-                .h(px(32.0))
+                .left(px(sr.x))
+                .top(px(sr.y))
+                .w(px(sr.width))
+                .h(px(sr.height))
                 .px(px(10.0))
+                .overflow_hidden()
                 .rounded(Radius::Lg.px(cx))
                 .bg(palette.bg_raised)
                 .border_1()
@@ -2779,7 +3261,8 @@ impl CanvasView {
                 )
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .justify_between()
+                .gap(px(6.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -2801,20 +3284,29 @@ impl CanvasView {
                 }))
                 .child(
                     div()
-                        .size(px(7.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(accent),
-                )
-                .child(
-                    div()
-                        .text_size(text::CAPTION)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_1)
-                        .child("Working Changes"),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .size(px(7.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(accent),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(text::CAPTION)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_1)
+                                .child("Working Changes"),
+                        ),
                 )
                 .child(if is_clean {
                     div()
+                        .flex_shrink_0()
                         .px(px(6.0))
                         .py(px(1.5))
                         .rounded(Radius::Sm.px(cx))
@@ -2827,8 +3319,9 @@ impl CanvasView {
                 } else {
                     div()
                         .flex()
+                        .flex_shrink_0()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(4.0))
                         .text_size(text::MICRO)
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(
@@ -2841,11 +3334,13 @@ impl CanvasView {
                                 .text_color(palette.diff_add_sign)
                                 .child(format!("+{}", hub.total_additions)),
                         )
-                        .child(
-                            div()
-                                .text_color(palette.diff_del_sign)
-                                .child(format!("-{}", hub.total_deletions)),
-                        )
+                        .when(hub.total_deletions > 0, |el| {
+                            el.child(
+                                div()
+                                    .text_color(palette.diff_del_sign)
+                                    .child(format!("-{}", hub.total_deletions)),
+                            )
+                        })
                         .into_any_element()
                 })
                 .into_any_element();
@@ -2854,12 +3349,13 @@ impl CanvasView {
         div()
             .id("canvas-working-hub")
             .absolute()
-            .left(px(sx))
-            .top(px(sy))
-            .w(px(w))
-            .min_h(px(h))
+            .left(px(sr.x))
+            .top(px(sr.y))
+            .w(px(sr.width))
+            .h(px(sr.height))
             .px(px(12.0))
-            .py(px(10.0))
+            .py(px(9.0))
+            .overflow_hidden()
             .rounded(Radius::Xl.px(cx))
             .bg(palette.bg_raised)
             .border_1()
@@ -3021,13 +3517,11 @@ impl CanvasView {
     fn render_satellite_card(
         &self,
         sat: &FileSatelliteNode,
+        sr: CanvasRect,
         now: Instant,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = *cx.palette();
-        let (sx, sy) = self.camera.world_to_screen((sat.rect.x, sat.rect.y));
-        let w = (sat.rect.width * self.camera.zoom).max(160.0);
-        let h = (sat.rect.height * self.camera.zoom).max(46.0);
 
         let glow = self.animator.file_glow(&sat.path, now);
         let (anim_add, anim_del) =
@@ -3055,15 +3549,122 @@ impl CanvasView {
             Some(CanvasDragTarget::Satellite(p)) if p == &sat.path && self.drag_moved
         );
 
+        // Between 50% and 78% zoom, render satellites as crisp single-row pills
+        // so 1..5 files stay readable and never touch each other or the Hub.
+        if self.camera.zoom < SATELLITE_COMPACT_ZOOM_THRESHOLD {
+            return div()
+                .id(SharedString::from(format!("canvas-sat-{}", sat.path)))
+                .absolute()
+                .left(px(sr.x))
+                .top(px(sr.y))
+                .w(px(sr.width))
+                .h(px(sr.height))
+                .px(px(7.0))
+                .rounded(Radius::Md.px(cx))
+                .bg(if is_open {
+                    palette.bg_raised
+                } else {
+                    palette.card
+                })
+                .border_1()
+                .border_color(if is_being_dragged {
+                    Hsla::from(palette.primary)
+                } else {
+                    border_color
+                })
+                .shadow(vec![
+                    BoxShadow::new(px(0.0), px(1.5), palette.shadow_raised.into())
+                        .blur_radius(px(4.0)),
+                ])
+                .overflow_hidden()
+                .when(is_being_dragged, |el| el.cursor_grabbing())
+                .when(!is_being_dragged, |el| el.cursor_grab())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(5.0))
+                .tooltip(mergeon_ui::tooltip(sat.path.clone()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.start_drag(
+                            CanvasDragTarget::Satellite(path_drag.clone()),
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.take_suppressed_click() {
+                        return;
+                    }
+                    if let Some(entry) = this
+                        .snapshot
+                        .working_tree
+                        .files
+                        .iter()
+                        .find(|f| f.path == path_click)
+                        .cloned()
+                    {
+                        let staged = entry.staged && !entry.unstaged;
+                        this.open_working_file_diff(&entry, staged, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .min_w_0()
+                        .child(mergeon_ui::status_badge(&sat.status))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(text::MICRO)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_1)
+                                .child(sat.basename.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(3.0))
+                        .text_size(text::MICRO)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(sat.additions > 0, |el| {
+                            el.child(
+                                div()
+                                    .text_color(palette.diff_add_sign)
+                                    .child(format!("+{}", sat.additions)),
+                            )
+                        })
+                        .when(sat.deletions > 0, |el| {
+                            el.child(
+                                div()
+                                    .text_color(palette.diff_del_sign)
+                                    .child(format!("-{}", sat.deletions)),
+                            )
+                        }),
+                )
+                .into_any_element();
+        }
+
         div()
             .id(SharedString::from(format!("canvas-sat-{}", sat.path)))
             .absolute()
-            .left(px(sx))
-            .top(px(sy))
-            .w(px(w))
-            .min_h(px(h))
+            .left(px(sr.x))
+            .top(px(sr.y))
+            .w(px(sr.width))
+            .h(px(sr.height))
             .px(px(9.0))
-            .py(px(6.0))
+            .py(px(5.0))
+            .overflow_hidden()
             .rounded(Radius::Lg.px(cx))
             .bg(if is_open {
                 palette.bg_raised
@@ -5866,5 +6467,416 @@ mod tests {
             view.read_with(cx, |v, _| v.scene.working_hub.file_list_rect.is_none()),
             "collapsing changed files must hide the scrollable list card"
         );
+    }
+
+    #[gpui_kit::test]
+    async fn dragging_changed_files_card_and_worktree_card_moves_them_and_tidy_resets(
+        cx: &mut TestAppContext,
+    ) {
+        let mut snap = sample_rich_snapshot();
+        snap.working_tree.files = (0..20)
+            .map(|i| test_file(&format!("src/mod_{i:02}/file_{i:02}.rs"), 10, 2))
+            .collect();
+        snap.working_tree.unstaged_count = 20;
+        snap.working_tree.total_additions = 200;
+        snap.working_tree.total_deletions = 40;
+
+        let (window, view) = mount_canvas_with_snapshot(snap, cx);
+
+        // 1. Drag Changed Files (20) by its header bar
+        let fl_header_start = view.read_with(cx, |v, _| {
+            let bounds = v.viewport_bounds.get();
+            let hub_sr = hub_screen_rect(&v.scene, &v.camera, v.orientation);
+            let head_sr = v.scene.commits.iter().find(|c| c.is_head).map(|c| {
+                commit_screen_rect(c, &v.camera, v.orientation, v.filter.show_commit_details)
+            });
+            let list_rect = v
+                .scene
+                .working_hub
+                .file_list_rect
+                .expect("file_list_rect must exist");
+            let sr =
+                file_list_screen_rect(list_rect, hub_sr, head_sr, &v.camera, v.orientation, false);
+            point(
+                bounds.origin.x + px(sr.x + sr.width * 0.5),
+                bounds.origin.y + px(sr.y + 14.0),
+            )
+        });
+        let fl_end = point(fl_header_start.x + px(72.0), fl_header_start.y + px(48.0));
+
+        cx.update_window(window, |_, window, cx| {
+            let _ = window.dispatch_event(mouse_down(fl_header_start), cx);
+            window.render_frame(cx);
+            let _ = window.dispatch_event(mouse_move(fl_end, Some(MouseButton::Left)), cx);
+            window.render_frame(cx);
+            let _ = window.dispatch_event(mouse_up(fl_end), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let (fl_offset, drag_active, diff_open) = view.read_with(cx, |v, _| {
+            (
+                v.manual_offsets.file_list,
+                v.drag_target.is_some(),
+                v.diff_drawer.is_some(),
+            )
+        });
+        assert!(
+            fl_offset.0.abs() > 40.0 && fl_offset.1.abs() > 20.0,
+            "dragging Changed Files header must move file_list offset, got {fl_offset:?}"
+        );
+        assert!(!drag_active, "drag must release cleanly on MouseUp");
+        assert!(!diff_open, "dragging header must not open diff spotlight");
+
+        // 2. Drag linked worktree mini-hub card
+        let wt_start = view.read_with(cx, |v, _| {
+            let bounds = v.viewport_bounds.get();
+            let wt = v
+                .scene
+                .worktree_badges
+                .first()
+                .expect("linked worktree badge must exist");
+            let sr = worktree_screen_rect(wt, &v.camera, v.orientation, false);
+            point(
+                bounds.origin.x + px(sr.center().0),
+                bounds.origin.y + px(sr.center().1),
+            )
+        });
+        let wt_end = point(wt_start.x + px(55.0), wt_start.y + px(35.0));
+
+        cx.update_window(window, |_, window, cx| {
+            let _ = window.dispatch_event(mouse_down(wt_start), cx);
+            window.render_frame(cx);
+            let _ = window.dispatch_event(mouse_move(wt_end, Some(MouseButton::Left)), cx);
+            window.render_frame(cx);
+            let _ = window.dispatch_event(mouse_up(wt_end), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let (wt_moved, drag_active2, inspector_open) = view.read_with(cx, |v, _| {
+            (
+                !v.manual_offsets.worktrees.is_empty(),
+                v.drag_target.is_some(),
+                v.inspector.is_some(),
+            )
+        });
+        assert!(
+            wt_moved,
+            "dragging worktree card must store worktree offset"
+        );
+        assert!(
+            !drag_active2,
+            "worktree drag must release cleanly on MouseUp"
+        );
+        assert!(
+            !inspector_open,
+            "dragging worktree card must not accidentally open inspector"
+        );
+
+        // 3. Tidy resets both file_list and worktree offsets cleanly.
+        cx.update_window(window, |_, window, cx| {
+            window.click("canvas-tidy-layout", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.manual_offsets.is_empty()));
+    }
+
+    fn build_dense_stress_snapshot(file_count: usize) -> ObserveSnapshot {
+        let mut commits = vec![
+            test_commit(
+                "m_head",
+                "Merge branch 'feature/billing' into development",
+                "HEAD -> refs/heads/development",
+                "dev_4 bill_2",
+            ),
+            test_commit(
+                "wt_b2",
+                "Worktree B: live telemetry stream",
+                "refs/heads/t3/telemetry-stream",
+                "dev_3",
+            ),
+            test_commit(
+                "wt_a2",
+                "Worktree A: workspace groups UI",
+                "refs/heads/t3/repo-workspace-groups",
+                "dev_4",
+            ),
+            test_commit(
+                "bill_2",
+                "Billing: multi-currency invoice export",
+                "refs/heads/feature/billing",
+                "bill_1",
+            ),
+            test_commit("dev_4", "Dashboard: filter by portfolio", "", "dev_3"),
+            test_commit(
+                "exp_2",
+                "Experiment: new search tokenizer",
+                "refs/heads/feature/search-v2",
+                "exp_1",
+            ),
+            test_commit("bill_1", "Billing: core tax calculator", "", "dev_2"),
+            test_commit("dev_3", "Merge branch 'feature/alerts'", "", "dev_2 alt_1"),
+            test_commit(
+                "alt_1",
+                "Alerts: SSE reconnect backoff",
+                "refs/heads/feature/alerts",
+                "dev_1",
+            ),
+            test_commit("exp_1", "Experiment: index builder", "", "dev_1"),
+            test_commit("dev_2", "Auth: stricter password policy", "", "dev_1"),
+            test_commit("dev_1", "API: rate limiter middleware", "", "base_0"),
+        ];
+        // Extend to 25 total commits along the base spine.
+        let mut prev = "base_0".to_string();
+        for i in 0..13 {
+            let parent = if i == 12 {
+                String::new()
+            } else {
+                format!("base_{}", i + 1)
+            };
+            commits.push(test_commit(
+                &prev,
+                &format!("Base history commit #{i}"),
+                if i == 0 { "refs/heads/main" } else { "" },
+                &parent,
+            ));
+            prev = parent;
+        }
+
+        let files: Vec<WorkingFileEntry> = (0..file_count)
+            .map(|i| test_file(&format!("src/mod_{i:02}/component_{i:02}.ts"), 14, 3))
+            .collect();
+        let total_additions = files.iter().map(|f| f.additions).sum();
+        let total_deletions = files.iter().map(|f| f.deletions).sum();
+
+        ObserveSnapshot {
+            repo_name: "stress-repo".into(),
+            repo_path: "/tmp/stress-repo".into(),
+            current_branch: "development".into(),
+            head_hash: Some("m_head".into()),
+            branches: BranchesOverview {
+                current: "development".into(),
+                all: vec![
+                    "development".into(),
+                    "main".into(),
+                    "feature/billing".into(),
+                    "feature/alerts".into(),
+                    "feature/search-v2".into(),
+                    "t3/repo-workspace-groups".into(),
+                    "t3/telemetry-stream".into(),
+                ],
+                ..Default::default()
+            },
+            commits,
+            working_tree: WorkingTreeSnapshot {
+                files,
+                total_additions,
+                total_deletions,
+                staged_count: 0,
+                unstaged_count: file_count,
+            },
+            worktrees: vec![
+                ObservedWorktree {
+                    name: "stress-repo".into(),
+                    path: "/tmp/stress-repo".into(),
+                    branch: Some("development".into()),
+                    head_hash: Some("m_head".into()),
+                    is_main: true,
+                    is_current: true,
+                    dirty_files: file_count,
+                    additions: total_additions,
+                    deletions: total_deletions,
+                },
+                ObservedWorktree {
+                    name: "t3-1889672b-d079b1659f5b5fa8".into(),
+                    path: "/tmp/t3-1889672b-d079b1659f5b5fa8".into(),
+                    branch: Some("t3/repo-workspace-groups".into()),
+                    head_hash: Some("wt_a2".into()),
+                    is_main: false,
+                    is_current: false,
+                    dirty_files: 3,
+                    additions: 45,
+                    deletions: 7,
+                },
+                ObservedWorktree {
+                    name: "t3-99aa77bb-ccddeeff00112233".into(),
+                    path: "/tmp/t3-99aa77bb-ccddeeff00112233".into(),
+                    branch: Some("t3/telemetry-stream".into()),
+                    head_hash: Some("wt_b2".into()),
+                    is_main: false,
+                    is_current: false,
+                    dirty_files: 0,
+                    additions: 0,
+                    deletions: 0,
+                },
+            ],
+            timestamp_ms: 2000,
+        }
+    }
+
+    fn build_linear_snapshot(file_count: usize) -> ObserveSnapshot {
+        let files: Vec<WorkingFileEntry> = (0..file_count)
+            .map(|i| test_file(&format!("src/file_{i}.rs"), 8, 2))
+            .collect();
+        let total_additions = files.iter().map(|f| f.additions).sum();
+        let total_deletions = files.iter().map(|f| f.deletions).sum();
+        ObserveSnapshot {
+            repo_name: "linear-repo".into(),
+            repo_path: "/tmp/linear-repo".into(),
+            current_branch: "main".into(),
+            head_hash: Some("c4".into()),
+            commits: vec![
+                test_commit("c4", "Commit 4", "HEAD -> refs/heads/main", "c3"),
+                test_commit("c3", "Commit 3", "", "c2"),
+                test_commit("c2", "Commit 2", "", "c1"),
+                test_commit("c1", "Commit 1", "", "c0"),
+                test_commit("c0", "Initial commit", "", ""),
+            ],
+            working_tree: WorkingTreeSnapshot {
+                files,
+                total_additions,
+                total_deletions,
+                staged_count: 0,
+                unstaged_count: file_count,
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn screen_space_stress_matrix_has_zero_overlaps_across_zooms_shapes_and_file_counts() {
+        let zooms = [0.35_f32, 0.48, 0.59, 0.65, 0.78, 1.0, 1.35];
+        let file_counts = [0usize, 1, 4, 5, 6, 25];
+        let orientations = [CanvasOrientation::Vertical, CanvasOrientation::Horizontal];
+        let detail_modes = [false, true];
+        let mut checked_cases = 0usize;
+
+        for shape_idx in 0..3 {
+            let shape_name = match shape_idx {
+                0 => "linear_5",
+                1 => "multi_merge_wt",
+                _ => "dense_25_5lanes_2wt",
+            };
+            for &file_count in &file_counts {
+                let mut snap = match shape_idx {
+                    0 => build_linear_snapshot(file_count),
+                    1 => {
+                        let mut s = sample_rich_snapshot();
+                        s.working_tree.files = (0..file_count)
+                            .map(|i| test_file(&format!("src/f_{i}.rs"), 10, 1))
+                            .collect();
+                        s.working_tree.unstaged_count = file_count;
+                        s.working_tree.total_additions =
+                            s.working_tree.files.iter().map(|f| f.additions).sum();
+                        s.working_tree.total_deletions =
+                            s.working_tree.files.iter().map(|f| f.deletions).sum();
+                        s
+                    }
+                    _ => build_dense_stress_snapshot(file_count),
+                };
+                // Give worktrees deterministic head hashes
+                let _ = &mut snap;
+
+                for &orientation in &orientations {
+                    for &show_commit_details in &detail_modes {
+                        let filter = CanvasFilter {
+                            show_commit_details,
+                            ..CanvasFilter::default()
+                        };
+                        let scene = CanvasScene::build_filtered(
+                            &snap,
+                            orientation,
+                            &filter,
+                            &CanvasManualOffsets::default(),
+                        );
+
+                        for &zoom in &zooms {
+                            let mut camera = Camera::new();
+                            camera.zoom = zoom;
+                            camera.target_zoom = zoom;
+
+                            let mut boxes: Vec<(String, CanvasRect)> = Vec::new();
+                            for c in &scene.commits {
+                                boxes.push((
+                                    format!("commit:{}", c.hash),
+                                    commit_screen_rect(
+                                        c,
+                                        &camera,
+                                        orientation,
+                                        show_commit_details,
+                                    ),
+                                ));
+                            }
+                            let hub_sr = hub_screen_rect(&scene, &camera, orientation);
+                            boxes.push(("hub".to_string(), hub_sr));
+
+                            let head_sr = scene
+                                .commits
+                                .iter()
+                                .find(|c| c.is_head)
+                                .or_else(|| scene.commits.first())
+                                .map(|c| {
+                                    commit_screen_rect(c, &camera, orientation, show_commit_details)
+                                });
+
+                            if !scene.working_hub.satellites.is_empty() {
+                                if zoom < SATELLITE_FOLD_ZOOM_THRESHOLD {
+                                    boxes.push((
+                                        "sat_summary".to_string(),
+                                        folded_satellites_summary_screen_rect(hub_sr),
+                                    ));
+                                } else {
+                                    for sat in &scene.working_hub.satellites {
+                                        boxes.push((
+                                            format!("sat:{}", sat.path),
+                                            satellite_screen_rect(sat, hub_sr, &camera, false),
+                                        ));
+                                    }
+                                }
+                            }
+
+                            if let Some(fl) = scene.working_hub.file_list_rect {
+                                boxes.push((
+                                    "file_list".to_string(),
+                                    file_list_screen_rect(
+                                        fl,
+                                        hub_sr,
+                                        head_sr,
+                                        &camera,
+                                        orientation,
+                                        false,
+                                    ),
+                                ));
+                            }
+
+                            for wt in &scene.worktree_badges {
+                                boxes.push((
+                                    format!("wt:{}", wt.name),
+                                    worktree_screen_rect(wt, &camera, orientation, false),
+                                ));
+                            }
+
+                            for i in 0..boxes.len() {
+                                for j in (i + 1)..boxes.len() {
+                                    let (name_a, rect_a) = &boxes[i];
+                                    let (name_b, rect_b) = &boxes[j];
+                                    assert!(
+                                        !rect_a.intersects(rect_b),
+                                        "Screen-space overlap in shape={shape_name}, files={file_count}, orient={orientation:?}, details={show_commit_details}, zoom={zoom}: `{name_a}` ({rect_a:?}) overlaps `{name_b}` ({rect_b:?})"
+                                    );
+                                }
+                            }
+                            checked_cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked_cases, 3 * 6 * 2 * 2 * 7);
     }
 }
