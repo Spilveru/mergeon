@@ -6,12 +6,62 @@ use anyhow::anyhow;
 use mergeon_git_query::{
     CommitLogOptions, DiffOptions, DiffPayload, FileChange, get_branches, get_commit_diff,
     get_commit_files, get_diff, get_standard_ref_commits, get_status, get_working_tree_stats,
+    get_worktrees, worktree_has_changes,
 };
 
 use crate::{
-    ObserveDiffTarget, ObserveSnapshot, ObserveSource, ObserveSourceKind, WorkingTreeSnapshot,
-    build_working_tree_snapshot, now_timestamp_ms,
+    ObserveDiffTarget, ObserveSnapshot, ObserveSource, ObserveSourceKind, ObservedWorktree,
+    WorkingTreeSnapshot, build_working_tree_snapshot, now_timestamp_ms,
 };
+
+/// Maximum number of active linked worktrees inspected per snapshot to keep reads fast.
+const MAX_OBSERVED_WORKTREES: usize = 8;
+
+fn read_observed_worktrees(
+    repo_path: &Path,
+    current_working_tree: &WorkingTreeSnapshot,
+) -> Vec<ObservedWorktree> {
+    let Ok(list) = get_worktrees(repo_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for wt in list
+        .into_iter()
+        .filter(|w| !w.bare && !w.prunable)
+        .take(MAX_OBSERVED_WORKTREES)
+    {
+        let name = wt.name().to_string();
+        let (dirty_files, additions, deletions) = if wt.is_current {
+            (
+                current_working_tree.files.len(),
+                current_working_tree.total_additions,
+                current_working_tree.total_deletions,
+            )
+        } else {
+            let wt_path = Path::new(&wt.path);
+            if wt_path.exists() && worktree_has_changes(wt_path).unwrap_or(false) {
+                match read_local_working_tree(wt_path) {
+                    Ok(snap) => (snap.files.len(), snap.total_additions, snap.total_deletions),
+                    Err(_) => (1, 0, 0),
+                }
+            } else {
+                (0, 0, 0)
+            }
+        };
+        out.push(ObservedWorktree {
+            name,
+            path: wt.path,
+            branch: wt.branch,
+            head_hash: wt.head,
+            is_main: wt.is_main,
+            is_current: wt.is_current,
+            dirty_files,
+            additions,
+            deletions,
+        });
+    }
+    out
+}
 
 /// Reads the current working-tree files and line stats for a local repository.
 pub fn read_local_working_tree(repo_path: &Path) -> anyhow::Result<WorkingTreeSnapshot> {
@@ -59,6 +109,8 @@ pub fn read_local_snapshot(repo_path: &Path, commit_limit: u32) -> anyhow::Resul
         .map(|c| c.full_hash.clone())
         .or_else(|| status.head_short_hash.clone());
 
+    let worktrees = read_observed_worktrees(repo_path, &working_tree);
+
     Ok(ObserveSnapshot {
         repo_name,
         repo_path: repo_path.to_string_lossy().to_string(),
@@ -67,6 +119,7 @@ pub fn read_local_snapshot(repo_path: &Path, commit_limit: u32) -> anyhow::Resul
         branches,
         commits,
         working_tree,
+        worktrees,
         timestamp_ms: now_timestamp_ms(),
     })
 }
@@ -179,5 +232,40 @@ mod tests {
             )
             .unwrap();
         assert!(diff.diff.contains("line 2 edited"));
+    }
+
+    #[test]
+    fn local_observer_captures_linked_worktrees_and_dirty_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_dir = dir.path().join("repo-main");
+        let wt_dir = dir.path().join("repo-feat-wt");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        git(&main_dir, &["init", "-b", "main"]);
+        std::fs::write(main_dir.join("a.txt"), "base\n").unwrap();
+        git(&main_dir, &["add", "."]);
+        git(&main_dir, &["commit", "-m", "init"]);
+        git(
+            &main_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/wt",
+                wt_dir.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(wt_dir.join("a.txt"), "base\nadded line 1\nadded line 2\n").unwrap();
+
+        let snap = read_local_snapshot(&main_dir, 20).unwrap();
+        assert_eq!(snap.worktrees.len(), 2);
+        let linked = snap
+            .worktrees
+            .iter()
+            .find(|w| !w.is_current)
+            .expect("linked worktree should be present");
+        assert_eq!(linked.name, "repo-feat-wt");
+        assert_eq!(linked.branch.as_deref(), Some("feature/wt"));
+        assert_eq!(linked.dirty_files, 1);
+        assert_eq!(linked.additions, 2);
     }
 }

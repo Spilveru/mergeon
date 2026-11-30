@@ -12,7 +12,7 @@ use mergeon_model::commit_view_utils::{
     CommitRow, RawCommit, RefType, build_commit_graph, get_graph_color, graph_lane_count,
     is_head_commit, normalize_raw_commit,
 };
-use mergeon_observe::{ObserveSnapshot, WorkingFileEntry};
+use mergeon_observe::{ObserveSnapshot, ObservedWorktree, WorkingFileEntry};
 
 /// Maximum number of dirty working-tree file cards fanned around the hub.
 /// Additional files are summarized by an overflow pill that opens the full list.
@@ -44,6 +44,180 @@ pub const SATELLITE_HEIGHT: f32 = 54.0;
 pub const SATELLITE_GAP_Y: f32 = 12.0;
 pub const SATELLITE_COL_GAP_X: f32 = 22.0;
 pub const OVERFLOW_HEIGHT: f32 = 34.0;
+
+/// Linked worktree mini-hub card dimensions.
+pub const WORKTREE_BADGE_WIDTH: f32 = 204.0;
+pub const WORKTREE_BADGE_HEIGHT: f32 = 58.0;
+pub const WORKTREE_BADGE_GAP: f32 = 14.0;
+
+/// Default commit depth shown on the Live Canvas to keep graphs focused.
+pub const DEFAULT_CANVAS_DEPTH: usize = 25;
+
+/// Branch/worktree scope displayed on the Live Canvas.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CanvasScope {
+    /// Only the active `HEAD` branch lineage (single clean spine).
+    CurrentBranch,
+    /// A chosen base branch (or default `main`/`master`) + branches & worktrees forked from it.
+    BranchAndDerived { base_branch: Option<String> },
+    /// `HEAD` + branches that have an active linked git worktree.
+    ActiveWorktrees,
+    /// All standard branches (subject to `hide_remote_only` and `depth`).
+    #[default]
+    AllBranches,
+}
+
+/// How far back in history the Live Canvas displays commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanvasDepth {
+    /// Show at most `N` commits matching the active scope.
+    Count(usize),
+    /// Show commits ahead of the base branch plus a small base context.
+    SinceBase,
+}
+
+impl Default for CanvasDepth {
+    fn default() -> Self {
+        Self::Count(DEFAULT_CANVAS_DEPTH)
+    }
+}
+
+impl CanvasDepth {
+    pub fn short_label(self) -> String {
+        match self {
+            Self::Count(n) if n >= 10_000 => "All".to_string(),
+            Self::Count(n) => n.to_string(),
+            Self::SinceBase => "Since base".to_string(),
+        }
+    }
+}
+
+/// Interactive Canvas filtering and visual decluttering options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanvasFilter {
+    pub scope: CanvasScope,
+    pub depth: CanvasDepth,
+    /// Hide commits reachable only through remote-tracking refs (`origin/*`)
+    /// with no local branch or active worktree pointing to them.
+    pub hide_remote_only: bool,
+    /// Render linked active git worktrees as live mini-hubs on the Canvas.
+    pub show_worktrees: bool,
+    /// Fold the primary Working Tree's file satellite cards to keep the canvas compact.
+    pub collapse_satellites: bool,
+}
+
+impl Default for CanvasFilter {
+    fn default() -> Self {
+        Self {
+            scope: CanvasScope::AllBranches,
+            depth: CanvasDepth::Count(DEFAULT_CANVAS_DEPTH),
+            hide_remote_only: true,
+            show_worktrees: true,
+            collapse_satellites: false,
+        }
+    }
+}
+
+impl CanvasFilter {
+    /// Returns a filter that includes every commit in the snapshot (used by
+    /// `CanvasScene::build` for backwards-compatible full-graph construction).
+    pub fn unfiltered() -> Self {
+        Self {
+            scope: CanvasScope::AllBranches,
+            depth: CanvasDepth::Count(usize::MAX),
+            hide_remote_only: false,
+            show_worktrees: true,
+            collapse_satellites: false,
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Lists local branches visible in the snapshot, prioritizing `main`/`master`/`develop`
+    /// and the current branch so the user can pick a base branch in one click.
+    pub fn available_local_branches(snapshot: &ObserveSnapshot) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut names = Vec::new();
+
+        for name in &snapshot.branches.all {
+            if !name.is_empty() && !name.starts_with("remotes/") && seen.insert(name.clone()) {
+                names.push(name.clone());
+            }
+        }
+        for commit in &snapshot.commits {
+            for r in parse_commit_ref_tokens(&commit.refs) {
+                if let ParsedRef::Local(name) = r
+                    && seen.insert(name.clone())
+                {
+                    names.push(name);
+                }
+            }
+        }
+        if !snapshot.current_branch.is_empty()
+            && snapshot.current_branch != "HEAD"
+            && seen.insert(snapshot.current_branch.clone())
+        {
+            names.push(snapshot.current_branch.clone());
+        }
+
+        names.sort_by(|a, b| {
+            let rank = |name: &str| -> u8 {
+                if name == "main" {
+                    0
+                } else if name == "master" {
+                    1
+                } else if name == "develop" || name == "dev" {
+                    2
+                } else if name == snapshot.current_branch {
+                    3
+                } else {
+                    4
+                }
+            };
+            rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+        });
+        names
+    }
+
+    /// Resolves the effective base branch name for `BranchAndDerived` or `SinceBase`.
+    pub fn resolved_base_branch(&self, snapshot: &ObserveSnapshot) -> Option<String> {
+        if let CanvasScope::BranchAndDerived {
+            base_branch: Some(explicit),
+        } = &self.scope
+            && !explicit.is_empty()
+        {
+            return Some(explicit.clone());
+        }
+        let locals = Self::available_local_branches(snapshot);
+        for preferred in ["main", "master", "develop", "dev"] {
+            if locals.iter().any(|b| b == preferred) {
+                return Some(preferred.to_string());
+            }
+        }
+        locals.into_iter().next().or_else(|| {
+            (!snapshot.current_branch.is_empty() && snapshot.current_branch != "HEAD")
+                .then(|| snapshot.current_branch.clone())
+        })
+    }
+
+    /// Compact HUD chip summary (e.g. `"All · 25"`, `"main + derived · Since base"`).
+    pub fn summary_label(&self, snapshot: &ObserveSnapshot) -> String {
+        let scope_label = match &self.scope {
+            CanvasScope::AllBranches => "All".to_string(),
+            CanvasScope::CurrentBranch => "Current".to_string(),
+            CanvasScope::ActiveWorktrees => "Worktrees".to_string(),
+            CanvasScope::BranchAndDerived { .. } => {
+                let base = self
+                    .resolved_base_branch(snapshot)
+                    .unwrap_or_else(|| "base".to_string());
+                format!("{base} + derived")
+            }
+        };
+        format!("{scope_label} · {}", self.depth.short_label())
+    }
+}
 
 /// User-driven elastic world-space offsets applied on top of the automatic layout.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -303,6 +477,28 @@ impl WorkingHubLayout {
     }
 }
 
+/// Live mini-hub representing an active linked git worktree attached to a visible commit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorktreeBadgeNode {
+    pub name: String,
+    pub path: String,
+    pub branch: Option<String>,
+    pub head_hash: String,
+    pub dirty_files: usize,
+    pub additions: u64,
+    pub deletions: u64,
+    pub rect: CanvasRect,
+    pub wire_from_commit: ((f32, f32), (f32, f32)),
+    pub wire_ctrl1: (f32, f32),
+    pub wire_ctrl2: (f32, f32),
+}
+
+impl WorktreeBadgeNode {
+    pub fn is_clean(&self) -> bool {
+        self.dirty_files == 0
+    }
+}
+
 /// Complete laid-out scene for the Live Canvas.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanvasScene {
@@ -310,10 +506,12 @@ pub struct CanvasScene {
     pub commits: Vec<CommitCardNode>,
     pub edges: Vec<BranchEdge>,
     pub working_hub: WorkingHubLayout,
+    pub worktree_badges: Vec<WorktreeBadgeNode>,
     pub bounds: CanvasRect,
     pub head_pos: (f32, f32),
     pub head_hash: Option<String>,
     pub lane_count: usize,
+    pub total_snapshot_commits: usize,
 }
 
 impl Default for CanvasScene {
@@ -325,7 +523,12 @@ impl Default for CanvasScene {
 impl CanvasScene {
     /// Builds a deterministic, GPUI-free canvas scene from an `ObserveSnapshot`.
     pub fn build(snapshot: &ObserveSnapshot, orientation: CanvasOrientation) -> Self {
-        Self::build_with_offsets(snapshot, orientation, &CanvasManualOffsets::default())
+        Self::build_filtered(
+            snapshot,
+            orientation,
+            &CanvasFilter::unfiltered(),
+            &CanvasManualOffsets::default(),
+        )
     }
 
     /// Builds a deterministic canvas scene and applies any user-dragged elastic
@@ -335,7 +538,20 @@ impl CanvasScene {
         orientation: CanvasOrientation,
         offsets: &CanvasManualOffsets,
     ) -> Self {
-        let rows = normalize_and_graph_commits(&snapshot.commits, &snapshot.current_branch);
+        Self::build_filtered(snapshot, orientation, &CanvasFilter::unfiltered(), offsets)
+    }
+
+    /// Builds a deterministic canvas scene with interactive scope/depth/display
+    /// filtering, linked worktree mini-hubs, and elastic manual offsets.
+    pub fn build_filtered(
+        snapshot: &ObserveSnapshot,
+        orientation: CanvasOrientation,
+        filter: &CanvasFilter,
+        offsets: &CanvasManualOffsets,
+    ) -> Self {
+        let total_snapshot_commits = snapshot.commits.len();
+        let filtered_commits = filter_snapshot_commits(snapshot, filter);
+        let rows = normalize_and_graph_commits(&filtered_commits, &snapshot.current_branch);
         let lane_count = graph_lane_count(&rows);
 
         let mut commits = Vec::with_capacity(rows.len());
@@ -476,19 +692,33 @@ impl CanvasScene {
             base_commit_bounds,
             &snapshot.working_tree,
             orientation,
+            filter.collapse_satellites,
             offsets,
         );
-        let bounds = compute_scene_bounds(&commits, &working_hub);
+        let worktree_badges = if filter.show_worktrees {
+            layout_linked_worktrees(
+                &commits,
+                &snapshot.worktrees,
+                &working_hub,
+                base_commit_bounds,
+                orientation,
+            )
+        } else {
+            Vec::new()
+        };
+        let bounds = compute_scene_bounds(&commits, &working_hub, &worktree_badges);
 
         Self {
             orientation,
             commits,
             edges,
             working_hub,
+            worktree_badges,
             bounds,
             head_pos,
             head_hash,
             lane_count,
+            total_snapshot_commits,
         }
     }
 
@@ -795,13 +1025,22 @@ fn layout_working_hub(
     base_commit_bounds: Option<CanvasRect>,
     working_tree: &mergeon_observe::WorkingTreeSnapshot,
     orientation: CanvasOrientation,
+    collapse_satellites: bool,
     offsets: &CanvasManualOffsets,
 ) -> WorkingHubLayout {
-    let visible_count = working_tree.files.len().min(MAX_VISIBLE_SATELLITES);
-    let overflow_count = working_tree
-        .files
-        .len()
-        .saturating_sub(MAX_VISIBLE_SATELLITES);
+    let visible_count = if collapse_satellites {
+        0
+    } else {
+        working_tree.files.len().min(MAX_VISIBLE_SATELLITES)
+    };
+    let overflow_count = if collapse_satellites {
+        0
+    } else {
+        working_tree
+            .files
+            .len()
+            .saturating_sub(MAX_VISIBLE_SATELLITES)
+    };
 
     let cols = if visible_count > 7 { 2 } else { 1 };
     let rows_per_col = if cols == 2 {
@@ -1004,13 +1243,486 @@ pub fn compact_dir_prefix(dir_prefix: &str, max_chars: usize) -> String {
     }
 }
 
-fn compute_scene_bounds(commits: &[CommitCardNode], hub: &WorkingHubLayout) -> CanvasRect {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedRef {
+    Head,
+    Local(String),
+    Remote(String),
+    Tag(String),
+}
+
+fn parse_commit_ref_tokens(raw_refs: &str) -> Vec<ParsedRef> {
+    let mut out = Vec::new();
+    for part in raw_refs.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if token == "HEAD" {
+            out.push(ParsedRef::Head);
+            continue;
+        }
+        if let Some(target) = token.strip_prefix("HEAD -> ") {
+            out.push(ParsedRef::Head);
+            let target = target.trim();
+            if let Some(local) = target.strip_prefix("refs/heads/") {
+                out.push(ParsedRef::Local(local.to_string()));
+            } else if !target.is_empty() {
+                out.push(ParsedRef::Local(target.to_string()));
+            }
+            continue;
+        }
+        if let Some(tag) = token.strip_prefix("tag: ") {
+            let name = tag.trim().strip_prefix("refs/tags/").unwrap_or(tag.trim());
+            if !name.is_empty() {
+                out.push(ParsedRef::Tag(name.to_string()));
+            }
+            continue;
+        }
+        if let Some(local) = token.strip_prefix("refs/heads/") {
+            out.push(ParsedRef::Local(local.to_string()));
+        } else if let Some(remote) = token.strip_prefix("refs/remotes/") {
+            out.push(ParsedRef::Remote(remote.to_string()));
+        } else if let Some(tag) = token.strip_prefix("refs/tags/") {
+            out.push(ParsedRef::Tag(tag.to_string()));
+        }
+    }
+    out
+}
+
+fn collect_ancestors(
+    commits: &[Commit],
+    by_hash: &HashMap<&str, usize>,
+    seeds: &[String],
+) -> HashSet<String> {
+    let mut visited = HashSet::new();
+    let mut stack: Vec<String> = seeds.to_vec();
+    while let Some(hash) = stack.pop() {
+        let Some(&idx) = by_hash.get(hash.as_str()) else {
+            continue;
+        };
+        let commit = &commits[idx];
+        let full = if commit.full_hash.is_empty() {
+            commit.hash.clone()
+        } else {
+            commit.full_hash.clone()
+        };
+        if !visited.insert(full) {
+            continue;
+        }
+        for parent in commit.parents.split_whitespace() {
+            if !parent.is_empty() {
+                stack.push(parent.to_string());
+            }
+        }
+    }
+    visited
+}
+
+fn commit_full_id(commit: &Commit) -> &str {
+    if commit.full_hash.is_empty() {
+        commit.hash.as_str()
+    } else {
+        commit.full_hash.as_str()
+    }
+}
+
+/// Filters `snapshot.commits` according to `CanvasFilter` (scope, remote-only
+/// suppression, and history depth) while preserving chronological/graph order.
+pub fn filter_snapshot_commits(snapshot: &ObserveSnapshot, filter: &CanvasFilter) -> Vec<Commit> {
+    if snapshot.commits.is_empty() {
+        return Vec::new();
+    }
+
+    let mut by_hash: HashMap<&str, usize> = HashMap::with_capacity(snapshot.commits.len());
+    let mut local_branch_tips: HashMap<String, String> = HashMap::new();
+    let mut remote_branch_tips: HashMap<String, String> = HashMap::new();
+    let mut detected_head: Option<String> = None;
+
+    for (idx, commit) in snapshot.commits.iter().enumerate() {
+        let id = commit_full_id(commit);
+        by_hash.insert(id, idx);
+        if !commit.hash.is_empty() {
+            by_hash.entry(commit.hash.as_str()).or_insert(idx);
+        }
+        for token in parse_commit_ref_tokens(&commit.refs) {
+            match token {
+                ParsedRef::Head => {
+                    detected_head.get_or_insert_with(|| id.to_string());
+                }
+                ParsedRef::Local(name) => {
+                    local_branch_tips
+                        .entry(name)
+                        .or_insert_with(|| id.to_string());
+                }
+                ParsedRef::Remote(name) => {
+                    remote_branch_tips
+                        .entry(name)
+                        .or_insert_with(|| id.to_string());
+                }
+                ParsedRef::Tag(_) => {}
+            }
+        }
+    }
+
+    let head_hash = detected_head
+        .or_else(|| {
+            snapshot.head_hash.as_deref().and_then(|h| {
+                by_hash
+                    .get(h)
+                    .map(|&idx| commit_full_id(&snapshot.commits[idx]).to_string())
+            })
+        })
+        .or_else(|| {
+            snapshot
+                .commits
+                .first()
+                .map(|c| commit_full_id(c).to_string())
+        });
+
+    let worktree_tips: Vec<String> = snapshot
+        .worktrees
+        .iter()
+        .filter_map(|wt| {
+            wt.head_hash
+                .as_deref()
+                .and_then(|h| {
+                    by_hash
+                        .get(h)
+                        .map(|&idx| commit_full_id(&snapshot.commits[idx]).to_string())
+                })
+                .or_else(|| {
+                    wt.branch
+                        .as_deref()
+                        .and_then(|b| local_branch_tips.get(b).cloned())
+                })
+        })
+        .collect();
+
+    // Step 1: Resolve allowed commit hashes for `hide_remote_only`.
+    let allowed_after_remote_filter: Option<HashSet<String>> = if filter.hide_remote_only {
+        let mut seeds: Vec<String> = local_branch_tips.values().cloned().collect();
+        if let Some(h) = &head_hash {
+            seeds.push(h.clone());
+        }
+        seeds.extend(worktree_tips.iter().cloned());
+        if seeds.is_empty() {
+            None
+        } else {
+            Some(collect_ancestors(&snapshot.commits, &by_hash, &seeds))
+        }
+    } else {
+        None
+    };
+
+    // Helper to resolve a branch tip by local name or matching `origin/<name>`.
+    let resolve_branch_tip = |name: &str| -> Option<String> {
+        local_branch_tips
+            .get(name)
+            .cloned()
+            .or_else(|| remote_branch_tips.get(&format!("origin/{name}")).cloned())
+    };
+
+    // Step 2: Resolve allowed commit hashes for `filter.scope`.
+    let scope_allowed: Option<HashSet<String>> = match &filter.scope {
+        CanvasScope::AllBranches => None,
+        CanvasScope::CurrentBranch => head_hash
+            .as_ref()
+            .map(|h| collect_ancestors(&snapshot.commits, &by_hash, std::slice::from_ref(h))),
+        CanvasScope::ActiveWorktrees => {
+            let mut seeds = worktree_tips.clone();
+            if let Some(h) = &head_hash {
+                seeds.push(h.clone());
+            }
+            if seeds.is_empty() {
+                None
+            } else {
+                Some(collect_ancestors(&snapshot.commits, &by_hash, &seeds))
+            }
+        }
+        CanvasScope::BranchAndDerived { .. } => {
+            let base_name = filter.resolved_base_branch(snapshot);
+            let base_tip = base_name
+                .as_deref()
+                .and_then(&resolve_branch_tip)
+                .or_else(|| head_hash.clone());
+            if let Some(base_hash) = base_tip {
+                let base_ancestors = collect_ancestors(
+                    &snapshot.commits,
+                    &by_hash,
+                    std::slice::from_ref(&base_hash),
+                );
+                let mut seeds = vec![base_hash.clone()];
+                // Include every local branch, HEAD, and active worktree whose
+                // visible history connects back to the base branch.
+                let mut candidate_tips: Vec<String> = local_branch_tips.values().cloned().collect();
+                if let Some(h) = &head_hash {
+                    candidate_tips.push(h.clone());
+                }
+                candidate_tips.extend(worktree_tips.iter().cloned());
+                for tip in candidate_tips {
+                    let lineage =
+                        collect_ancestors(&snapshot.commits, &by_hash, std::slice::from_ref(&tip));
+                    if lineage.iter().any(|h| base_ancestors.contains(h)) {
+                        seeds.push(tip);
+                    }
+                }
+                Some(collect_ancestors(&snapshot.commits, &by_hash, &seeds))
+            } else {
+                None
+            }
+        }
+    };
+
+    // Combine Step 1 and Step 2 in original snapshot order.
+    let mut scoped: Vec<Commit> = snapshot
+        .commits
+        .iter()
+        .filter(|commit| {
+            let id = commit_full_id(commit);
+            let ok_remote = allowed_after_remote_filter
+                .as_ref()
+                .is_none_or(|set| set.contains(id));
+            let ok_scope = scope_allowed.as_ref().is_none_or(|set| set.contains(id));
+            ok_remote && ok_scope
+        })
+        .cloned()
+        .collect();
+
+    if scoped.is_empty() {
+        return snapshot.commits.iter().take(1).cloned().collect();
+    }
+
+    // Step 3: Apply history depth limit.
+    match filter.depth {
+        CanvasDepth::Count(limit) => {
+            if limit == usize::MAX || scoped.len() <= limit {
+                return scoped;
+            }
+            let effective = limit.max(1);
+            let head_in_tail = head_hash.as_deref().and_then(|h| {
+                scoped
+                    .iter()
+                    .position(|c| commit_full_id(c) == h)
+                    .filter(|&pos| pos >= effective)
+            });
+            if let Some(head_pos) = head_in_tail {
+                let head_commit = scoped.remove(head_pos);
+                scoped.truncate(effective.saturating_sub(1));
+                scoped.push(head_commit);
+                // Re-sort by original snapshot index so graph order stays valid.
+                let order: HashMap<&str, usize> = snapshot
+                    .commits
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (commit_full_id(c), i))
+                    .collect();
+                scoped.sort_by_key(|c| order.get(commit_full_id(c)).copied().unwrap_or(usize::MAX));
+            } else {
+                scoped.truncate(effective);
+            }
+            scoped
+        }
+        CanvasDepth::SinceBase => {
+            // Find a base branch (preferring a branch distinct from current_branch
+            // if available, e.g., `main` while working on `feature/*`).
+            let explicit_base = match &filter.scope {
+                CanvasScope::BranchAndDerived { base_branch } => base_branch.clone(),
+                _ => None,
+            };
+            let base_tip = explicit_base
+                .as_deref()
+                .and_then(&resolve_branch_tip)
+                .or_else(|| {
+                    ["main", "master", "develop", "dev"]
+                        .into_iter()
+                        .filter(|&b| b != snapshot.current_branch)
+                        .find_map(&resolve_branch_tip)
+                })
+                .or_else(|| {
+                    filter
+                        .resolved_base_branch(snapshot)
+                        .as_deref()
+                        .and_then(&resolve_branch_tip)
+                });
+
+            let Some(base_hash) = base_tip else {
+                scoped.truncate(12);
+                return scoped;
+            };
+            let base_ancestors = collect_ancestors(
+                &snapshot.commits,
+                &by_hash,
+                std::slice::from_ref(&base_hash),
+            );
+            let ahead_count = scoped
+                .iter()
+                .filter(|c| !base_ancestors.contains(commit_full_id(c)))
+                .count();
+            if ahead_count == 0 {
+                scoped.truncate(10);
+                return scoped;
+            }
+
+            // Keep all commits ahead of base + up to 3 base context commits (starting
+            // at the merge-base / base tip so the fork point is clearly visible).
+            let mut kept = Vec::new();
+            let mut base_context_kept = 0usize;
+            for commit in scoped {
+                let id = commit_full_id(&commit);
+                if !base_ancestors.contains(id) {
+                    kept.push(commit);
+                } else if base_context_kept < 3 {
+                    base_context_kept += 1;
+                    kept.push(commit);
+                }
+            }
+            kept
+        }
+    }
+}
+
+/// Positions linked (non-current) active git worktrees in a strictly
+/// collision-free wing connected to each worktree's checked-out commit.
+fn layout_linked_worktrees(
+    commits: &[CommitCardNode],
+    worktrees: &[ObservedWorktree],
+    working_hub: &WorkingHubLayout,
+    base_commit_bounds: Option<CanvasRect>,
+    orientation: CanvasOrientation,
+) -> Vec<WorktreeBadgeNode> {
+    let mut matched: Vec<(&ObservedWorktree, &CommitCardNode)> = Vec::new();
+    for wt in worktrees {
+        if wt.is_current {
+            continue;
+        }
+        let target = wt
+            .head_hash
+            .as_deref()
+            .and_then(|h| {
+                commits
+                    .iter()
+                    .find(|c| c.full_hash == h || c.hash == h || c.full_hash.starts_with(h))
+            })
+            .or_else(|| {
+                wt.branch.as_deref().and_then(|branch| {
+                    commits.iter().find(|c| {
+                        c.refs.iter().any(|r| {
+                            r.kind == BranchBadgeKind::LocalBranch && r.full_name == branch
+                        })
+                    })
+                })
+            });
+        if let Some(commit) = target {
+            matched.push((wt, commit));
+        }
+    }
+
+    if matched.is_empty() {
+        return Vec::new();
+    }
+
+    // Sort top-to-bottom by target commit position so wires avoid crossing.
+    matched.sort_by(|a, b| {
+        a.1.node_pos
+            .1
+            .partial_cmp(&b.1.node_pos.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                a.1.node_pos
+                    .0
+                    .partial_cmp(&b.1.node_pos.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    let mut badges = Vec::with_capacity(matched.len());
+    match orientation {
+        CanvasOrientation::Vertical => {
+            let min_commit_x = base_commit_bounds.map_or(0.0, |b| b.x);
+            let min_commit_y = base_commit_bounds.map_or(0.0, |b| b.y);
+            let badge_x = min_commit_x - WORKTREE_BADGE_WIDTH - 64.0;
+            let mut next_min_y = min_commit_y;
+
+            for (wt, commit) in matched {
+                let desired_y = commit.node_pos.1 - WORKTREE_BADGE_HEIGHT * 0.5;
+                let y = desired_y.max(next_min_y);
+                next_min_y = y + WORKTREE_BADGE_HEIGHT + WORKTREE_BADGE_GAP;
+                let rect = CanvasRect::new(badge_x, y, WORKTREE_BADGE_WIDTH, WORKTREE_BADGE_HEIGHT);
+                let start = commit.node_pos;
+                let end = (rect.right(), rect.center().1);
+                let dx = (start.0 - end.0).abs().max(36.0);
+                let handle = (dx * 0.45).min(120.0);
+                badges.push(WorktreeBadgeNode {
+                    name: wt.name.clone(),
+                    path: wt.path.clone(),
+                    branch: wt.branch.clone(),
+                    head_hash: commit.full_hash.clone(),
+                    dirty_files: wt.dirty_files,
+                    additions: wt.additions,
+                    deletions: wt.deletions,
+                    rect,
+                    wire_from_commit: (start, end),
+                    wire_ctrl1: (start.0 - handle, start.1),
+                    wire_ctrl2: (end.0 + handle, end.1),
+                });
+            }
+        }
+        CanvasOrientation::Horizontal => {
+            // Place linked worktrees cleanly in the right-hand open column below
+            // the Working Tree Hub and any expanded file satellites.
+            let mut cluster_bottom = working_hub.hub_rect.bottom();
+            for sat in &working_hub.satellites {
+                cluster_bottom = cluster_bottom.max(sat.rect.bottom());
+            }
+            if let Some(overflow) = working_hub.overflow_rect {
+                cluster_bottom = cluster_bottom.max(overflow.bottom());
+            }
+            let badge_x = working_hub.hub_rect.x;
+            let mut next_y = cluster_bottom + 28.0;
+
+            for (wt, commit) in matched {
+                let y = next_y;
+                next_y = y + WORKTREE_BADGE_HEIGHT + WORKTREE_BADGE_GAP;
+                let rect = CanvasRect::new(badge_x, y, WORKTREE_BADGE_WIDTH, WORKTREE_BADGE_HEIGHT);
+                let start = commit.node_pos;
+                let end = (rect.x, rect.center().1);
+                let dx = (end.0 - start.0).abs().max(40.0);
+                let handle = (dx * 0.45).min(180.0);
+                badges.push(WorktreeBadgeNode {
+                    name: wt.name.clone(),
+                    path: wt.path.clone(),
+                    branch: wt.branch.clone(),
+                    head_hash: commit.full_hash.clone(),
+                    dirty_files: wt.dirty_files,
+                    additions: wt.additions,
+                    deletions: wt.deletions,
+                    rect,
+                    wire_from_commit: (start, end),
+                    wire_ctrl1: (start.0 + handle, start.1),
+                    wire_ctrl2: (end.0 - handle, end.1),
+                });
+            }
+        }
+    }
+
+    badges
+}
+
+fn compute_scene_bounds(
+    commits: &[CommitCardNode],
+    hub: &WorkingHubLayout,
+    worktree_badges: &[WorktreeBadgeNode],
+) -> CanvasRect {
     let mut bounds = hub.hub_rect;
     for sat in &hub.satellites {
         bounds = bounds.union(&sat.rect);
     }
     if let Some(overflow) = &hub.overflow_rect {
         bounds = bounds.union(overflow);
+    }
+    for wt in worktree_badges {
+        bounds = bounds.union(&wt.rect);
     }
     for commit in commits {
         let dot_box = CanvasRect::new(
@@ -1128,6 +1840,7 @@ mod tests {
                 staged_count: 0,
                 unstaged_count: 1,
             },
+            worktrees: Vec::new(),
             timestamp_ms: 1000,
         };
 
@@ -1279,6 +1992,9 @@ mod tests {
         if let Some(overflow) = scene.working_hub.overflow_rect {
             labeled.push(("overflow".to_string(), overflow));
         }
+        for wt in &scene.worktree_badges {
+            labeled.push((format!("wt:{}", wt.name), wt.rect));
+        }
         for i in 0..labeled.len() {
             for j in (i + 1)..labeled.len() {
                 assert!(
@@ -1402,5 +2118,165 @@ mod tests {
         assert_ne!(src, tests);
         assert!(src.chars().count() <= 28);
         assert!(tests.chars().count() <= 28);
+    }
+
+    #[test]
+    fn canvas_filter_supports_scopes_depth_remote_hiding_and_worktrees_without_overlaps() {
+        let snapshot = ObserveSnapshot {
+            current_branch: "feature/live".into(),
+            head_hash: Some("feat2".into()),
+            commits: vec![
+                sample_commit(
+                    "rem01",
+                    "remote only stale",
+                    "",
+                    "refs/remotes/origin/stale-remote",
+                    "root0",
+                ),
+                sample_commit(
+                    "wt001",
+                    "worktree branch tip",
+                    "",
+                    "refs/heads/feature/wt-agent",
+                    "main1",
+                ),
+                sample_commit(
+                    "feat2",
+                    "HEAD feature commit 2",
+                    "",
+                    "HEAD -> refs/heads/feature/live",
+                    "feat1",
+                ),
+                sample_commit("feat1", "HEAD feature commit 1", "", "", "main1"),
+                sample_commit("main1", "main base tip", "", "refs/heads/main", "main0"),
+                sample_commit("main0", "main older", "", "", "root0"),
+                sample_commit("root0", "root", "", "", ""),
+                sample_commit("orph1", "unrelated orphan", "", "refs/heads/gh-pages", ""),
+            ],
+            working_tree: WorkingTreeSnapshot {
+                files: vec![
+                    sample_file("src/a.rs", "M", 12, 3),
+                    sample_file("src/b.rs", "A", 40, 0),
+                ],
+                total_additions: 52,
+                total_deletions: 3,
+                staged_count: 1,
+                unstaged_count: 1,
+            },
+            worktrees: vec![
+                ObservedWorktree {
+                    name: "mergeon".into(),
+                    path: "/repo/mergeon".into(),
+                    branch: Some("feature/live".into()),
+                    head_hash: Some("feat2".into()),
+                    is_main: true,
+                    is_current: true,
+                    dirty_files: 2,
+                    additions: 52,
+                    deletions: 3,
+                },
+                ObservedWorktree {
+                    name: "mergeon-agent-wt".into(),
+                    path: "/repo/mergeon-agent-wt".into(),
+                    branch: Some("feature/wt-agent".into()),
+                    head_hash: Some("wt001".into()),
+                    is_main: false,
+                    is_current: false,
+                    dirty_files: 3,
+                    additions: 88,
+                    deletions: 14,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Default filter hides remote-only branch `origin/stale-remote`.
+        let default_filtered = filter_snapshot_commits(&snapshot, &CanvasFilter::default());
+        assert!(!default_filtered.iter().any(|c| c.full_hash == "rem01"));
+        assert!(default_filtered.iter().any(|c| c.full_hash == "feat2"));
+
+        // 2. CurrentBranch shows only HEAD's direct lineage.
+        let current_only = filter_snapshot_commits(
+            &snapshot,
+            &CanvasFilter {
+                scope: CanvasScope::CurrentBranch,
+                ..CanvasFilter::default()
+            },
+        );
+        let current_hashes: HashSet<&str> =
+            current_only.iter().map(|c| c.full_hash.as_str()).collect();
+        assert!(current_hashes.contains("feat2"));
+        assert!(current_hashes.contains("main1"));
+        assert!(!current_hashes.contains("wt001"));
+        assert!(!current_hashes.contains("orph1"));
+
+        // 3. BranchAndDerived(main) keeps main + derived branches/worktrees, excludes orphan.
+        let derived = filter_snapshot_commits(
+            &snapshot,
+            &CanvasFilter {
+                scope: CanvasScope::BranchAndDerived {
+                    base_branch: Some("main".into()),
+                },
+                ..CanvasFilter::default()
+            },
+        );
+        let derived_hashes: HashSet<&str> = derived.iter().map(|c| c.full_hash.as_str()).collect();
+        assert!(derived_hashes.contains("main1"));
+        assert!(derived_hashes.contains("feat2"));
+        assert!(derived_hashes.contains("wt001"));
+        assert!(!derived_hashes.contains("orph1"));
+        assert!(!derived_hashes.contains("rem01"));
+
+        // 4. ActiveWorktrees keeps HEAD + linked worktree lineages only.
+        let wt_only = filter_snapshot_commits(
+            &snapshot,
+            &CanvasFilter {
+                scope: CanvasScope::ActiveWorktrees,
+                ..CanvasFilter::default()
+            },
+        );
+        let wt_hashes: HashSet<&str> = wt_only.iter().map(|c| c.full_hash.as_str()).collect();
+        assert!(wt_hashes.contains("feat2"));
+        assert!(wt_hashes.contains("wt001"));
+        assert!(!wt_hashes.contains("orph1"));
+
+        // 5. SinceBase keeps ahead commits + compact base context.
+        let since_base = filter_snapshot_commits(
+            &snapshot,
+            &CanvasFilter {
+                scope: CanvasScope::CurrentBranch,
+                depth: CanvasDepth::SinceBase,
+                ..CanvasFilter::default()
+            },
+        );
+        assert!(since_base.iter().any(|c| c.full_hash == "feat2"));
+        assert!(since_base.iter().any(|c| c.full_hash == "feat1"));
+        assert!(since_base.iter().any(|c| c.full_hash == "main1"));
+
+        // 6. Collapse satellites hides satellite cards while keeping hub totals.
+        let collapsed = CanvasScene::build_filtered(
+            &snapshot,
+            CanvasOrientation::Vertical,
+            &CanvasFilter {
+                collapse_satellites: true,
+                ..CanvasFilter::default()
+            },
+            &CanvasManualOffsets::default(),
+        );
+        assert!(collapsed.working_hub.satellites.is_empty());
+        assert_eq!(collapsed.working_hub.total_files, 2);
+
+        // 7. Linked worktree mini-hubs render with ZERO overlap in both orientations!
+        for orientation in [CanvasOrientation::Vertical, CanvasOrientation::Horizontal] {
+            let scene = CanvasScene::build_filtered(
+                &snapshot,
+                orientation,
+                &CanvasFilter::default(),
+                &CanvasManualOffsets::default(),
+            );
+            assert_eq!(scene.worktree_badges.len(), 1);
+            assert_eq!(scene.worktree_badges[0].name, "mergeon-agent-wt");
+            assert_zero_scene_overlaps(&scene);
+        }
     }
 }

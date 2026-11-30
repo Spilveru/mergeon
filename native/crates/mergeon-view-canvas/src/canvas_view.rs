@@ -41,8 +41,9 @@ use crate::anim::CanvasAnimator;
 use crate::camera::{Camera, DEFAULT_ZOOM, ZoomTier};
 use crate::colors::resolve_color;
 use crate::layout::{
-    BranchBadge, BranchBadgeKind, CanvasManualOffsets, CanvasOrientation, CanvasRect, CanvasScene,
-    CommitCardNode, FileSatelliteNode, compact_dir_prefix, eval_cubic_bezier, split_path,
+    BranchBadge, BranchBadgeKind, CanvasDepth, CanvasFilter, CanvasManualOffsets,
+    CanvasOrientation, CanvasRect, CanvasScene, CanvasScope, CommitCardNode, FileSatelliteNode,
+    WorktreeBadgeNode, compact_dir_prefix, eval_cubic_bezier, split_path,
 };
 
 /// Events emitted by [`CanvasView`] to its host shell.
@@ -142,6 +143,8 @@ pub struct CanvasView {
     last_heartbeat_ms: Option<u64>,
 
     orientation: CanvasOrientation,
+    filter: CanvasFilter,
+    filter_popover_open: bool,
     manual_offsets: CanvasManualOffsets,
     scene: CanvasScene,
     camera: Camera,
@@ -198,8 +201,14 @@ impl CanvasView {
         let diff_viewer = cx.new(|cx| DiffViewer::new(window, cx));
         let focus_handle = cx.focus_handle();
         let orientation = CanvasOrientation::Horizontal;
+        let filter = CanvasFilter::default();
         let snapshot = ObserveSnapshot::default();
-        let scene = CanvasScene::build(&snapshot, orientation);
+        let scene = CanvasScene::build_filtered(
+            &snapshot,
+            orientation,
+            &filter,
+            &CanvasManualOffsets::default(),
+        );
 
         let mut view = Self {
             source,
@@ -212,6 +221,8 @@ impl CanvasView {
             load_error: None,
             last_heartbeat_ms: None,
             orientation,
+            filter,
+            filter_popover_open: false,
             manual_offsets: CanvasManualOffsets::default(),
             scene,
             camera: Camera::new(),
@@ -312,6 +323,7 @@ impl CanvasView {
                 branches,
                 commits,
                 working_tree,
+                worktrees,
                 deltas,
                 timestamp_ms,
             } => {
@@ -335,6 +347,9 @@ impl CanvasView {
                 self.snapshot.branches = branches;
                 self.snapshot.commits = commits;
                 self.snapshot.working_tree = working_tree;
+                if !worktrees.is_empty() {
+                    self.snapshot.worktrees = worktrees;
+                }
                 self.snapshot.timestamp_ms = timestamp_ms;
                 self.has_loaded_snapshot = true;
                 self.rebuild_scene();
@@ -391,13 +406,63 @@ impl CanvasView {
     // -----------------------------------------------------------------------
 
     fn rebuild_scene(&mut self) {
-        self.scene =
-            CanvasScene::build_with_offsets(&self.snapshot, self.orientation, &self.manual_offsets);
+        self.scene = CanvasScene::build_filtered(
+            &self.snapshot,
+            self.orientation,
+            &self.filter,
+            &self.manual_offsets,
+        );
         if let Some(highlight) = &mut self.highlighted_branch {
             highlight.lineage = self.scene.lineage_hashes(&highlight.tip_hash);
         }
         if let Some(hovered) = &mut self.hovered_branch {
             hovered.lineage = self.scene.lineage_hashes(&hovered.tip_hash);
+        }
+    }
+
+    fn apply_filter_change(&mut self, recenter: bool, cx: &mut Context<Self>) {
+        self.manual_offsets.clear();
+        self.rebuild_scene();
+        if recenter {
+            self.center_on_head(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn set_scope(&mut self, scope: CanvasScope, cx: &mut Context<Self>) {
+        if self.filter.scope != scope {
+            self.filter.scope = scope;
+            self.apply_filter_change(true, cx);
+        }
+    }
+
+    fn set_depth(&mut self, depth: CanvasDepth, cx: &mut Context<Self>) {
+        if self.filter.depth != depth {
+            self.filter.depth = depth;
+            self.apply_filter_change(false, cx);
+        }
+    }
+
+    fn toggle_hide_remote_only(&mut self, cx: &mut Context<Self>) {
+        self.filter.hide_remote_only = !self.filter.hide_remote_only;
+        self.apply_filter_change(false, cx);
+    }
+
+    fn toggle_show_worktrees(&mut self, cx: &mut Context<Self>) {
+        self.filter.show_worktrees = !self.filter.show_worktrees;
+        self.apply_filter_change(false, cx);
+    }
+
+    fn toggle_collapse_satellites(&mut self, cx: &mut Context<Self>) {
+        self.filter.collapse_satellites = !self.filter.collapse_satellites;
+        self.apply_filter_change(false, cx);
+    }
+
+    fn reset_filter(&mut self, cx: &mut Context<Self>) {
+        if !self.filter.is_default() {
+            self.filter = CanvasFilter::default();
+            self.apply_filter_change(true, cx);
         }
     }
 
@@ -957,6 +1022,11 @@ impl CanvasView {
                 cx.stop_propagation();
                 self.toggle_orientation(cx);
             }
+            "f" => {
+                cx.stop_propagation();
+                self.filter_popover_open = !self.filter_popover_open;
+                cx.notify();
+            }
             "r" if !self.manual_offsets.is_empty() => {
                 cx.stop_propagation();
                 self.reset_manual_layout(cx);
@@ -977,6 +1047,10 @@ impl CanvasView {
                 if self.diff_drawer.is_some() {
                     cx.stop_propagation();
                     self.diff_drawer = None;
+                    cx.notify();
+                } else if self.filter_popover_open {
+                    cx.stop_propagation();
+                    self.filter_popover_open = false;
                     cx.notify();
                 } else if self.inspector.is_some() {
                     cx.stop_propagation();
@@ -1105,11 +1179,13 @@ impl CanvasView {
                             if let Some(target) = this.drag_target.take() {
                                 let was_click = !this.drag_moved;
                                 this.drag_moved = false;
-                                if was_click
-                                    && matches!(target, CanvasDragTarget::Pan)
-                                    && this.highlighted_branch.is_some()
-                                {
-                                    this.highlighted_branch = None;
+                                if was_click && matches!(target, CanvasDragTarget::Pan) {
+                                    if this.filter_popover_open {
+                                        this.filter_popover_open = false;
+                                    }
+                                    if this.highlighted_branch.is_some() {
+                                        this.highlighted_branch = None;
+                                    }
                                 }
                                 cx.notify();
                             }
@@ -1331,6 +1407,32 @@ impl CanvasView {
                         }
                     }
 
+                    // 4b. Commit -> Linked Worktree Mini-Hub curved dashed connectors
+                    for wt in &scene.worktree_badges {
+                        if !wt.rect.expanded(120.0).intersects(&world_viewport) {
+                            continue;
+                        }
+                        let wt_start = to_screen(wt.wire_from_commit.0);
+                        let wt_end = to_screen(wt.wire_from_commit.1);
+                        let wt_c1 = to_screen(wt.wire_ctrl1);
+                        let wt_c2 = to_screen(wt.wire_ctrl2);
+                        let wt_color: Hsla = if wt.is_clean() {
+                            with_alpha(palette.info, 0.55)
+                        } else {
+                            with_alpha(palette.warning, 0.85)
+                        };
+                        let wt_dash = (5.0 * camera.zoom).clamp(3.0, 8.0);
+                        let wt_gap = (4.0 * camera.zoom).clamp(2.5, 6.0);
+                        let mut wt_wire =
+                            PathBuilder::stroke(px((1.75 * camera.zoom).clamp(1.1, 2.6)))
+                                .dash_array(&[px(wt_dash), px(wt_gap)]);
+                        wt_wire.move_to(wt_start);
+                        wt_wire.cubic_bezier_to(wt_end, wt_c1, wt_c2);
+                        if let Ok(path) = wt_wire.build() {
+                            window.paint_path(path, wt_color);
+                        }
+                    }
+
                     // 5. Commit Nodes (dots, merge rings, HEAD aura, crystallize ripple, stems)
                     let dot_r = (5.5 * camera.zoom).clamp(3.2, 8.5);
                     for (idx, commit) in scene.commits.iter().enumerate() {
@@ -1515,7 +1617,168 @@ impl CanvasView {
             ));
         }
 
+        // Linked Active Git Worktrees (live mini-hubs)
+        for wt in &self.scene.worktree_badges {
+            if !wt.rect.expanded(80.0).intersects(&viewport) {
+                continue;
+            }
+            elements.push(self.render_worktree_badge_card(wt, cx));
+        }
+
         elements
+    }
+
+    fn render_worktree_badge_card(
+        &self,
+        wt: &WorktreeBadgeNode,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = *cx.palette();
+        let (sx, sy) = self.camera.world_to_screen((wt.rect.x, wt.rect.y));
+        let w = (wt.rect.width * self.camera.zoom).max(156.0);
+        let h = (wt.rect.height * self.camera.zoom).max(48.0);
+        let is_clean = wt.is_clean();
+        let accent: Hsla = if is_clean {
+            palette.info.into()
+        } else {
+            palette.warning.into()
+        };
+        let commit_hash = wt.head_hash.clone();
+        let branch_label = wt.branch.clone().unwrap_or_else(|| "detached".to_string());
+
+        div()
+            .id(SharedString::from(format!("canvas-wt-{}", wt.path)))
+            .absolute()
+            .left(px(sx))
+            .top(px(sy))
+            .w(px(w))
+            .min_h(px(h))
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(Radius::Lg.px(cx))
+            .bg(palette.bg_raised)
+            .border_1()
+            .border_color(with_alpha(accent, 0.55))
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(2.0), with_alpha(accent, 0.14)).blur_radius(px(10.0)),
+            ])
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(4.0))
+            .tooltip(mergeon_ui::tooltip(format!(
+                "Worktree: {}\nBranch: {}",
+                wt.path, branch_label
+            )))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.select_commit(commit_hash.clone(), cx);
+            }))
+            // Top row: folder icon + worktree name + dirty pill
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .min_w_0()
+                            .child(
+                                mergeon_ui::icon(Lucide::FolderTree)
+                                    .size(px(12.0))
+                                    .tone(IconTone::Muted),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(text::CAPTION)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_1)
+                                    .child(wt.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(Radius::Sm.px(cx))
+                            .bg(if is_clean {
+                                palette.info_soft
+                            } else {
+                                palette.warning_soft
+                            })
+                            .text_size(text::MICRO)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_clean {
+                                palette.info_foreground
+                            } else {
+                                palette.warning_soft_foreground
+                            })
+                            .child(if is_clean {
+                                "Clean".to_string()
+                            } else {
+                                format!("{}f", wt.dirty_files)
+                            }),
+                    ),
+            )
+            // Bottom row: branch name + +A -D stats
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .min_w_0()
+                            .text_size(text::MICRO)
+                            .text_color(palette.text_3)
+                            .child(
+                                mergeon_ui::icon(Lucide::GitBranch)
+                                    .size(px(10.0))
+                                    .tone(IconTone::Muted),
+                            )
+                            .child(div().truncate().child(branch_label)),
+                    )
+                    .when(!is_clean && (wt.additions > 0 || wt.deletions > 0), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(text::MICRO)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .when(wt.additions > 0, |s| {
+                                    s.child(
+                                        div()
+                                            .text_color(palette.diff_add_sign)
+                                            .child(format!("+{}", wt.additions)),
+                                    )
+                                })
+                                .when(wt.deletions > 0, |s| {
+                                    s.child(
+                                        div()
+                                            .text_color(palette.diff_del_sign)
+                                            .child(format!("-{}", wt.deletions)),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+            .into_any_element()
     }
 
     fn render_commit_card(
@@ -2027,6 +2290,7 @@ impl CanvasView {
                     )
                     .child(
                         div()
+                            .id("canvas-hub-collapse-satellites")
                             .px(px(6.0))
                             .py(px(1.5))
                             .rounded(Radius::Sm.px(cx))
@@ -2042,12 +2306,43 @@ impl CanvasView {
                             } else {
                                 palette.primary_soft_foreground
                             })
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .when(!is_clean, |el| {
+                                el.cursor_pointer()
+                                    .tooltip(mergeon_ui::tooltip(
+                                        if self.filter.collapse_satellites {
+                                            "Show file satellites"
+                                        } else {
+                                            "Collapse file satellites"
+                                        },
+                                    ))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_collapse_satellites(cx);
+                                    }))
+                            })
                             .child(if is_clean {
                                 "Clean".to_string()
                             } else if hub.total_files == 1 {
                                 "1 file".to_string()
                             } else {
                                 format!("{} files", hub.total_files)
+                            })
+                            .when(!is_clean, |el| {
+                                el.child(
+                                    mergeon_ui::icon(if self.filter.collapse_satellites {
+                                        Lucide::ChevronRight
+                                    } else {
+                                        Lucide::ChevronDown
+                                    })
+                                    .size(px(10.0))
+                                    .tone(IconTone::Current),
+                                )
                             }),
                     ),
             )
@@ -2517,6 +2812,56 @@ impl CanvasView {
                             .into_any_element()
                     }),
             )
+            // Compact Filter pill button (opens Scope / Depth / Display popover)
+            .child({
+                let is_custom_filter = !self.filter.is_default();
+                let filter_summary = self.filter.summary_label(&self.snapshot);
+                div()
+                    .id("canvas-filter-trigger")
+                    .floating_surface(cx)
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .when(self.filter_popover_open || is_custom_filter, |el| {
+                        el.border_color(palette.primary_soft_border)
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(text::CAPTION)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if self.filter_popover_open || is_custom_filter {
+                        palette.primary_text
+                    } else {
+                        palette.text_2
+                    })
+                    .tooltip(mergeon_ui::tooltip(
+                        "Filter Canvas scope, depth & worktrees (F)",
+                    ))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.filter_popover_open = !this.filter_popover_open;
+                        cx.notify();
+                    }))
+                    .child(mergeon_ui::icon(Lucide::ListFilter).size(px(12.0)).tone(
+                        if self.filter_popover_open || is_custom_filter {
+                            IconTone::Active
+                        } else {
+                            IconTone::Muted
+                        },
+                    ))
+                    .child(filter_summary)
+                    .child(
+                        mergeon_ui::icon(if self.filter_popover_open {
+                            Lucide::ChevronUp
+                        } else {
+                            Lucide::ChevronDown
+                        })
+                        .size(px(11.0))
+                        .tone(IconTone::Muted),
+                    )
+            })
             // Active branch lineage filter chip
             .when_some(self.highlighted_branch.clone(), |el, highlight| {
                 el.child(
@@ -2546,6 +2891,373 @@ impl CanvasView {
                 )
             })
             .into_any_element()
+    }
+
+    fn render_filter_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.filter_popover_open {
+            return None;
+        }
+        let palette = *cx.palette();
+        let is_default = self.filter.is_default();
+        let linked_worktree_count = self
+            .snapshot
+            .worktrees
+            .iter()
+            .filter(|w| !w.is_current)
+            .count();
+        let local_branches = CanvasFilter::available_local_branches(&self.snapshot);
+        let active_base_branch = self.filter.resolved_base_branch(&self.snapshot);
+        let is_derived_scope = matches!(self.filter.scope, CanvasScope::BranchAndDerived { .. });
+
+        let scope_btn = |id: &'static str,
+                         label: &'static str,
+                         selected: bool,
+                         target_scope: CanvasScope,
+                         cx: &mut Context<Self>| {
+            mergeon_ui::button(id)
+                .ghost()
+                .xs()
+                .label(label)
+                .selected(selected)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.set_scope(target_scope.clone(), cx);
+                }))
+        };
+
+        let depth_btn = |id: &'static str,
+                         label: &'static str,
+                         target_depth: CanvasDepth,
+                         selected: bool,
+                         cx: &mut Context<Self>| {
+            mergeon_ui::button(id)
+                .ghost()
+                .xs()
+                .label(label)
+                .selected(selected)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.set_depth(target_depth, cx);
+                }))
+        };
+
+        let mut base_branch_chips: Vec<AnyElement> = Vec::new();
+        if is_derived_scope {
+            for branch in local_branches.into_iter().take(10) {
+                let is_sel = active_base_branch.as_deref() == Some(branch.as_str());
+                let branch_for_click = branch.clone();
+                base_branch_chips.push(
+                    div()
+                        .id(SharedString::from(format!("canvas-base-branch-{branch}")))
+                        .px(px(7.0))
+                        .py(px(2.5))
+                        .rounded(Radius::Sm.px(cx))
+                        .bg(if is_sel {
+                            palette.primary_soft
+                        } else {
+                            palette.bg_inset
+                        })
+                        .border_1()
+                        .border_color(if is_sel {
+                            palette.primary_soft_border
+                        } else {
+                            palette.border_hair
+                        })
+                        .text_size(text::MICRO)
+                        .font_weight(if is_sel {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_sel {
+                            palette.primary_soft_foreground
+                        } else {
+                            palette.text_2
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.bg_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_scope(
+                                CanvasScope::BranchAndDerived {
+                                    base_branch: Some(branch_for_click.clone()),
+                                },
+                                cx,
+                            );
+                        }))
+                        .child(branch)
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let toggle_row = |id: &'static str,
+                          label: String,
+                          enabled: bool,
+                          on_toggle: fn(&mut Self, &mut Context<Self>),
+                          cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(Radius::Md.px(cx))
+                .hover(|s| s.bg(palette.bg_hover))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    on_toggle(this, cx);
+                }))
+                .child(
+                    div()
+                        .text_size(text::CAPTION)
+                        .text_color(palette.text_1)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .size(px(16.0))
+                        .rounded(Radius::Sm.px(cx))
+                        .bg(if enabled {
+                            palette.primary
+                        } else {
+                            palette.bg_inset
+                        })
+                        .border_1()
+                        .border_color(if enabled {
+                            palette.primary
+                        } else {
+                            palette.border_control
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(palette.primary_foreground)
+                        .when(enabled, |el| {
+                            el.child(
+                                mergeon_ui::icon(Lucide::Check)
+                                    .size(px(11.0))
+                                    .tone(IconTone::Current),
+                            )
+                        }),
+                )
+        };
+
+        let shown = self.scene.commits.len();
+        let total = self.scene.total_snapshot_commits;
+        let worktrees_toggle_label = if linked_worktree_count > 0 {
+            format!("Show linked worktrees ({linked_worktree_count})")
+        } else {
+            "Show linked worktrees".to_string()
+        };
+
+        Some(
+            div()
+                .id("canvas-filter-popover")
+                .absolute()
+                .top(px(56.0))
+                .left(px(14.0))
+                .w(px(332.0))
+                .floating_surface(cx)
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                // Section 1: Scope
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(text::MICRO)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_3)
+                                .child("BRANCH SCOPE"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(scope_btn(
+                                    "canvas-scope-all",
+                                    "All",
+                                    matches!(self.filter.scope, CanvasScope::AllBranches),
+                                    CanvasScope::AllBranches,
+                                    cx,
+                                ))
+                                .child(scope_btn(
+                                    "canvas-scope-derived",
+                                    "Branch + derived",
+                                    is_derived_scope,
+                                    CanvasScope::BranchAndDerived {
+                                        base_branch: active_base_branch.clone(),
+                                    },
+                                    cx,
+                                ))
+                                .child(scope_btn(
+                                    "canvas-scope-current",
+                                    "Current",
+                                    matches!(self.filter.scope, CanvasScope::CurrentBranch),
+                                    CanvasScope::CurrentBranch,
+                                    cx,
+                                ))
+                                .child(scope_btn(
+                                    "canvas-scope-worktrees",
+                                    "Worktrees",
+                                    matches!(self.filter.scope, CanvasScope::ActiveWorktrees),
+                                    CanvasScope::ActiveWorktrees,
+                                    cx,
+                                )),
+                        )
+                        .when(is_derived_scope && !base_branch_chips.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .pt(px(4.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(text::MICRO)
+                                            .text_color(palette.text_3)
+                                            .child("Base branch"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(4.0))
+                                            .children(base_branch_chips),
+                                    ),
+                            )
+                        }),
+                )
+                .child(div().h(px(1.0)).w_full().bg(palette.border_hair))
+                // Section 2: History Depth
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(text::MICRO)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_3)
+                                .child("COMMIT DEPTH"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(depth_btn(
+                                    "canvas-depth-10",
+                                    "10",
+                                    CanvasDepth::Count(10),
+                                    self.filter.depth == CanvasDepth::Count(10),
+                                    cx,
+                                ))
+                                .child(depth_btn(
+                                    "canvas-depth-25",
+                                    "25",
+                                    CanvasDepth::Count(25),
+                                    self.filter.depth == CanvasDepth::Count(25),
+                                    cx,
+                                ))
+                                .child(depth_btn(
+                                    "canvas-depth-50",
+                                    "50",
+                                    CanvasDepth::Count(50),
+                                    self.filter.depth == CanvasDepth::Count(50),
+                                    cx,
+                                ))
+                                .child(depth_btn(
+                                    "canvas-depth-120",
+                                    "120",
+                                    CanvasDepth::Count(120),
+                                    self.filter.depth == CanvasDepth::Count(120),
+                                    cx,
+                                ))
+                                .child(depth_btn(
+                                    "canvas-depth-since-base",
+                                    "Since base",
+                                    CanvasDepth::SinceBase,
+                                    self.filter.depth == CanvasDepth::SinceBase,
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(div().h(px(1.0)).w_full().bg(palette.border_hair))
+                // Section 3: Display toggles
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(toggle_row(
+                            "canvas-toggle-hide-remote",
+                            "Hide remote-only branches".to_string(),
+                            self.filter.hide_remote_only,
+                            Self::toggle_hide_remote_only,
+                            cx,
+                        ))
+                        .child(toggle_row(
+                            "canvas-toggle-worktrees",
+                            worktrees_toggle_label,
+                            self.filter.show_worktrees,
+                            Self::toggle_show_worktrees,
+                            cx,
+                        ))
+                        .child(toggle_row(
+                            "canvas-toggle-collapse-sats",
+                            "Collapse file satellites".to_string(),
+                            self.filter.collapse_satellites,
+                            Self::toggle_collapse_satellites,
+                            cx,
+                        )),
+                )
+                // Footer: count summary + reset
+                .child(
+                    div()
+                        .pt(px(6.0))
+                        .border_t_1()
+                        .border_color(palette.border_hair)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(text::MICRO)
+                                .text_color(palette.text_3)
+                                .child(format!("Showing {shown} of {total} commits")),
+                        )
+                        .when(!is_default, |el| {
+                            el.child(
+                                mergeon_ui::button("canvas-filter-reset")
+                                    .ghost()
+                                    .xs()
+                                    .icon(Lucide::RotateCcw)
+                                    .label("Reset")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.reset_filter(cx);
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_top_right_hud(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3801,6 +4513,7 @@ impl Render for CanvasView {
         let vector_layer = self.render_vector_canvas(now, cx);
         let world_cards = self.render_world_cards(now, cx);
         let hud_left = self.render_top_left_hud(cx);
+        let filter_popover = self.render_filter_popover(cx);
         let hud_right = self.render_top_right_hud(cx);
         let inspector = self.render_inspector(cx);
         let diff_drawer = self.render_diff_drawer(now, cx);
@@ -3899,6 +4612,7 @@ impl Render for CanvasView {
             )
             // Floating HUD & overlays (outside viewport scroll/drag container)
             .child(hud_left)
+            .children(filter_popover)
             .child(hud_right)
             .children(inspector)
             .children(empty_or_error)

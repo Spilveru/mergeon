@@ -111,6 +111,27 @@ pub struct WorkingFileDelta {
     pub delta_deletions: i64,
 }
 
+/// Summary of an active git worktree linked to the observed repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservedWorktree {
+    pub name: String,
+    pub path: String,
+    pub branch: Option<String>,
+    pub head_hash: Option<String>,
+    pub is_main: bool,
+    pub is_current: bool,
+    pub dirty_files: usize,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+impl ObservedWorktree {
+    pub fn is_clean(&self) -> bool {
+        self.dirty_files == 0
+    }
+}
+
 /// Complete read-only snapshot of a repository for the Canvas view.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,6 +143,8 @@ pub struct ObserveSnapshot {
     pub branches: BranchesOverview,
     pub commits: Vec<Commit>,
     pub working_tree: WorkingTreeSnapshot,
+    #[serde(default)]
+    pub worktrees: Vec<ObservedWorktree>,
     pub timestamp_ms: u64,
 }
 
@@ -143,6 +166,8 @@ pub enum ObserveEvent {
         branches: BranchesOverview,
         commits: Vec<Commit>,
         working_tree: WorkingTreeSnapshot,
+        #[serde(default)]
+        worktrees: Vec<ObservedWorktree>,
         deltas: Vec<WorkingFileDelta>,
         timestamp_ms: u64,
     },

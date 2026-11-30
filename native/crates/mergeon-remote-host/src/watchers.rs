@@ -297,7 +297,7 @@ async fn run_repo_watch_loop(
                     if head_or_refs_changed {
                         read_local_snapshot(&path, DEFAULT_OBSERVE_COMMIT_LIMIT)
                             .map(|snap| RefreshOutcome::Full {
-                                snapshot: snap,
+                                snapshot: Box::new(snap),
                                 head_fp: next_head_fp,
                                 refs_fp: next_refs_fp,
                             })
@@ -318,6 +318,7 @@ async fn run_repo_watch_loop(
 
                 match outcome {
                     RefreshOutcome::Full { snapshot, head_fp, refs_fp } => {
+                        let snapshot = *snapshot;
                         let deltas = compute_working_tree_deltas(
                             &baseline.working_tree,
                             &snapshot.working_tree,
@@ -345,6 +346,7 @@ async fn run_repo_watch_loop(
                                     branches: snapshot.branches,
                                     commits: snapshot.commits,
                                     working_tree: snapshot.working_tree,
+                                    worktrees: snapshot.worktrees,
                                     deltas,
                                     timestamp_ms: now_timestamp_ms(),
                                 },
@@ -389,7 +391,7 @@ async fn run_repo_watch_loop(
 
 enum RefreshOutcome {
     Full {
-        snapshot: ObserveSnapshot,
+        snapshot: Box<ObserveSnapshot>,
         head_fp: Option<String>,
         refs_fp: Option<String>,
     },
