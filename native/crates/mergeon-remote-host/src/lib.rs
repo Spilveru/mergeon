@@ -17,6 +17,10 @@ pub use discovery::{
     RepoCatalog, default_mergeon_settings_path, describe_repository, read_mergeon_settings_repos,
     repo_id_for_path,
 };
-pub use server::{HostConfig, RemoteHostHandle, start_host, validate_bind_addr};
+pub use server::{
+    ADMIN_TOKEN_HEADER, AdminPairRequest, AdminPairResponse, AdminRevokeRequest,
+    AdminRevokeResponse, AdminStatusResponse, HostConfig, RUNTIME_FILE_NAME, RemoteHostHandle,
+    RuntimeInfo, start_host, validate_bind_addr,
+};
 pub use tailscale_env::{TailscaleIdentity, detect_tailscale_identity};
 pub use watchers::{RepoSubscription, RepoWatcherHub};

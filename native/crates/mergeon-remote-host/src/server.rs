@@ -23,10 +23,11 @@ use mergeon_remote_protocol::{
     ApiErrorResponse, BrowsePathRequest, BrowsePathResponse, CommitFilesResponse, DiffRequest,
     ExposureMode, HostInfoResponse, ObserveScope, PROTOCOL_VERSION, PairExchangeRequest,
     PairExchangeResponse, PairedSessionSummary, PairingUri, RepoListResponse, SseEnvelope,
-    StreamTicketRequest, is_allowed_peer_ip, verify_dpop_proof,
+    StreamTicketRequest, constant_time_eq, generate_random_token, is_allowed_peer_ip,
+    verify_dpop_proof,
 };
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -36,6 +37,62 @@ use crate::watchers::RepoWatcherHub;
 
 const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
 const MAX_SNAPSHOT_LIMIT: u32 = 500;
+
+/// HTTP header carrying the local-only admin token for `mergeon-watch` CLI subcommands.
+pub const ADMIN_TOKEN_HEADER: &str = "x-mergeon-admin-token";
+/// Filename inside `state_dir` storing the running host's bind address and local admin token (`0600`).
+pub const RUNTIME_FILE_NAME: &str = "runtime.json";
+
+/// Runtime metadata persisted to `<state_dir>/runtime.json` while a host is running.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeInfo {
+    pub pid: u32,
+    pub bind_addr: String,
+    pub advertise_host: String,
+    pub host_id: String,
+    pub label: String,
+    pub admin_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminStatusResponse {
+    pub pid: u32,
+    pub host_id: String,
+    pub label: String,
+    pub bind_addr: String,
+    pub advertise_host: String,
+    pub exposure_mode: ExposureMode,
+    pub allows_browse: bool,
+    pub sessions: Vec<PairedSessionSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminPairRequest {
+    pub ttl_secs: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminPairResponse {
+    pub pairing_uri: String,
+    pub code: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminRevokeRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminRevokeResponse {
+    pub revoked: bool,
+}
 
 type ResponseBody = BoxBody<Bytes, Infallible>;
 type BoxedResponse = Box<Response<ResponseBody>>;
@@ -56,6 +113,9 @@ pub struct HostConfig {
 struct ServerState {
     host_id: String,
     label: String,
+    bound_addr: SocketAddr,
+    advertise_host: String,
+    admin_token: String,
     catalog: RepoCatalog,
     auth: HostAuthStore,
     watchers: Arc<RepoWatcherHub>,
@@ -70,6 +130,7 @@ struct ServerState {
 pub struct RemoteHostHandle {
     bound_addr: SocketAddr,
     advertise_host: String,
+    runtime_file: Option<PathBuf>,
     state: Arc<ServerState>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     thread_handle: Mutex<Option<JoinHandle<()>>>,
@@ -130,6 +191,9 @@ impl RemoteHostHandle {
     }
 
     fn stop_internal(&self) {
+        if let Some(path) = &self.runtime_file {
+            let _ = std::fs::remove_file(path);
+        }
         let _ = self.state.shutdown_broadcast.send(());
         self.state.watchers.shutdown_all();
         if let Some(tx) = self
@@ -175,7 +239,10 @@ pub fn start_host(config: HostConfig) -> Result<RemoteHostHandle> {
     let host_id = config.host_id.clone();
     let label = config.label.clone();
     let bind_addr = config.bind_addr;
+    let configured_advertise = config.advertise_host.trim().to_string();
     let allow_non_tailscale = config.allow_non_tailscale_for_tests;
+    let admin_token = generate_random_token(32)?;
+    let admin_token_for_state = admin_token.clone();
 
     let thread_handle = std::thread::Builder::new()
         .name("mergeon-remote-host".to_string())
@@ -211,11 +278,24 @@ pub fn start_host(config: HostConfig) -> Result<RemoteHostHandle> {
                     }
                 };
 
+                let advertise_host = if configured_advertise.is_empty() {
+                    if bound_addr.ip().is_unspecified() {
+                        "127.0.0.1".to_string()
+                    } else {
+                        bound_addr.ip().to_string()
+                    }
+                } else {
+                    configured_advertise
+                };
+
                 let watchers = RepoWatcherHub::new(tokio::runtime::Handle::current());
                 let (shutdown_broadcast, _) = broadcast::channel::<()>(16);
                 let state = Arc::new(ServerState {
                     host_id,
                     label,
+                    bound_addr,
+                    advertise_host,
+                    admin_token: admin_token_for_state,
                     catalog,
                     auth,
                     watchers,
@@ -278,23 +358,55 @@ pub fn start_host(config: HostConfig) -> Result<RemoteHostHandle> {
         .recv()
         .map_err(|_| anyhow!("Remote Watch host thread terminated before startup completed"))??;
 
-    let advertise_host = if config.advertise_host.trim().is_empty() {
-        if bound_addr.ip().is_unspecified() {
-            "127.0.0.1".to_string()
-        } else {
-            bound_addr.ip().to_string()
-        }
+    let advertise_host = state.advertise_host.clone();
+    let runtime_file = if !config.state_dir.as_os_str().is_empty() {
+        let path = config.state_dir.join(RUNTIME_FILE_NAME);
+        let info = RuntimeInfo {
+            pid: std::process::id(),
+            bind_addr: bound_addr.to_string(),
+            advertise_host: advertise_host.clone(),
+            host_id: state.host_id.clone(),
+            label: state.label.clone(),
+            admin_token,
+        };
+        write_runtime_info(&path, &info)?;
+        Some(path)
     } else {
-        config.advertise_host.trim().to_string()
+        None
     };
 
     Ok(RemoteHostHandle {
         bound_addr,
         advertise_host,
+        runtime_file,
         state,
         shutdown_tx: Mutex::new(Some(shutdown_tx)),
         thread_handle: Mutex::new(Some(thread_handle)),
     })
+}
+
+fn write_runtime_info(path: &std::path::Path, info: &RuntimeInfo) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(info)?;
+    let tmp = path.with_extension("json.tmp");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, &bytes)?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 async fn handle_request(
@@ -319,6 +431,15 @@ async fn handle_request(
 
     match (method, segments.as_slice()) {
         (Method::GET, ["", "v1", "health"]) => handle_health(&state),
+        (Method::GET, ["", "v1", "admin", "status"]) => {
+            handle_admin_status(&state, peer_addr, &req)
+        }
+        (Method::POST, ["", "v1", "admin", "pair"]) => {
+            handle_admin_pair(state, peer_addr, req).await
+        }
+        (Method::POST, ["", "v1", "admin", "revoke"]) => {
+            handle_admin_revoke(state, peer_addr, req).await
+        }
         (Method::POST, ["", "v1", "auth", "pair"]) => handle_pair(state, req).await,
         (Method::POST, ["", "v1", "auth", "renew"]) => handle_renew(state, req).await,
         (Method::POST, ["", "v1", "auth", "stream-ticket"]) => {
@@ -339,6 +460,121 @@ async fn handle_request(
             handle_events(state, req, percent_decode(repo_id)).await
         }
         _ => error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Endpoint not found"),
+    }
+}
+
+fn verify_local_admin(
+    state: &ServerState,
+    peer_addr: SocketAddr,
+    req: &Request<Incoming>,
+) -> Result<(), BoxedResponse> {
+    let is_local_peer = peer_addr.ip().is_loopback() || peer_addr.ip() == state.bound_addr.ip();
+    if !is_local_peer {
+        return Err(Box::new(error_response(
+            StatusCode::FORBIDDEN,
+            "LOCAL_ADMIN_ONLY",
+            "Admin endpoints are restricted to the local host",
+        )));
+    }
+    let provided = req
+        .headers()
+        .get(ADMIN_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if !constant_time_eq(provided.as_bytes(), state.admin_token.as_bytes()) {
+        return Err(Box::new(error_response(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_ADMIN_TOKEN",
+            "Invalid or missing local admin token",
+        )));
+    }
+    Ok(())
+}
+
+fn handle_admin_status(
+    state: &ServerState,
+    peer_addr: SocketAddr,
+    req: &Request<Incoming>,
+) -> Response<ResponseBody> {
+    if let Err(resp) = verify_local_admin(state, peer_addr, req) {
+        return *resp;
+    }
+    let exposure_mode = state.catalog.exposure_mode();
+    let allows_browse = exposure_mode.allows_browse();
+    json_response(
+        StatusCode::OK,
+        &AdminStatusResponse {
+            pid: std::process::id(),
+            host_id: state.host_id.clone(),
+            label: state.label.clone(),
+            bind_addr: state.bound_addr.to_string(),
+            advertise_host: state.advertise_host.clone(),
+            exposure_mode,
+            allows_browse,
+            sessions: state.auth.list_sessions(),
+        },
+    )
+}
+
+async fn handle_admin_pair(
+    state: Arc<ServerState>,
+    peer_addr: SocketAddr,
+    req: Request<Incoming>,
+) -> Response<ResponseBody> {
+    if let Err(resp) = verify_local_admin(&state, peer_addr, &req) {
+        return *resp;
+    }
+    let body: AdminPairRequest = match read_json_body(req).await {
+        Ok(b) => b,
+        Err(resp) => return *resp,
+    };
+    let ttl = body.ttl_secs.clamp(30, 86_400);
+    match state.auth.create_pairing_code(ttl, None) {
+        Ok((_grant_id, code, expires_at)) => {
+            let uri = PairingUri {
+                scheme: "http".to_string(),
+                host: state.advertise_host.clone(),
+                port: state.bound_addr.port(),
+                code: code.clone(),
+                host_id: state.host_id.clone(),
+                host_label: state.label.clone(),
+            };
+            json_response(
+                StatusCode::OK,
+                &AdminPairResponse {
+                    pairing_uri: uri.to_uri_string(),
+                    code,
+                    expires_at,
+                },
+            )
+        }
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "PAIR_ERROR",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn handle_admin_revoke(
+    state: Arc<ServerState>,
+    peer_addr: SocketAddr,
+    req: Request<Incoming>,
+) -> Response<ResponseBody> {
+    if let Err(resp) = verify_local_admin(&state, peer_addr, &req) {
+        return *resp;
+    }
+    let body: AdminRevokeRequest = match read_json_body(req).await {
+        Ok(b) => b,
+        Err(resp) => return *resp,
+    };
+    match state.auth.revoke_session(&body.session_id) {
+        Ok(revoked) => json_response(StatusCode::OK, &AdminRevokeResponse { revoked }),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "REVOKE_ERROR",
+            err.to_string(),
+        ),
     }
 }
 
