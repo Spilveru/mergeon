@@ -440,7 +440,7 @@ impl CanvasView {
     fn set_depth(&mut self, depth: CanvasDepth, cx: &mut Context<Self>) {
         if self.filter.depth != depth {
             self.filter.depth = depth;
-            self.apply_filter_change(false, cx);
+            self.apply_filter_change(true, cx);
         }
     }
 
@@ -1044,7 +1044,13 @@ impl CanvasView {
                 self.step_diff_sibling(-1, cx);
             }
             "escape" => {
-                if self.diff_drawer.is_some() {
+                if self.drag_target.is_some() {
+                    cx.stop_propagation();
+                    self.drag_target = None;
+                    self.drag_moved = false;
+                    self.suppress_next_click = false;
+                    cx.notify();
+                } else if self.diff_drawer.is_some() {
                     cx.stop_propagation();
                     self.diff_drawer = None;
                     cx.notify();
@@ -1060,6 +1066,9 @@ impl CanvasView {
                     cx.stop_propagation();
                     self.highlighted_branch = None;
                     cx.notify();
+                } else if self.zen_mode {
+                    cx.stop_propagation();
+                    cx.emit(CanvasViewEvent::ToggleZenMode);
                 }
             }
             _ => {}
@@ -1082,7 +1091,6 @@ impl CanvasView {
         let viewport_cell = Rc::clone(&self.viewport_bounds);
         let highlighted = self.active_branch_highlight().cloned();
         let wire_phase = self.animator.wire_flow_phase(now);
-        let dragging = self.drag_target.is_some();
         let view_entity = cx.entity().clone();
 
         // Pre-resolve colors and animation states for the paint closure.
@@ -1114,84 +1122,93 @@ impl CanvasView {
                 bounds
             },
             move |bounds, _, window, _| {
-                // Global mouse drag tracking for camera panning and draggable canvas nodes
-                // so dragging stays smooth even if the cursor passes rapidly over cards.
-                if dragging {
-                    let entity_move = view_entity.clone();
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                        if phase != DispatchPhase::Bubble {
+                // Global Capture-phase mouse tracking for camera panning and draggable
+                // canvas nodes. Always registered (not gated on `dragging`) and in
+                // `DispatchPhase::Capture` so fast same-frame releases on Windows and
+                // card `.on_click` `stop_propagation()` calls can NEVER swallow MouseUp
+                // and leave a dragged card stuck to the cursor.
+                let entity_move = view_entity.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    entity_move.update(cx, |this, cx| {
+                        let Some(target) = this.drag_target.clone() else {
+                            return;
+                        };
+                        // Safety valve: if left button is no longer held (e.g. user
+                        // released outside the window), release drag immediately.
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            this.drag_target = None;
+                            this.drag_moved = false;
+                            cx.notify();
                             return;
                         }
-                        entity_move.update(cx, |this, cx| {
-                            let Some(target) = this.drag_target.clone() else {
-                                return;
-                            };
-                            let total_dx = f32::from(event.position.x - this.drag_start_pos.x);
-                            let total_dy = f32::from(event.position.y - this.drag_start_pos.y);
-                            if !this.drag_moved && total_dx.hypot(total_dy) < DRAG_THRESHOLD_PX {
-                                return;
-                            }
-                            let dx = f32::from(event.position.x - this.drag_last_pos.x);
-                            let dy = f32::from(event.position.y - this.drag_last_pos.y);
-                            if dx.abs() > 0.25 || dy.abs() > 0.25 {
-                                this.drag_moved = true;
-                                this.drag_last_pos = event.position;
-                                let zoom = this.camera.zoom.max(0.05);
-                                match target {
-                                    CanvasDragTarget::Pan => {
-                                        this.camera.pan_by(dx, dy);
-                                    }
-                                    CanvasDragTarget::Commit(hash) => {
-                                        this.suppress_next_click = true;
-                                        this.manual_offsets.translate_commit(
-                                            &hash,
-                                            dx / zoom,
-                                            dy / zoom,
-                                        );
-                                        this.rebuild_scene();
-                                    }
-                                    CanvasDragTarget::WorkingHub => {
-                                        this.suppress_next_click = true;
-                                        this.manual_offsets.translate_hub(dx / zoom, dy / zoom);
-                                        this.rebuild_scene();
-                                    }
-                                    CanvasDragTarget::Satellite(path) => {
-                                        this.suppress_next_click = true;
-                                        this.manual_offsets.translate_satellite(
-                                            &path,
-                                            dx / zoom,
-                                            dy / zoom,
-                                        );
-                                        this.rebuild_scene();
-                                    }
+                        let total_dx = f32::from(event.position.x - this.drag_start_pos.x);
+                        let total_dy = f32::from(event.position.y - this.drag_start_pos.y);
+                        if !this.drag_moved && total_dx.hypot(total_dy) < DRAG_THRESHOLD_PX {
+                            return;
+                        }
+                        let dx = f32::from(event.position.x - this.drag_last_pos.x);
+                        let dy = f32::from(event.position.y - this.drag_last_pos.y);
+                        if dx.abs() > 0.25 || dy.abs() > 0.25 {
+                            this.drag_moved = true;
+                            this.drag_last_pos = event.position;
+                            let zoom = this.camera.zoom.max(0.05);
+                            match target {
+                                CanvasDragTarget::Pan => {
+                                    this.camera.pan_by(dx, dy);
                                 }
-                                cx.notify();
+                                CanvasDragTarget::Commit(hash) => {
+                                    this.suppress_next_click = true;
+                                    this.manual_offsets.translate_commit(
+                                        &hash,
+                                        dx / zoom,
+                                        dy / zoom,
+                                    );
+                                    this.rebuild_scene();
+                                }
+                                CanvasDragTarget::WorkingHub => {
+                                    this.suppress_next_click = true;
+                                    this.manual_offsets.translate_hub(dx / zoom, dy / zoom);
+                                    this.rebuild_scene();
+                                }
+                                CanvasDragTarget::Satellite(path) => {
+                                    this.suppress_next_click = true;
+                                    this.manual_offsets.translate_satellite(
+                                        &path,
+                                        dx / zoom,
+                                        dy / zoom,
+                                    );
+                                    this.rebuild_scene();
+                                }
                             }
-                        });
+                            cx.notify();
+                        }
                     });
+                });
 
-                    let entity_up = view_entity.clone();
-                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                        if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
-                            return;
-                        }
-                        entity_up.update(cx, |this, cx| {
-                            if let Some(target) = this.drag_target.take() {
-                                let was_click = !this.drag_moved;
-                                this.drag_moved = false;
-                                if was_click && matches!(target, CanvasDragTarget::Pan) {
-                                    if this.filter_popover_open {
-                                        this.filter_popover_open = false;
-                                    }
-                                    if this.highlighted_branch.is_some() {
-                                        this.highlighted_branch = None;
-                                    }
+                let entity_up = view_entity.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                        return;
+                    }
+                    entity_up.update(cx, |this, cx| {
+                        if let Some(target) = this.drag_target.take() {
+                            let was_click = !this.drag_moved;
+                            this.drag_moved = false;
+                            if was_click && matches!(target, CanvasDragTarget::Pan) {
+                                if this.filter_popover_open {
+                                    this.filter_popover_open = false;
                                 }
-                                cx.notify();
+                                if this.highlighted_branch.is_some() {
+                                    this.highlighted_branch = None;
+                                }
                             }
-                        });
+                            cx.notify();
+                        }
                     });
-                }
+                });
 
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     let vw = f32::from(bounds.size.width);
@@ -2288,63 +2305,47 @@ impl CanvasView {
                                     .child("Working Tree"),
                             ),
                     )
-                    .child(
+                    .child(if is_clean {
                         div()
-                            .id("canvas-hub-collapse-satellites")
                             .px(px(6.0))
                             .py(px(1.5))
                             .rounded(Radius::Sm.px(cx))
-                            .bg(if is_clean {
-                                palette.success_soft
-                            } else {
-                                palette.primary_soft
-                            })
+                            .bg(palette.success_soft)
                             .text_size(text::MICRO)
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_clean {
-                                palette.success_soft_foreground
-                            } else {
-                                palette.primary_soft_foreground
-                            })
-                            .flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .when(!is_clean, |el| {
-                                el.cursor_pointer()
-                                    .tooltip(mergeon_ui::tooltip(
-                                        if self.filter.collapse_satellites {
-                                            "Show file satellites"
-                                        } else {
-                                            "Collapse file satellites"
-                                        },
-                                    ))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_collapse_satellites(cx);
-                                    }))
-                            })
-                            .child(if is_clean {
-                                "Clean".to_string()
-                            } else if hub.total_files == 1 {
-                                "1 file".to_string()
-                            } else {
-                                format!("{} files", hub.total_files)
-                            })
-                            .when(!is_clean, |el| {
-                                el.child(
-                                    mergeon_ui::icon(if self.filter.collapse_satellites {
+                            .text_color(palette.success_soft_foreground)
+                            .child("Clean")
+                            .into_any_element()
+                    } else {
+                        let label = if hub.total_files == 1 {
+                            "1 file".to_string()
+                        } else {
+                            format!("{} files", hub.total_files)
+                        };
+                        div()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                mergeon_ui::button("canvas-hub-collapse-satellites")
+                                    .ghost()
+                                    .xs()
+                                    .label(label)
+                                    .trailing_icon(if self.filter.collapse_satellites {
                                         Lucide::ChevronRight
                                     } else {
                                         Lucide::ChevronDown
                                     })
-                                    .size(px(10.0))
-                                    .tone(IconTone::Current),
-                                )
-                            }),
-                    ),
+                                    .tooltip(if self.filter.collapse_satellites {
+                                        "Show file satellites"
+                                    } else {
+                                        "Collapse file satellites"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_collapse_satellites(cx);
+                                    })),
+                            )
+                            .into_any_element()
+                    }),
             )
             // Stats row
             .child(
@@ -2815,51 +2816,40 @@ impl CanvasView {
             // Compact Filter pill button (opens Scope / Depth / Display popover)
             .child({
                 let is_custom_filter = !self.filter.is_default();
-                let filter_summary = self.filter.summary_label(&self.snapshot);
+                let shown = self.scene.commits.len();
+                let total = self.scene.total_snapshot_commits;
+                let base_summary = self.filter.summary_label(&self.snapshot);
+                let filter_summary = if total > 0 && shown < total {
+                    format!("{base_summary} ({shown}/{total})")
+                } else {
+                    base_summary
+                };
                 div()
-                    .id("canvas-filter-trigger")
                     .floating_surface(cx)
-                    .px(px(10.0))
-                    .py(px(6.0))
+                    .px(px(4.0))
+                    .py(px(3.0))
                     .when(self.filter_popover_open || is_custom_filter, |el| {
                         el.border_color(palette.primary_soft_border)
                     })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(text::CAPTION)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if self.filter_popover_open || is_custom_filter {
-                        palette.primary_text
-                    } else {
-                        palette.text_2
-                    })
-                    .tooltip(mergeon_ui::tooltip(
-                        "Filter Canvas scope, depth & worktrees (F)",
-                    ))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.filter_popover_open = !this.filter_popover_open;
-                        cx.notify();
-                    }))
-                    .child(mergeon_ui::icon(Lucide::ListFilter).size(px(12.0)).tone(
-                        if self.filter_popover_open || is_custom_filter {
-                            IconTone::Active
-                        } else {
-                            IconTone::Muted
-                        },
-                    ))
-                    .child(filter_summary)
                     .child(
-                        mergeon_ui::icon(if self.filter_popover_open {
-                            Lucide::ChevronUp
-                        } else {
-                            Lucide::ChevronDown
-                        })
-                        .size(px(11.0))
-                        .tone(IconTone::Muted),
+                        mergeon_ui::button("canvas-filter-trigger")
+                            .ghost()
+                            .xs()
+                            .icon(Lucide::ListFilter)
+                            .label(filter_summary)
+                            .trailing_icon(if self.filter_popover_open {
+                                Lucide::ChevronUp
+                            } else {
+                                Lucide::ChevronDown
+                            })
+                            .selected(self.filter_popover_open || is_custom_filter)
+                            .tooltip("Filter Canvas scope, depth & worktrees (F)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.filter_popover_open = !this.filter_popover_open;
+                                cx.notify();
+                            })),
                     )
             })
             // Active branch lineage filter chip
@@ -2997,52 +2987,17 @@ impl CanvasView {
                           on_toggle: fn(&mut Self, &mut Context<Self>),
                           cx: &mut Context<Self>| {
             div()
-                .id(id)
-                .px(px(8.0))
-                .py(px(5.0))
+                .px(px(6.0))
+                .py(px(4.0))
                 .rounded(Radius::Md.px(cx))
                 .hover(|s| s.bg(palette.bg_hover))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    on_toggle(this, cx);
-                }))
                 .child(
-                    div()
-                        .text_size(text::CAPTION)
-                        .text_color(palette.text_1)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .size(px(16.0))
-                        .rounded(Radius::Sm.px(cx))
-                        .bg(if enabled {
-                            palette.primary
-                        } else {
-                            palette.bg_inset
-                        })
-                        .border_1()
-                        .border_color(if enabled {
-                            palette.primary
-                        } else {
-                            palette.border_control
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(palette.primary_foreground)
-                        .when(enabled, |el| {
-                            el.child(
-                                mergeon_ui::icon(Lucide::Check)
-                                    .size(px(11.0))
-                                    .tone(IconTone::Current),
-                            )
-                        }),
+                    mergeon_ui::checkbox(id)
+                        .label(label)
+                        .checked(enabled)
+                        .on_change(cx.listener(move |this, _: &bool, _, cx| {
+                            on_toggle(this, cx);
+                        })),
                 )
         };
 
@@ -3162,6 +3117,13 @@ impl CanvasView {
                                 .items_center()
                                 .gap(px(4.0))
                                 .child(depth_btn(
+                                    "canvas-depth-5",
+                                    "5",
+                                    CanvasDepth::Count(5),
+                                    self.filter.depth == CanvasDepth::Count(5),
+                                    cx,
+                                ))
+                                .child(depth_btn(
                                     "canvas-depth-10",
                                     "10",
                                     CanvasDepth::Count(10),
@@ -3225,6 +3187,13 @@ impl CanvasView {
                             self.filter.collapse_satellites,
                             Self::toggle_collapse_satellites,
                             cx,
+                        ))
+                        .child(toggle_row(
+                            "canvas-toggle-reduced-motion",
+                            "Reduce animations & camera easing".to_string(),
+                            self.animator.reduced_motion,
+                            Self::toggle_reduced_motion,
+                            cx,
                         )),
                 )
                 // Footer: count summary + reset
@@ -3263,7 +3232,6 @@ impl CanvasView {
     fn render_top_right_hud(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
         let zoom_pct = format!("{}%", (self.camera.target_zoom * 100.0).round() as i32);
-        let reduced = self.animator.reduced_motion;
         let orient_icon = match self.orientation {
             CanvasOrientation::Horizontal => Lucide::GitCommitHorizontal,
             CanvasOrientation::Vertical => Lucide::GitCommitVertical,
@@ -3359,23 +3327,6 @@ impl CanvasView {
                     })),
             )
             .child(div().w(px(1.0)).h(px(14.0)).bg(palette.border))
-            // Reduced motion toggle
-            .child(
-                mergeon_ui::button("canvas-reduced-motion")
-                    .ghost()
-                    .xs()
-                    .icon(Lucide::Eye)
-                    .selected(reduced)
-                    .tooltip(if reduced {
-                        "Reduced motion enabled — click to re-enable live animations"
-                    } else {
-                        "Reduce motion (disables pulse & camera easing)"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_reduced_motion(cx);
-                    })),
-            )
             // Zen mode toggle
             .child(
                 mergeon_ui::button("canvas-zen-mode")
@@ -3384,7 +3335,7 @@ impl CanvasView {
                     .icon(Lucide::Minimize2)
                     .label(if self.zen_mode { "Exit Zen" } else { "Zen" })
                     .selected(self.zen_mode)
-                    .tooltip("Toggle Zen Mode (Z)")
+                    .tooltip("Toggle Zen Mode (Z / Esc to exit)")
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
                         cx.emit(CanvasViewEvent::ToggleZenMode);
@@ -4707,5 +4658,475 @@ mod tests {
         assert_eq!(cycle_sibling_index(Some(2), 3, 1), Some(0));
         assert_eq!(cycle_sibling_index(Some(0), 3, -1), Some(2));
         assert_eq!(cycle_sibling_index(None, 3, -1), Some(2));
+    }
+
+    // -----------------------------------------------------------------------
+    // Real GPUI Interactive Tests (drag/release, clicks, filters, Zen mode)
+    // -----------------------------------------------------------------------
+
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        AnyWindowHandle, Modifiers, PlatformInput, TestAppContext, WindowBounds, WindowOptions,
+    };
+    use mergeon_git_query::{BranchesOverview, Commit};
+    use mergeon_observe::{ObservedWorktree, WorkingTreeSnapshot};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StaticObserveSource {
+        snapshot: ObserveSnapshot,
+    }
+
+    impl ObserveSource for StaticObserveSource {
+        fn source_kind(&self) -> ObserveSourceKind {
+            ObserveSourceKind::Local
+        }
+
+        fn snapshot(&self, _commit_limit: u32) -> anyhow::Result<ObserveSnapshot> {
+            Ok(self.snapshot.clone())
+        }
+
+        fn commit_files(&self, _commit_hash: &str) -> anyhow::Result<Vec<FileChange>> {
+            Ok(vec![FileChange {
+                path: "src/canvas.rs".into(),
+                status: "M".into(),
+                additions: 12,
+                deletions: 4,
+            }])
+        }
+
+        fn file_diff(
+            &self,
+            _target: &ObserveDiffTarget,
+            _options: &DiffOptions,
+        ) -> anyhow::Result<DiffPayload> {
+            Ok(DiffPayload {
+                diff: "@@ -1,1 +1,2 @@\n-old\n+new\n+line\n".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn test_commit(hash: &str, message: &str, refs: &str, parents: &str) -> Commit {
+        Commit {
+            hash: hash.chars().take(7).collect(),
+            full_hash: hash.to_string(),
+            message: message.to_string(),
+            author: "Spilveru".to_string(),
+            email: "dev@example.com".to_string(),
+            date: "2026-11-30T10:00:00Z".to_string(),
+            body: String::new(),
+            refs: refs.to_string(),
+            parents: parents.to_string(),
+        }
+    }
+
+    fn test_file(path: &str, add: u64, del: u64) -> WorkingFileEntry {
+        WorkingFileEntry {
+            path: path.to_string(),
+            status: "M".to_string(),
+            staged: false,
+            unstaged: true,
+            untracked: false,
+            additions: add,
+            deletions: del,
+            staged_additions: 0,
+            staged_deletions: 0,
+            unstaged_additions: add,
+            unstaged_deletions: del,
+        }
+    }
+
+    fn sample_rich_snapshot() -> ObserveSnapshot {
+        ObserveSnapshot {
+            repo_name: "mergeon".into(),
+            repo_path: "/tmp/mergeon".into(),
+            current_branch: "feature/live".into(),
+            head_hash: Some("feat2".into()),
+            branches: BranchesOverview {
+                current: "feature/live".into(),
+                all: vec![
+                    "feature/live".into(),
+                    "main".into(),
+                    "feature/wt-agent".into(),
+                    "feature/old-experiment".into(),
+                ],
+                ..Default::default()
+            },
+            commits: vec![
+                test_commit(
+                    "rem01",
+                    "remote-only stale",
+                    "refs/remotes/origin/stale",
+                    "root0",
+                ),
+                test_commit(
+                    "wt001",
+                    "worktree branch tip",
+                    "refs/heads/feature/wt-agent",
+                    "main1",
+                ),
+                test_commit(
+                    "feat2",
+                    "HEAD feature commit 2",
+                    "HEAD -> refs/heads/feature/live",
+                    "feat1",
+                ),
+                test_commit("feat1", "HEAD feature commit 1", "", "main1"),
+                test_commit("main1", "main base tip", "refs/heads/main", "main0"),
+                test_commit(
+                    "old01",
+                    "old experiment from main0",
+                    "refs/heads/feature/old-experiment",
+                    "main0",
+                ),
+                test_commit("main0", "main older", "", "root0"),
+                test_commit("root0", "initial root", "", ""),
+            ],
+            working_tree: WorkingTreeSnapshot {
+                files: vec![
+                    test_file("src/a.rs", 20, 4),
+                    test_file("src/b.rs", 10, 2),
+                    test_file("docs/readme.md", 5, 0),
+                ],
+                total_additions: 35,
+                total_deletions: 6,
+                staged_count: 0,
+                unstaged_count: 3,
+            },
+            worktrees: vec![
+                ObservedWorktree {
+                    name: "mergeon".into(),
+                    path: "/tmp/mergeon".into(),
+                    branch: Some("feature/live".into()),
+                    head_hash: Some("feat2".into()),
+                    is_main: true,
+                    is_current: true,
+                    dirty_files: 3,
+                    additions: 35,
+                    deletions: 6,
+                },
+                ObservedWorktree {
+                    name: "mergeon-agent-wt".into(),
+                    path: "/tmp/mergeon-agent-wt".into(),
+                    branch: Some("feature/wt-agent".into()),
+                    head_hash: Some("wt001".into()),
+                    is_main: false,
+                    is_current: false,
+                    dirty_files: 2,
+                    additions: 40,
+                    deletions: 5,
+                },
+            ],
+            timestamp_ms: 1000,
+        }
+    }
+
+    fn mount_canvas(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<CanvasView>) {
+        cx.executor().allow_parking();
+        cx.update(mergeon_ui::init);
+        let source = Arc::new(StaticObserveSource {
+            snapshot: sample_rich_snapshot(),
+        });
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(1280.0), px(800.0)),
+            ))),
+            ..Default::default()
+        };
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| {
+                    CanvasView::new(source, ObserveConnectionState::Local, true, window, cx)
+                })
+            })
+            .expect("test canvas window")
+        });
+        cx.run_until_parked();
+        // Render two frames so initial viewport measurement and camera framing settle.
+        for _ in 0..2 {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("render frame");
+            cx.run_until_parked();
+        }
+        (window, view)
+    }
+
+    fn mouse_down(pos: Point<Pixels>) -> PlatformInput {
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: pos,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        })
+    }
+
+    fn mouse_move(pos: Point<Pixels>, pressed_button: Option<MouseButton>) -> PlatformInput {
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: pos,
+            pressed_button,
+            modifiers: Modifiers::default(),
+        })
+    }
+
+    fn mouse_up(pos: Point<Pixels>) -> PlatformInput {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: pos,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        })
+    }
+
+    fn screen_center_of_rect(view: &CanvasView, rect: CanvasRect) -> Point<Pixels> {
+        let bounds = view.viewport_bounds.get();
+        let (sx, sy) = view.camera.world_to_screen(rect.center());
+        point(bounds.origin.x + px(sx), bounds.origin.y + px(sy))
+    }
+
+    #[gpui_kit::test]
+    async fn dragging_commit_card_moves_it_releases_on_mouseup_and_tidy_resets(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, view) = mount_canvas(cx);
+
+        let start = view.read_with(cx, |v, _| {
+            let commit = v
+                .scene
+                .commit_by_hash("feat2")
+                .expect("HEAD commit card must be in scene");
+            screen_center_of_rect(v, commit.card_rect)
+        });
+        let mid = point(start.x + px(84.0), start.y + px(36.0));
+        let after = point(mid.x + px(140.0), mid.y + px(70.0));
+
+        // 1. Drag commit card and release directly over the moved card.
+        cx.update_window(window, |_, window, cx| {
+            let _ = window.dispatch_event(mouse_down(start), cx);
+            window.render_frame(cx);
+            let _ = window.dispatch_event(mouse_move(mid, Some(MouseButton::Left)), cx);
+            window.render_frame(cx);
+            let _ = window.dispatch_event(mouse_up(mid), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let (offset_after_drop, drag_active, inspector_open) = view.read_with(cx, |v, _| {
+            (
+                v.manual_offsets.commits.get("feat2").copied(),
+                v.drag_target.is_some(),
+                v.inspector.is_some(),
+            )
+        });
+        assert!(
+            offset_after_drop.is_some_and(|(dx, dy)| dx.abs() > 50.0 && dy.abs() > 20.0),
+            "expected commit card offset to reflect drag, got {offset_after_drop:?}"
+        );
+        assert!(
+            !drag_active,
+            "drag_target must be cleared on MouseUp over card (never stick!)"
+        );
+        assert!(
+            !inspector_open,
+            "dragging a card must not accidentally open Commit Inspector on release"
+        );
+
+        // 2. Subsequent mouse motion must NOT keep dragging the card.
+        cx.update_window(window, |_, window, cx| {
+            let _ = window.dispatch_event(mouse_move(after, None), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let offset_after_move =
+            view.read_with(cx, |v, _| v.manual_offsets.commits.get("feat2").copied());
+        assert_eq!(offset_after_move, offset_after_drop);
+
+        // 3. Tidy button must appear and reset offsets back to clean auto-layout.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let _ = window.find("canvas-tidy-layout");
+            window.click("canvas-tidy-layout", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.manual_offsets.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    async fn fast_same_frame_drag_and_off_window_release_never_stick(cx: &mut TestAppContext) {
+        let (window, view) = mount_canvas(cx);
+
+        let start = view.read_with(cx, |v, _| {
+            screen_center_of_rect(v, v.scene.working_hub.hub_rect)
+        });
+        let end = point(start.x + px(48.0), start.y + px(24.0));
+
+        // Same-frame Down + Move + Up without intermediate render_frame (Windows batch!).
+        cx.update_window(window, |_, window, cx| {
+            let _ = window.dispatch_event(mouse_down(start), cx);
+            let _ = window.dispatch_event(mouse_move(end, Some(MouseButton::Left)), cx);
+            let _ = window.dispatch_event(mouse_up(end), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            view.read_with(cx, |v, _| v.drag_target.is_none()),
+            "same-frame drag + release must never leave drag_target stuck"
+        );
+
+        // Off-window release: Down + Move(Left), then Move(None) without MouseUp.
+        cx.update_window(window, |_, window, cx| {
+            let _ = window.dispatch_event(mouse_down(end), cx);
+            window.render_frame(cx);
+            let _ = window.dispatch_event(
+                mouse_move(point(end.x + px(20.0), end.y), Some(MouseButton::Left)),
+                cx,
+            );
+            let _ = window.dispatch_event(mouse_move(point(end.x + px(40.0), end.y), None), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            view.read_with(cx, |v, _| v.drag_target.is_none()),
+            "Move with pressed_button=None must immediately release drag"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_commit_card_without_dragging_opens_inspector(cx: &mut TestAppContext) {
+        let (window, view) = mount_canvas(cx);
+        let center = view.read_with(cx, |v, _| {
+            let commit = v
+                .scene
+                .commit_by_hash("feat2")
+                .expect("HEAD commit card must be in scene");
+            screen_center_of_rect(v, commit.card_rect)
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            let _ = window.dispatch_event(mouse_down(center), cx);
+            let _ = window.dispatch_event(mouse_up(center), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            view.read_with(cx, |v, _| v.inspector.clone()),
+            Some(InspectorPanel::Commit("feat2".into()))
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn filter_popover_scope_depth_toggles_and_collapse_satellites_update_scene(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, view) = mount_canvas(cx);
+
+        // Open Filter popover
+        cx.update_window(window, |_, window, cx| {
+            window.click("canvas-filter-trigger", cx);
+            window.render_frame(cx);
+            let _ = window.find("canvas-scope-current");
+        })
+        .unwrap();
+
+        // Scope: Current branch (must hide wt001 and old01)
+        cx.update_window(window, |_, window, cx| {
+            window.click("canvas-scope-current", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let current_hashes: HashSet<String> = view.read_with(cx, |v, _| {
+            v.scene
+                .commits
+                .iter()
+                .map(|c| c.full_hash.clone())
+                .collect()
+        });
+        assert!(current_hashes.contains("feat2"));
+        assert!(!current_hashes.contains("wt001"));
+        assert!(!current_hashes.contains("old01"));
+
+        // Scope: Branch + derived (main) -> keeps main1 + feat2 + wt001, excludes old01!
+        cx.update_window(window, |_, window, cx| {
+            window.click("canvas-scope-derived", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let derived_hashes: HashSet<String> = view.read_with(cx, |v, _| {
+            v.scene
+                .commits
+                .iter()
+                .map(|c| c.full_hash.clone())
+                .collect()
+        });
+        assert!(derived_hashes.contains("main1"));
+        assert!(derived_hashes.contains("feat2"));
+        assert!(derived_hashes.contains("wt001"));
+        assert!(!derived_hashes.contains("old01"));
+
+        // Depth: 5 commits max
+        cx.update_window(window, |_, window, cx| {
+            window.click("canvas-depth-5", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(view.read_with(cx, |v, _| v.scene.commits.len() <= 5));
+
+        // Collapse satellites + Reduce motion toggles
+        cx.update_window(window, |_, window, cx| {
+            window.click("canvas-toggle-collapse-sats", cx);
+            window.click("canvas-toggle-reduced-motion", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(view.read_with(cx, |v, _| v.scene.working_hub.satellites.is_empty()));
+        assert!(view.read_with(cx, |v, _| v.animator.reduced_motion));
+
+        // Reset filter restores default
+        cx.update_window(window, |_, window, cx| {
+            window.click("canvas-filter-reset", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(view.read_with(cx, |v, _| v.filter.is_default()));
+    }
+
+    #[gpui_kit::test]
+    async fn zen_button_and_hub_collapse_pill_work_reliably(cx: &mut TestAppContext) {
+        let (window, view) = mount_canvas(cx);
+        let zen_toggles = Arc::new(AtomicUsize::new(0));
+        let zen_counter = Arc::clone(&zen_toggles);
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&view, move |_, event: &CanvasViewEvent, _| {
+                if matches!(event, CanvasViewEvent::ToggleZenMode) {
+                    zen_counter.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        });
+
+        // Click Zen button in top-right HUD -> emits ToggleZenMode
+        cx.update_window(window, |_, window, cx| {
+            window.click("canvas-zen-mode", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(zen_toggles.load(Ordering::SeqCst), 1);
+
+        // Collapse satellites pill directly on Working Tree Hub -> folds without opening inspector
+        cx.update_window(window, |_, window, cx| {
+            window.click("canvas-hub-collapse-satellites", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.filter.collapse_satellites));
+        assert!(view.read_with(cx, |v, _| v.scene.working_hub.satellites.is_empty()));
+        assert!(view.read_with(cx, |v, _| v.inspector.is_none()));
     }
 }

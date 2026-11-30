@@ -1447,14 +1447,10 @@ pub fn filter_snapshot_commits(snapshot: &ObserveSnapshot, filter: &CanvasFilter
                 .and_then(&resolve_branch_tip)
                 .or_else(|| head_hash.clone());
             if let Some(base_hash) = base_tip {
-                let base_ancestors = collect_ancestors(
-                    &snapshot.commits,
-                    &by_hash,
-                    std::slice::from_ref(&base_hash),
-                );
                 let mut seeds = vec![base_hash.clone()];
-                // Include every local branch, HEAD, and active worktree whose
-                // visible history connects back to the base branch.
+                // Include every local branch, HEAD, and active worktree that
+                // genuinely derives from `base_hash` (i.e. `base_hash` is an
+                // ancestor of that tip, not merely sharing an old root commit).
                 let mut candidate_tips: Vec<String> = local_branch_tips.values().cloned().collect();
                 if let Some(h) = &head_hash {
                     candidate_tips.push(h.clone());
@@ -1463,7 +1459,7 @@ pub fn filter_snapshot_commits(snapshot: &ObserveSnapshot, filter: &CanvasFilter
                 for tip in candidate_tips {
                     let lineage =
                         collect_ancestors(&snapshot.commits, &by_hash, std::slice::from_ref(&tip));
-                    if lineage.iter().any(|h| base_ancestors.contains(h)) {
+                    if lineage.contains(&base_hash) {
                         seeds.push(tip);
                     }
                 }
@@ -2149,6 +2145,13 @@ mod tests {
                 ),
                 sample_commit("feat1", "HEAD feature commit 1", "", "", "main1"),
                 sample_commit("main1", "main base tip", "", "refs/heads/main", "main0"),
+                sample_commit(
+                    "old01",
+                    "stale branch from older main",
+                    "",
+                    "refs/heads/feature/old-experiment",
+                    "main0",
+                ),
                 sample_commit("main0", "main older", "", "", "root0"),
                 sample_commit("root0", "root", "", "", ""),
                 sample_commit("orph1", "unrelated orphan", "", "refs/heads/gh-pages", ""),
@@ -2224,6 +2227,7 @@ mod tests {
         assert!(derived_hashes.contains("main1"));
         assert!(derived_hashes.contains("feat2"));
         assert!(derived_hashes.contains("wt001"));
+        assert!(!derived_hashes.contains("old01"));
         assert!(!derived_hashes.contains("orph1"));
         assert!(!derived_hashes.contains("rem01"));
 

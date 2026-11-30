@@ -16,3 +16,6 @@ mergeon-observe.workspace = true
 mergeon-ui.workspace = true
 mergeon-view-diff.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

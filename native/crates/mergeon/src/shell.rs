@@ -30,7 +30,7 @@ use mergeon_ui::{
     ActivePaletteExt, IconTone, Lucide, Radius, SpinnerColor, SpinnerSize, ThemePreference,
 };
 use mergeon_updater::UpdateStatus;
-use mergeon_view_canvas::CanvasView;
+use mergeon_view_canvas::{CanvasView, CanvasViewEvent};
 use mergeon_view_home::{HomeView, SettingsEvent, SettingsView};
 use mergeon_view_sidebar::{Sidebar, SidebarEvent};
 use mergeon_view_toolbar::{
@@ -515,6 +515,7 @@ enum RemoteStreamMessage {
 struct RemoteCanvasEntry {
     view: Entity<CanvasView>,
     _subscription: Option<mergeon_remote_client::EventSubscription>,
+    _event_subscription: Subscription,
     _pump: gpui_kit::Task<()>,
 }
 
@@ -1495,6 +1496,11 @@ impl AppShell {
                 workspace.update(cx, |workspace, cx| workspace.set_zen_mode(false, cx));
             }
         }
+        for remote in self.remote_canvases.values() {
+            remote
+                .view
+                .update(cx, |canvas, cx| canvas.set_zen_mode(false, cx));
+        }
     }
 
     fn workspace_for(
@@ -1609,11 +1615,24 @@ impl AppShell {
                 }
             }
         });
+        let tab_id_for_zen = tab.tab_id.clone();
+        let event_subscription =
+            cx.subscribe(&canvas, move |this, canvas, event: &CanvasViewEvent, cx| {
+                if let CanvasViewEvent::ToggleZenMode = event
+                    && this.shown.active_remote_tab_id.as_deref() == Some(tab_id_for_zen.as_str())
+                {
+                    this.zen_mode = !this.zen_mode;
+                    let zen = this.zen_mode;
+                    canvas.update(cx, |canvas, cx| canvas.set_zen_mode(zen, cx));
+                    cx.notify();
+                }
+            });
         self.remote_canvases.insert(
             tab.tab_id.clone(),
             RemoteCanvasEntry {
                 view: canvas.clone(),
                 _subscription: Some(subscription),
+                _event_subscription: event_subscription,
                 _pump: pump,
             },
         );
@@ -2613,7 +2632,9 @@ impl Render for AppShell {
             .overflow_hidden()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.render_tab_bar(window, cx))
+            .when(!self.zen_mode, |el| {
+                el.child(self.render_tab_bar(window, cx))
+            })
             .child(
                 div()
                     .flex()
