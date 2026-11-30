@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -73,6 +73,36 @@ enum CommitFilesState {
     Error(String),
 }
 
+/// How the read-only Diff overlay is presented over the Canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DiffPresentation {
+    /// Centered floating modal ("Diff Spotlight") — spacious for Split diffs and sibling file navigation.
+    #[default]
+    Spotlight,
+    /// Smart floating dock: bottom sheet when Canvas is Horizontal, floating right card (below HUD) when Vertical.
+    Docked,
+}
+
+impl DiffPresentation {
+    fn toggle(self) -> Self {
+        match self {
+            Self::Spotlight => Self::Docked,
+            Self::Docked => Self::Spotlight,
+        }
+    }
+}
+
+/// How long the "Live updated" badge stays visible after an in-place live refresh.
+const LIVE_DIFF_BADGE_DURATION: Duration = Duration::from_millis(3500);
+
+#[derive(Debug, Clone)]
+struct DiffSiblingFile {
+    path: String,
+    status: String,
+    additions: u64,
+    deletions: u64,
+}
+
 #[derive(Debug, Clone)]
 struct DiffDrawerState {
     target: ObserveDiffTarget,
@@ -85,6 +115,7 @@ struct DiffDrawerState {
     loading: bool,
     payload: Option<DiffPayload>,
     error: Option<String>,
+    last_live_refresh: Option<Instant>,
 }
 
 /// Interactive, read-only Live Git Canvas view.
@@ -121,6 +152,7 @@ pub struct CanvasView {
     commit_files_state: CommitFilesState,
 
     diff_drawer: Option<DiffDrawerState>,
+    diff_presentation: DiffPresentation,
     diff_viewer: Entity<DiffViewer>,
     diff_view_mode: DiffViewMode,
     ignore_whitespace: bool,
@@ -183,6 +215,7 @@ impl CanvasView {
             commit_files_for: None,
             commit_files_state: CommitFilesState::Idle,
             diff_drawer: None,
+            diff_presentation: DiffPresentation::Spotlight,
             diff_viewer,
             diff_view_mode: DiffViewMode::Unified,
             ignore_whitespace: false,
@@ -579,6 +612,7 @@ impl CanvasView {
                 loading: true,
                 payload: None,
                 error: None,
+                last_live_refresh: None,
             },
             cx,
         );
@@ -607,6 +641,7 @@ impl CanvasView {
                 loading: true,
                 payload: None,
                 error: None,
+                last_live_refresh: None,
             },
             cx,
         );
@@ -698,6 +733,9 @@ impl CanvasView {
                     entry.staged && !entry.unstaged
                 };
                 self.open_working_file_diff(&entry, effective_staged, cx);
+                if let Some(drawer) = self.diff_drawer.as_mut() {
+                    drawer.last_live_refresh = Some(Instant::now());
+                }
             } else {
                 // File became clean; keep drawer open with empty diff payload.
                 if let Some(drawer) = self.diff_drawer.as_mut() {
@@ -706,12 +744,95 @@ impl CanvasView {
                     drawer.both_sides = false;
                     drawer.payload = Some(DiffPayload::default());
                     drawer.loading = false;
+                    drawer.last_live_refresh = Some(Instant::now());
                 }
                 self.diff_viewer.update(cx, |viewer, cx| {
                     viewer.set_diff("", path, cx);
                 });
             }
         }
+    }
+
+    fn diff_sibling_files(&self) -> Vec<DiffSiblingFile> {
+        let Some(drawer) = self.diff_drawer.as_ref() else {
+            return Vec::new();
+        };
+        match &drawer.target {
+            ObserveDiffTarget::WorkingTree { .. } => self
+                .snapshot
+                .working_tree
+                .files
+                .iter()
+                .map(|entry| DiffSiblingFile {
+                    path: entry.path.clone(),
+                    status: entry.status.clone(),
+                    additions: entry.additions,
+                    deletions: entry.deletions,
+                })
+                .collect(),
+            ObserveDiffTarget::CommitFile { commit_hash, .. } => {
+                if self.commit_files_for.as_deref() == Some(commit_hash.as_str())
+                    && let CommitFilesState::Ready(files) = &self.commit_files_state
+                {
+                    files
+                        .iter()
+                        .map(|file| DiffSiblingFile {
+                            path: file.path.clone(),
+                            status: file.status.clone(),
+                            additions: file.additions,
+                            deletions: file.deletions,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    fn open_diff_sibling(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(target) = self.diff_drawer.as_ref().map(|d| d.target.clone()) else {
+            return;
+        };
+        match target {
+            ObserveDiffTarget::WorkingTree { .. } => {
+                if let Some(entry) = self.snapshot.working_tree.files.get(index).cloned() {
+                    let prefer_staged = entry.staged && !entry.unstaged;
+                    self.open_working_file_diff(&entry, prefer_staged, cx);
+                }
+            }
+            ObserveDiffTarget::CommitFile { commit_hash, .. } => {
+                if self.commit_files_for.as_deref() == Some(commit_hash.as_str())
+                    && let CommitFilesState::Ready(files) = &self.commit_files_state
+                    && let Some(file) = files.get(index).cloned()
+                {
+                    let short_hash = self
+                        .scene
+                        .commits
+                        .iter()
+                        .find(|c| c.full_hash == commit_hash)
+                        .map(|c| c.hash.clone())
+                        .unwrap_or_else(|| commit_hash.chars().take(7).collect());
+                    self.open_commit_file_diff(&commit_hash, &short_hash, &file, cx);
+                }
+            }
+        }
+    }
+
+    fn step_diff_sibling(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let siblings = self.diff_sibling_files();
+        let Some(current_path) = self.diff_drawer.as_ref().map(|d| d.path.as_str()) else {
+            return;
+        };
+        let current_idx = siblings.iter().position(|f| f.path == current_path);
+        if let Some(next_idx) = cycle_sibling_index(current_idx, siblings.len(), delta) {
+            self.open_diff_sibling(next_idx, cx);
+        }
+    }
+
+    fn toggle_diff_presentation(&mut self, cx: &mut Context<Self>) {
+        self.diff_presentation = self.diff_presentation.toggle();
+        cx.notify();
     }
 
     fn switch_drawer_working_side(&mut self, staged: bool, cx: &mut Context<Self>) {
@@ -764,6 +885,18 @@ impl CanvasView {
             "h" => {
                 cx.stop_propagation();
                 self.toggle_orientation(cx);
+            }
+            "d" if self.diff_drawer.is_some() => {
+                cx.stop_propagation();
+                self.toggle_diff_presentation(cx);
+            }
+            "down" | "j" if self.diff_drawer.is_some() => {
+                cx.stop_propagation();
+                self.step_diff_sibling(1, cx);
+            }
+            "up" | "k" if self.diff_drawer.is_some() => {
+                cx.stop_propagation();
+                self.step_diff_sibling(-1, cx);
             }
             "escape" => {
                 if self.diff_drawer.is_some() {
@@ -2785,10 +2918,10 @@ impl CanvasView {
     }
 
     // -----------------------------------------------------------------------
-    // Right Slide-Over Read-Only Diff Drawer (~44% width, Esc to close)
+    // Read-Only Diff Spotlight (centered) & Smart Floating Dock (Esc to close)
     // -----------------------------------------------------------------------
 
-    fn render_diff_drawer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_diff_drawer(&self, now: Instant, cx: &mut Context<Self>) -> Option<AnyElement> {
         let drawer = self.diff_drawer.as_ref()?;
         let palette = *cx.palette();
         let (dir, name) = split_path(&drawer.path);
@@ -2798,6 +2931,19 @@ impl CanvasView {
             drawer.target,
             ObserveDiffTarget::WorkingTree { staged: true, .. }
         );
+        let presentation = self.diff_presentation;
+        let is_spotlight = presentation == DiffPresentation::Spotlight;
+        let dock_bottom = presentation == DiffPresentation::Docked
+            && self.orientation == CanvasOrientation::Horizontal;
+        let live_badge_visible = drawer
+            .last_live_refresh
+            .is_some_and(|t| now.saturating_duration_since(t) < LIVE_DIFF_BADGE_DURATION);
+
+        let siblings = self.diff_sibling_files();
+        let sibling_count = siblings.len();
+        let current_sibling_idx = siblings.iter().position(|f| f.path == drawer.path);
+        // Show compact file list sidebar in Spotlight (and horizontal Bottom Dock) when 2+ files exist.
+        let show_file_sidebar = sibling_count >= 2 && (is_spotlight || dock_bottom);
 
         let is_empty = self.diff_viewer.read(cx).is_empty();
         let whole_file_fell_back = drawer
@@ -2864,252 +3010,535 @@ impl CanvasView {
             self.diff_viewer.clone().into_any_element()
         };
 
-        Some(
+        let dock_label = if is_spotlight { "Dock" } else { "Spotlight" };
+        let dock_tooltip = if is_spotlight {
+            match self.orientation {
+                CanvasOrientation::Horizontal => "Dock as floating bottom panel (D)",
+                CanvasOrientation::Vertical => "Dock as floating side panel (D)",
+            }
+        } else {
+            "Expand to centered Diff Spotlight (D)"
+        };
+
+        let file_sidebar = show_file_sidebar.then(|| {
+            let active_path = drawer.path.clone();
             div()
-                .id("canvas-diff-drawer")
-                .absolute()
-                .top_0()
-                .right_0()
-                .bottom_0()
-                .w(relative(0.44))
-                .min_w(px(380.0))
-                .max_w(px(860.0))
-                .bg(palette.card)
-                .border_l_1()
-                .border_color(palette.floating_border)
-                .shadow(floating_shadow(cx))
+                .id("diff-spotlight-files")
                 .flex()
                 .flex_col()
+                .flex_none()
+                .w(px(if is_spotlight { 232.0 } else { 208.0 }))
+                .h_full()
+                .min_h_0()
+                .border_r_1()
+                .border_color(palette.border)
+                .bg(palette.bg_inset)
                 .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                // Strictly read-only Drawer Header
                 .child(
                     div()
                         .flex()
-                        .flex_col()
+                        .items_center()
+                        .justify_between()
                         .flex_none()
+                        .px(px(10.0))
+                        .py(px(7.0))
                         .border_b_1()
                         .border_color(palette.border)
-                        .bg(palette.bg_inset)
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .gap(px(6.0))
-                        // Top row: file path + status + stats + close
-                        .child(
+                        .text_size(text::MICRO)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_3)
+                        .child(format!("Files ({sibling_count})"))
+                        .child("↑/↓"),
+                )
+                .child(
+                    div()
+                        .id("diff-spotlight-files-scroll")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p(px(6.0))
+                        .gap(px(2.0))
+                        .children(siblings.iter().enumerate().map(|(idx, item)| {
+                            let is_active = item.path == active_path;
+                            let (item_dir, item_name) = split_path(&item.path);
+                            let tooltip_path = item.path.clone();
                             div()
+                                .id(("diff-sibling", idx))
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(7.0))
-                                        .min_w_0()
-                                        .child(mergeon_ui::status_badge(&drawer.status))
-                                        .child(
-                                            div()
-                                                .id("drawer-file-path")
-                                                .flex()
-                                                .items_baseline()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .tooltip(mergeon_ui::tooltip(drawer.path.clone()))
-                                                .when(!dir.is_empty(), |el| {
-                                                    el.child(
-                                                        div()
-                                                            .text_size(text::CAPTION)
-                                                            .text_color(palette.text_3)
-                                                            .child(dir),
-                                                    )
-                                                })
-                                                .child(
-                                                    div()
-                                                        .text_size(text::BODY)
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(palette.text_1)
-                                                        .child(name),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_shrink_0()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .text_size(text::CAPTION)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .when(drawer.additions > 0, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .text_color(palette.diff_add_sign)
-                                                            .child(format!("+{}", drawer.additions)),
-                                                    )
-                                                })
-                                                .when(drawer.deletions > 0, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .text_color(palette.diff_del_sign)
-                                                            .child(format!("-{}", drawer.deletions)),
-                                                    )
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    mergeon_ui::button("drawer-close")
-                                        .ghost()
-                                        .xs()
-                                        .icon(Lucide::X)
-                                        .tooltip("Close diff drawer (Esc)")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.diff_drawer = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        // Bottom row: context label + read-only viewer toggles
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(6.0))
+                                .px(px(7.0))
+                                .py(px(5.0))
+                                .rounded(Radius::Sm.px(cx))
+                                .cursor_pointer()
+                                .tooltip(mergeon_ui::tooltip(tooltip_path))
+                                .when(is_active, |row| {
+                                    row.bg(palette.sidebar_row_selected)
+                                        .text_color(palette.text_1)
+                                })
+                                .when(!is_active, |row| {
+                                    row.text_color(palette.text_2)
+                                        .hover(move |s| s.bg(palette.sidebar_row_hover))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_diff_sibling(idx, cx);
+                                }))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(mergeon_ui::status_badge(&item.status))
                                         .child(
                                             div()
-                                                .text_size(text::MICRO)
-                                                .text_color(palette.text_3)
-                                                .child(drawer.subtitle.clone()),
-                                        )
-                                        .when(drawer.both_sides, |el| {
-                                            el.child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(2.0))
-                                                    .child(
-                                                        mergeon_ui::button("drawer-side-unstaged")
-                                                            .ghost()
-                                                            .xs()
-                                                            .label("Unstaged")
-                                                            .selected(!is_staged_view)
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.switch_drawer_working_side(false, cx);
-                                                            })),
+                                                .flex()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    div()
+                                                        .text_size(text::CAPTION)
+                                                        .font_weight(if is_active {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .truncate()
+                                                        .child(item_name),
+                                                )
+                                                .when(!item_dir.is_empty(), |col| {
+                                                    col.child(
+                                                        div()
+                                                            .text_size(text::MICRO)
+                                                            .text_color(palette.text_3)
+                                                            .truncate()
+                                                            .child(item_dir),
                                                     )
-                                                    .child(
-                                                        mergeon_ui::button("drawer-side-staged")
-                                                            .ghost()
-                                                            .xs()
-                                                            .label("Staged")
-                                                            .selected(is_staged_view)
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.switch_drawer_working_side(true, cx);
-                                                            })),
-                                                    ),
-                                            )
-                                        }),
+                                                }),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_shrink_0()
                                         .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            mergeon_ui::button("drawer-toggle-view")
-                                                .ghost()
-                                                .xs()
-                                                .label(toggle_label)
-                                                .tooltip(format!("Switch to {toggle_label} view"))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.diff_view_mode = match this.diff_view_mode {
-                                                        DiffViewMode::Unified => DiffViewMode::Split,
-                                                        DiffViewMode::Split => DiffViewMode::Unified,
-                                                    };
-                                                    let mode = this.diff_view_mode;
-                                                    this.diff_viewer.update(cx, |v, cx| {
-                                                        v.set_view_mode(mode, cx);
-                                                    });
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            mergeon_ui::button("drawer-toggle-ws")
-                                                .ghost()
-                                                .xs()
-                                                .label("Ignore spaces")
-                                                .selected(self.ignore_whitespace)
-                                                .tooltip(ignore_whitespace_tooltip(
-                                                    self.ignore_whitespace,
-                                                ))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.ignore_whitespace = !this.ignore_whitespace;
-                                                    this.reload_diff_drawer(cx);
-                                                })),
-                                        )
-                                        .child(
-                                            mergeon_ui::button("drawer-toggle-whole")
-                                                .ghost()
-                                                .xs()
-                                                .label("Whole file")
-                                                .selected(self.whole_file)
-                                                .tooltip(whole_file_tooltip(self.whole_file))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.whole_file = !this.whole_file;
-                                                    this.reload_diff_drawer(cx);
-                                                })),
-                                        )
-                                        .when(self.allow_open_in_tab, |el| {
+                                        .gap(px(3.0))
+                                        .text_size(text::MICRO)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .when(item.additions > 0, |el| {
                                             el.child(
-                                                mergeon_ui::button("drawer-open-tab")
-                                                    .outline()
-                                                    .xs()
-                                                    .icon(Lucide::ExternalLink)
-                                                    .label("Open in tab")
-                                                    .tooltip("Open this file diff in a workspace tab")
-                                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        cx.emit(CanvasViewEvent::OpenInTab(
-                                                            target_for_tab.clone(),
-                                                        ));
-                                                    })),
+                                                div()
+                                                    .text_color(palette.diff_add_sign)
+                                                    .child(format!("+{}", item.additions)),
+                                            )
+                                        })
+                                        .when(item.deletions > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_color(palette.diff_del_sign)
+                                                    .child(format!("-{}", item.deletions)),
                                             )
                                         }),
-                                ),
-                        ),
+                                )
+                        })),
                 )
-                // DiffViewer body
-                .child(div().flex().flex_1().min_h_0().min_w_0().child(body))
-                .when(whole_file_fell_back, |el| {
-                    el.child(
+        });
+
+        let card = div()
+            .id("canvas-diff-drawer")
+            .bg(palette.card)
+            .border_1()
+            .border_color(palette.floating_border)
+            .rounded(Radius::Xl.px(cx))
+            .shadow(floating_shadow(cx))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            // Strictly read-only Header
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .bg(palette.bg_inset)
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .gap(px(6.0))
+                    // Top row: file path + status + stats + live badge + prev/next + dock + close
+                    .child(
                         div()
-                            .flex_none()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .border_t_1()
-                            .border_color(palette.border)
-                            .text_size(text::MICRO)
-                            .text_color(palette.muted_foreground)
-                            .child("File too large for Whole file — showing changes only."),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .min_w_0()
+                                    .child(mergeon_ui::status_badge(&drawer.status))
+                                    .child(
+                                        div()
+                                            .id("drawer-file-path")
+                                            .flex()
+                                            .items_baseline()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .tooltip(mergeon_ui::tooltip(drawer.path.clone()))
+                                            .when(!dir.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(text::CAPTION)
+                                                        .text_color(palette.text_3)
+                                                        .child(dir),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(text::BODY)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_1)
+                                                    .child(name),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .text_size(text::CAPTION)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .when(drawer.additions > 0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_color(palette.diff_add_sign)
+                                                        .child(format!("+{}", drawer.additions)),
+                                                )
+                                            })
+                                            .when(drawer.deletions > 0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_color(palette.diff_del_sign)
+                                                        .child(format!("-{}", drawer.deletions)),
+                                                )
+                                            }),
+                                    )
+                                    .when(live_badge_visible, |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .bg(with_alpha(palette.success, 0.14))
+                                                .text_size(text::MICRO)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.success)
+                                                .child(
+                                                    div()
+                                                        .w(px(5.0))
+                                                        .h(px(5.0))
+                                                        .rounded_full()
+                                                        .bg(palette.success),
+                                                )
+                                                .child("Live updated"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .when(sibling_count >= 2, |el| {
+                                        let pos_label = current_sibling_idx
+                                            .map(|i| format!("{}/{sibling_count}", i + 1))
+                                            .unwrap_or_else(|| format!("–/{sibling_count}"));
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    mergeon_ui::button("drawer-prev-file")
+                                                        .ghost()
+                                                        .xs()
+                                                        .icon(Lucide::ChevronUp)
+                                                        .tooltip("Previous file (↑ / K)")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.step_diff_sibling(-1, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(text::MICRO)
+                                                        .text_color(palette.text_3)
+                                                        .px(px(2.0))
+                                                        .child(pos_label),
+                                                )
+                                                .child(
+                                                    mergeon_ui::button("drawer-next-file")
+                                                        .ghost()
+                                                        .xs()
+                                                        .icon(Lucide::ChevronDown)
+                                                        .tooltip("Next file (↓ / J)")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.step_diff_sibling(1, cx);
+                                                        })),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        mergeon_ui::button("drawer-toggle-dock")
+                                            .outline()
+                                            .xs()
+                                            .icon(Lucide::PanelLeft)
+                                            .label(dock_label)
+                                            .tooltip(dock_tooltip)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_diff_presentation(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        mergeon_ui::button("drawer-close")
+                                            .ghost()
+                                            .xs()
+                                            .icon(Lucide::X)
+                                            .tooltip("Close diff (Esc)")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.diff_drawer = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
                     )
-                })
-                .into_any_element(),
-        )
+                    // Bottom row: context label + read-only viewer toggles
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(text::MICRO)
+                                            .text_color(palette.text_3)
+                                            .child(drawer.subtitle.clone()),
+                                    )
+                                    .when(drawer.both_sides, |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    mergeon_ui::button("drawer-side-unstaged")
+                                                        .ghost()
+                                                        .xs()
+                                                        .label("Unstaged")
+                                                        .selected(!is_staged_view)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.switch_drawer_working_side(
+                                                                false, cx,
+                                                            );
+                                                        })),
+                                                )
+                                                .child(
+                                                    mergeon_ui::button("drawer-side-staged")
+                                                        .ghost()
+                                                        .xs()
+                                                        .label("Staged")
+                                                        .selected(is_staged_view)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.switch_drawer_working_side(
+                                                                true, cx,
+                                                            );
+                                                        })),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        mergeon_ui::button("drawer-toggle-view")
+                                            .ghost()
+                                            .xs()
+                                            .label(toggle_label)
+                                            .tooltip(format!("Switch to {toggle_label} view"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.diff_view_mode = match this.diff_view_mode {
+                                                    DiffViewMode::Unified => DiffViewMode::Split,
+                                                    DiffViewMode::Split => DiffViewMode::Unified,
+                                                };
+                                                let mode = this.diff_view_mode;
+                                                this.diff_viewer.update(cx, |v, cx| {
+                                                    v.set_view_mode(mode, cx);
+                                                });
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        mergeon_ui::button("drawer-toggle-ws")
+                                            .ghost()
+                                            .xs()
+                                            .label("Ignore spaces")
+                                            .selected(self.ignore_whitespace)
+                                            .tooltip(ignore_whitespace_tooltip(
+                                                self.ignore_whitespace,
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.ignore_whitespace = !this.ignore_whitespace;
+                                                this.reload_diff_drawer(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        mergeon_ui::button("drawer-toggle-whole")
+                                            .ghost()
+                                            .xs()
+                                            .label("Whole file")
+                                            .selected(self.whole_file)
+                                            .tooltip(whole_file_tooltip(self.whole_file))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.whole_file = !this.whole_file;
+                                                this.reload_diff_drawer(cx);
+                                            })),
+                                    )
+                                    .when(self.allow_open_in_tab, |el| {
+                                        el.child(
+                                            mergeon_ui::button("drawer-open-tab")
+                                                .outline()
+                                                .xs()
+                                                .icon(Lucide::ExternalLink)
+                                                .label("Open in tab")
+                                                .tooltip("Open this file diff in a workspace tab")
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.emit(CanvasViewEvent::OpenInTab(
+                                                        target_for_tab.clone(),
+                                                    ));
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+            // Body: optional compact sibling file list + DiffViewer
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .children(file_sidebar)
+                    .child(div().flex().flex_1().min_h_0().min_w_0().child(body)),
+            )
+            .when(whole_file_fell_back, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .px(px(14.0))
+                        .py(px(6.0))
+                        .border_t_1()
+                        .border_color(palette.border)
+                        .text_size(text::MICRO)
+                        .text_color(palette.muted_foreground)
+                        .child("File too large for Whole file — showing changes only."),
+                )
+            });
+
+        if is_spotlight {
+            Some(
+                div()
+                    .id("canvas-diff-spotlight-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(28.0))
+                    .bg(with_alpha(palette.background, 0.56))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.diff_drawer = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        card.w(relative(0.86))
+                            .h(relative(0.84))
+                            .min_w(px(560.0))
+                            .max_w(px(1240.0))
+                            .max_h(px(860.0)),
+                    )
+                    .into_any_element(),
+            )
+        } else if dock_bottom {
+            // Horizontal Canvas -> Smart floating bottom sheet leaving commit timeline + Working Tree visible above
+            Some(
+                card.absolute()
+                    .left(px(14.0))
+                    .right(px(14.0))
+                    .bottom(px(14.0))
+                    .h(relative(0.45))
+                    .min_h(px(250.0))
+                    .max_h(px(520.0))
+                    .into_any_element(),
+            )
+        } else {
+            // Vertical Canvas -> Smart floating right card tucked cleanly below the top-right HUD
+            Some(
+                card.absolute()
+                    .top(px(64.0))
+                    .right(px(14.0))
+                    .bottom(px(14.0))
+                    .w(relative(0.46))
+                    .min_w(px(400.0))
+                    .max_w(px(820.0))
+                    .into_any_element(),
+            )
+        }
     }
 }
 
@@ -3140,7 +3569,11 @@ impl Render for CanvasView {
             self.initial_frame_retries += 1;
         }
 
-        if anim_active || camera_animating || needs_initial_measure {
+        let live_badge_active = self.diff_drawer.as_ref().is_some_and(|d| {
+            d.last_live_refresh
+                .is_some_and(|t| now.saturating_duration_since(t) < LIVE_DIFF_BADGE_DURATION)
+        });
+        if anim_active || camera_animating || needs_initial_measure || live_badge_active {
             self.last_frame_at = Some(now);
             window.request_animation_frame();
         } else {
@@ -3152,7 +3585,7 @@ impl Render for CanvasView {
         let hud_left = self.render_top_left_hud(cx);
         let hud_right = self.render_top_right_hud(cx);
         let inspector = self.render_inspector(cx);
-        let diff_drawer = self.render_diff_drawer(cx);
+        let diff_drawer = self.render_diff_drawer(now, cx);
 
         let empty_or_error = if let Some(err) = &self.load_error {
             Some(
@@ -3271,6 +3704,15 @@ fn proportional_bar_fractions(additions: f32, deletions: f32) -> (f32, f32) {
     }
 }
 
+fn cycle_sibling_index(current: Option<usize>, len: usize, delta: isize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let current = current.unwrap_or(0) as isize;
+    let next = (current + delta).rem_euclid(len as isize) as usize;
+    Some(next)
+}
+
 fn render_diff_bar(
     add_frac: f32,
     del_frac: f32,
@@ -3303,4 +3745,31 @@ fn render_diff_bar(
                 )
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_presentation_toggles_between_spotlight_and_docked() {
+        assert_eq!(DiffPresentation::default(), DiffPresentation::Spotlight);
+        assert_eq!(
+            DiffPresentation::Spotlight.toggle(),
+            DiffPresentation::Docked
+        );
+        assert_eq!(
+            DiffPresentation::Docked.toggle(),
+            DiffPresentation::Spotlight
+        );
+    }
+
+    #[test]
+    fn cycle_sibling_index_wraps_in_both_directions() {
+        assert_eq!(cycle_sibling_index(None, 0, 1), None);
+        assert_eq!(cycle_sibling_index(Some(0), 3, 1), Some(1));
+        assert_eq!(cycle_sibling_index(Some(2), 3, 1), Some(0));
+        assert_eq!(cycle_sibling_index(Some(0), 3, -1), Some(2));
+        assert_eq!(cycle_sibling_index(None, 3, -1), Some(2));
+    }
 }
