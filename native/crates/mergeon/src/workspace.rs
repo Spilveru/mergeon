@@ -8,23 +8,26 @@
 //! al contenido.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyView, ClickEvent, Context, Entity, FocusHandle, FontWeight, MouseButton,
-    ScrollHandle, SharedString, Subscription, Window, div, px,
+    AnyElement, AnyView, ClickEvent, Context, Entity, EventEmitter, FocusHandle, FontWeight,
+    MouseButton, ScrollHandle, SharedString, Subscription, Window, div, px,
 };
 use mergeon_app::AppModel;
 use mergeon_model::workspace_tabs::{
-    CHANGES_TAB, FileTab, FileTabDescriptor, HOME_TAB, RepositoryWorkspace, TabSource,
+    CANVAS_TAB, CHANGES_TAB, FileTab, FileTabDescriptor, HOME_TAB, RepositoryWorkspace, TabSource,
     file_tab_suffixes, path_breadcrumbs,
 };
+use mergeon_observe::{LocalObserveSource, ObserveConnectionState, ObserveDiffTarget};
 use mergeon_ui::menu::{MenuItem, MenuTriggerExt as _};
 use mergeon_ui::style::text;
 use mergeon_ui::{ActivePaletteExt, IconTone, Lucide, Radius};
 
+use mergeon_view_canvas::{CanvasView, CanvasViewEvent};
 use mergeon_view_changes::{ChangesMode, ChangesView};
 use mergeon_view_commits::{CommitsView, CommitsViewEvent, HistoricalFileTabView};
 use mergeon_view_sidebar::{Sidebar, SidebarResizer};
@@ -113,6 +116,12 @@ impl Render for DocumentDragPreview {
     }
 }
 
+/// Eventos emitidos por [`RepositoryWorkspaceView`] hacia la cáscara.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepositoryWorkspaceEvent {
+    ZenModeChanged(bool),
+}
+
 pub struct RepositoryWorkspaceView {
     model: Entity<AppModel>,
     repo_id: String,
@@ -120,6 +129,10 @@ pub struct RepositoryWorkspaceView {
     sidebar: Entity<Sidebar>,
     commits: Entity<CommitsView>,
     changes: Entity<ChangesView>,
+    /// Live Canvas del repositorio, creado al abrirlo por primera vez.
+    canvas: Option<Entity<CanvasView>>,
+    /// Modo Zen del Live Canvas (oculta sidebar, barra de documentos y cromo de la cáscara).
+    zen_mode: bool,
     /// Paneles de las pestañas de archivo ya visitadas: siguen montados al
     /// ocultarse (las "ranuras" del original), por id de pestaña.
     file_panels: HashMap<String, AnyView>,
@@ -138,6 +151,8 @@ pub struct RepositoryWorkspaceView {
     _subscriptions: Vec<Subscription>,
 }
 
+impl EventEmitter<RepositoryWorkspaceEvent> for RepositoryWorkspaceView {}
+
 impl RepositoryWorkspaceView {
     pub fn new(
         repo_id: String,
@@ -155,7 +170,24 @@ impl RepositoryWorkspaceView {
             cx.observe(&model, |this: &mut Self, model, cx| {
                 let state = workspace_state(model.read(cx), &this.repo_id);
                 if state != this.shown {
+                    let prev_changes = this.shown.as_ref().map(|(_, count, _)| *count);
+                    let next_changes = state.as_ref().map(|(_, count, _)| *count);
+                    let is_canvas = state
+                        .as_ref()
+                        .is_some_and(|(_, _, ws)| ws.active_tab == CANVAS_TAB);
                     this.shown = state;
+                    if prev_changes != next_changes
+                        && let Some(canvas) = &this.canvas
+                    {
+                        canvas.update(cx, |canvas, cx| canvas.refresh(cx));
+                    }
+                    if !is_canvas && this.zen_mode {
+                        this.zen_mode = false;
+                        if let Some(canvas) = &this.canvas {
+                            canvas.update(cx, |canvas, cx| canvas.set_zen_mode(false, cx));
+                        }
+                        cx.emit(RepositoryWorkspaceEvent::ZenModeChanged(false));
+                    }
                     cx.notify();
                 }
             }),
@@ -165,19 +197,30 @@ impl RepositoryWorkspaceView {
                         .update(cx, |sidebar, cx| sidebar.clear_viewed_ref(repo_id, cx));
                 }
             }),
-            cx.subscribe(&model, |this, _, event: &mergeon_app::AppEvent, _| {
-                if let mergeon_app::AppEvent::WorkspaceTabReplaced { from, to, .. } = event {
-                    if let Some(panel) = this.file_panels.remove(from) {
-                        this.file_panels.insert(to.clone(), panel);
+            cx.subscribe(
+                &model,
+                |this, _, event: &mergeon_app::AppEvent, cx| match event {
+                    mergeon_app::AppEvent::WorkspaceTabReplaced { from, to, .. } => {
+                        if let Some(panel) = this.file_panels.remove(from) {
+                            this.file_panels.insert(to.clone(), panel);
+                        }
+                        if let Some(view) = this.file_changes.remove(from) {
+                            this.file_changes.insert(to.clone(), view);
+                        }
+                        if let Some(view) = this.file_history.remove(from) {
+                            this.file_history.insert(to.clone(), view);
+                        }
                     }
-                    if let Some(view) = this.file_changes.remove(from) {
-                        this.file_changes.insert(to.clone(), view);
+                    mergeon_app::AppEvent::MutationRecorded { repo_id, .. }
+                        if repo_id == &this.repo_id =>
+                    {
+                        if let Some(canvas) = &this.canvas {
+                            canvas.update(cx, |canvas, cx| canvas.refresh(cx));
+                        }
                     }
-                    if let Some(view) = this.file_history.remove(from) {
-                        this.file_history.insert(to.clone(), view);
-                    }
-                }
-            }),
+                    _ => {}
+                },
+            ),
         ];
         let this = cx.weak_entity();
         cx.defer(move |cx| {
@@ -197,6 +240,8 @@ impl RepositoryWorkspaceView {
             sidebar,
             commits,
             changes,
+            canvas: None,
+            zen_mode: false,
             file_panels: HashMap::new(),
             file_changes: HashMap::new(),
             file_history: HashMap::new(),
@@ -216,6 +261,70 @@ impl RepositoryWorkspaceView {
     /// Local Changes del repositorio (la caja de commit con "Fixup into…").
     pub fn changes(&self) -> &Entity<ChangesView> {
         &self.changes
+    }
+
+    /// Si el Live Canvas de este repositorio está en modo Zen.
+    pub fn is_zen_mode(&self) -> bool {
+        self.zen_mode
+    }
+
+    /// Ajusta el modo Zen desde la cáscara (p. ej. al cambiar de pestaña/vista).
+    pub fn set_zen_mode(&mut self, zen: bool, cx: &mut Context<Self>) {
+        if self.zen_mode == zen {
+            return;
+        }
+        self.zen_mode = zen;
+        if let Some(canvas) = &self.canvas {
+            canvas.update(cx, |canvas, cx| canvas.set_zen_mode(zen, cx));
+        }
+        cx.notify();
+    }
+
+    fn ensure_canvas(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<CanvasView> {
+        if let Some(canvas) = &self.canvas {
+            return canvas.clone();
+        }
+        let source = Arc::new(LocalObserveSource::new(path));
+        let canvas =
+            cx.new(|cx| CanvasView::new(source, ObserveConnectionState::Local, true, window, cx));
+        let repo_path = path.to_string();
+        let sub = cx.subscribe(
+            &canvas,
+            move |this, canvas, event: &CanvasViewEvent, cx| match event {
+                CanvasViewEvent::ToggleZenMode => {
+                    this.zen_mode = !this.zen_mode;
+                    let zen = this.zen_mode;
+                    canvas.update(cx, |canvas, cx| canvas.set_zen_mode(zen, cx));
+                    cx.emit(RepositoryWorkspaceEvent::ZenModeChanged(zen));
+                    cx.notify();
+                }
+                CanvasViewEvent::OpenInTab(target) => {
+                    let descriptor = match target {
+                        ObserveDiffTarget::WorkingTree { path, staged, .. } => {
+                            if *staged {
+                                FileTabDescriptor::index(path.clone())
+                            } else {
+                                FileTabDescriptor::working(path.clone())
+                            }
+                        }
+                        ObserveDiffTarget::CommitFile { commit_hash, path } => {
+                            FileTabDescriptor::commit(path.clone(), commit_hash)
+                        }
+                    };
+                    this.model.update(cx, |model, cx| {
+                        model.open_workspace_file(&repo_path, &descriptor, false, cx);
+                    });
+                }
+            },
+        );
+        self._subscriptions.push(sub);
+        self.canvas = Some(canvas.clone());
+        canvas
     }
 
     fn file_panel(
@@ -392,6 +501,18 @@ impl RepositoryWorkspaceView {
                     label: "All Commits",
                     icon: Lucide::GitCommitHorizontal,
                     active: active_tab == HOME_TAB,
+                    count: 0,
+                },
+                path,
+                cx,
+            ))
+            .child(self.view_row(
+                ViewRow {
+                    id: "workspace-view-canvas",
+                    tab: CANVAS_TAB,
+                    label: "Live Canvas",
+                    icon: Lucide::Eye,
+                    active: active_tab == CANVAS_TAB,
                     count: 0,
                 },
                 path,
@@ -938,30 +1059,19 @@ impl Render for RepositoryWorkspaceView {
         self.file_panels.retain(|id, _| open.contains(id));
         self.file_changes.retain(|id, _| open.contains(id));
         self.file_history.retain(|id, _| open.contains(id));
+        if active_tab != CANVAS_TAB && self.zen_mode {
+            self.zen_mode = false;
+            if let Some(canvas) = &self.canvas {
+                canvas.update(cx, |canvas, cx| canvas.set_zen_mode(false, cx));
+            }
+            cx.emit(RepositoryWorkspaceEvent::ZenModeChanged(false));
+        }
         let changes_active = active_tab == CHANGES_TAB;
         self.changes
             .update(cx, |view, cx| view.set_active(changes_active, cx));
         if workspace.tabs.is_empty() {
             self.scrolled_file_tab = None;
         }
-
-        // Izquierda, fija en todas las vistas: las filas de vista y el sidebar.
-        let left = div()
-            .id("workspace-left")
-            .flex()
-            .flex_col()
-            .flex_none()
-            .h_full()
-            .min_h_0()
-            .child(self.view_nav(&path, &active_tab, changes_count, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(self.sidebar.clone()),
-            );
 
         let panel = if active_tab == HOME_TAB {
             div()
@@ -984,6 +1094,21 @@ impl Render for RepositoryWorkspaceView {
                 .overflow_hidden()
                 .child(self.changes.clone())
                 .into_any_element()
+        } else if active_tab == CANVAS_TAB {
+            let already_mounted = self.canvas.is_some();
+            let canvas = self.ensure_canvas(&path, window, cx);
+            if tab_changed && already_mounted {
+                canvas.update(cx, |canvas, cx| canvas.refresh(cx));
+            }
+            div()
+                .id("workspace-canvas")
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .child(canvas)
+                .into_any_element()
         } else if let Some(tab) = workspace.tabs.iter().find(|tab| tab.id == active_tab) {
             let tab = tab.clone();
             let body = self.file_panel(&tab, window, cx);
@@ -1000,6 +1125,37 @@ impl Render for RepositoryWorkspaceView {
         } else {
             div().flex_1().into_any_element()
         };
+
+        if self.zen_mode && active_tab == CANVAS_TAB {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .track_focus(&self.panel_focus)
+                .child(panel)
+                .into_any_element();
+        }
+
+        // Izquierda, fija en todas las vistas: las filas de vista y el sidebar.
+        let left = div()
+            .id("workspace-left")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .h_full()
+            .min_h_0()
+            .child(self.view_nav(&path, &active_tab, changes_count, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(self.sidebar.clone()),
+            );
 
         let right = div()
             .flex()

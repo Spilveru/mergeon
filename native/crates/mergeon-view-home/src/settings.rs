@@ -16,6 +16,7 @@ use crate::github_accounts::{GitHubAccountsEvent, GitHubAccountsManager};
 use crate::help::{about_panel, shortcuts_panel, update_settings};
 use crate::parts::{lucide, plain_button};
 use crate::preferences::{PreferencesPanel, PreferencesSection};
+use crate::remote_watch::RemoteWatchPanel;
 use crate::shortcuts::ShortcutsPanel;
 
 /// Las secciones de Settings.
@@ -26,26 +27,29 @@ pub enum SettingsSection {
     Git,
     Shortcuts,
     Accounts,
+    RemoteWatch,
     Help,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 5] = [
+    pub const ALL: [SettingsSection; 6] = [
         SettingsSection::Appearance,
         SettingsSection::Git,
         SettingsSection::Shortcuts,
         SettingsSection::Accounts,
+        SettingsSection::RemoteWatch,
         SettingsSection::Help,
     ];
 
     /// La clave que usa `AppModel::open_settings` (`appearance`, `git`,
-    /// `shortcuts`, `accounts`, `help`).
+    /// `shortcuts`, `accounts`, `remote-watch`, `help`).
     pub fn key(self) -> &'static str {
         match self {
             Self::Appearance => "appearance",
             Self::Git => "git",
             Self::Shortcuts => "shortcuts",
             Self::Accounts => "accounts",
+            Self::RemoteWatch => "remote-watch",
             Self::Help => "help",
         }
     }
@@ -58,6 +62,7 @@ impl SettingsSection {
             "git" => Self::Git,
             "shortcuts" => Self::Shortcuts,
             "accounts" => Self::Accounts,
+            "remote-watch" => Self::RemoteWatch,
             _ => Self::Help,
         }
     }
@@ -68,6 +73,7 @@ impl SettingsSection {
             Self::Git => "Git",
             Self::Shortcuts => "Shortcuts",
             Self::Accounts => "Accounts",
+            Self::RemoteWatch => "Remote Watch",
             Self::Help => "Help / About",
         }
     }
@@ -77,7 +83,7 @@ impl SettingsSection {
         match self {
             Self::Appearance => Some(PreferencesSection::Appearance),
             Self::Git => Some(PreferencesSection::Git),
-            Self::Shortcuts | Self::Accounts | Self::Help => None,
+            Self::Shortcuts | Self::Accounts | Self::RemoteWatch | Self::Help => None,
         }
     }
 
@@ -87,6 +93,7 @@ impl SettingsSection {
             Self::Git => Lucide::GitBranch,
             Self::Shortcuts => Lucide::Keyboard,
             Self::Accounts => Lucide::Users,
+            Self::RemoteWatch => Lucide::Globe,
             Self::Help => Lucide::CircleQuestionMark,
         }
     }
@@ -110,6 +117,7 @@ pub struct SettingsView {
     preferences: Entity<PreferencesPanel>,
     shortcuts: Entity<ShortcutsPanel>,
     accounts: Entity<GitHubAccountsManager>,
+    remote_watch: Entity<RemoteWatchPanel>,
     body_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -132,6 +140,7 @@ impl SettingsView {
         });
         let shortcuts = cx.new(|cx| ShortcutsPanel::new(window, cx));
         let accounts = cx.new(|cx| GitHubAccountsManager::new(true, cx));
+        let remote_watch = cx.new(|cx| RemoteWatchPanel::new(window, cx));
 
         let subscriptions = vec![
             cx.observe_in(&model, window, |this, model, window, cx| {
@@ -165,6 +174,7 @@ impl SettingsView {
             preferences,
             shortcuts,
             accounts,
+            remote_watch,
             body_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         }
@@ -261,6 +271,10 @@ impl SettingsView {
                 .child(self.shortcuts.clone())
                 .into_any_element(),
             SettingsSection::Accounts => content.child(self.accounts.clone()).into_any_element(),
+            SettingsSection::RemoteWatch => content
+                .w_full()
+                .child(self.remote_watch.clone())
+                .into_any_element(),
             SettingsSection::Help => content
                 // `.help-content`: ocupa el ancho disponible (hasta 720 px); con
                 // `items_start` cada bloque medía solo lo de su contenido y la

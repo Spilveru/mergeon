@@ -1,0 +1,18 @@
+[package]
+name = "mergeon-remote-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+mergeon-git-query.workspace = true
+mergeon-observe.workspace = true
+ring = "0.17"
+serde.workspace = true
+serde_json.workspace = true
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }

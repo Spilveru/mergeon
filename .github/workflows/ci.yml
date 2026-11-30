@@ -209,7 +209,7 @@ jobs:
       # pruebas de GPUI y no necesitan escritorio. Sin debuginfo en tests para
       # evitar PDBs enormes y recortar tiempo de enlace en MSVC.
       - name: Tests (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && !(github.event_name == 'workflow_dispatch' && inputs.test_args == 'package')
         env:
           TEST_ARGS: ${{ inputs.test_args }}
           CARGO_PROFILE_DEV_DEBUG: '0'
@@ -217,3 +217,31 @@ jobs:
         run: |
           # shellcheck disable=SC2086
           cargo test --locked --no-fail-fast ${TEST_ARGS:---workspace}
+
+      # Empaquetado no visible (artefacto de Actions, sin tocar GitHub Releases)
+      # para probar una rama feature en Windows: lanzar workflow_dispatch con
+      # windows_only=true y test_args=package.
+      - name: Build Windows preview artifact (portable + installer)
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.test_args == 'package'
+        env:
+          CARGO_BUILD_FLAGS: --locked
+        run: |
+          set -euo pipefail
+          if ! command -v makensis >/dev/null 2>&1 && [ ! -x "/c/Program Files (x86)/NSIS/makensis.exe" ]; then
+            choco install nsis -y --no-progress
+          fi
+          packaging/windows/build-windows.sh
+          cargo build --release --locked --bin mergeon-watch
+          mkdir -p dist/windows-preview
+          cp dist/Mergeon-Setup-*.exe dist/windows-preview/
+          cp target/release/mergeon.exe dist/windows-preview/mergeon-portable.exe
+          cp target/release/mergeon-watch.exe dist/windows-preview/mergeon-watch.exe
+          ls -lh dist/windows-preview/
+
+      - name: Upload Windows preview artifact
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.test_args == 'package'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mergeon-windows-live-canvas-preview
+          path: native/dist/windows-preview/*
+          retention-days: 14

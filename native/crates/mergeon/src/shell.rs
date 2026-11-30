@@ -8,23 +8,29 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
+use futures::StreamExt as _;
+use futures::channel::mpsc;
 use gpui_kit::Focusable as _;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{ActiveTheme, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Entity, MouseButton, ScrollHandle, SharedString, Subscription, Window, div, px,
+    Context, Entity, FontWeight, MouseButton, ScrollHandle, SharedString, Subscription, Window,
+    div, px,
 };
 use mergeon_app::shell::WindowRequest;
-use mergeon_app::{AppEvent, AppModel, RepositoryTabLabel};
+use mergeon_app::{AppEvent, AppModel, OpenRemoteRepoTab, RepositoryTabLabel};
 use mergeon_model::keyboard_shortcuts::{ShortcutAction, effective_combo_label};
+use mergeon_observe::{ObserveConnectionState, ObserveEvent};
 use mergeon_ui::menu::{MenuItem, MenuTriggerExt as _};
 use mergeon_ui::style::text;
 use mergeon_ui::{
     ActivePaletteExt, IconTone, Lucide, Radius, SpinnerColor, SpinnerSize, ThemePreference,
 };
 use mergeon_updater::UpdateStatus;
+use mergeon_view_canvas::{CanvasView, CanvasViewEvent};
 use mergeon_view_home::{HomeView, SettingsEvent, SettingsView};
 use mergeon_view_sidebar::{Sidebar, SidebarEvent};
 use mergeon_view_toolbar::{
@@ -37,7 +43,7 @@ use crate::palette::{
     CommandPalette, DEFAULT_PLACEHOLDER, FileIntent, PaletteAction, PaletteEntry, PaletteEvent,
 };
 use crate::views;
-use crate::workspace::{RepositoryWorkspaceView, insertion_marker};
+use crate::workspace::{RepositoryWorkspaceEvent, RepositoryWorkspaceView, insertion_marker};
 use crate::workspace_switcher::{WorkspaceItem, WorkspaceSwitcher, WorkspaceSwitcherEvent};
 use mergeon_model::command_palette::PaletteKind;
 use mergeon_model::workspace_tabs::FileTabDescriptor;
@@ -322,6 +328,8 @@ fn palette_action_uses_repository(action: &PaletteAction) -> bool {
                 | Command::CreateWorkspace
                 | Command::RenameWorkspace
                 | Command::DeleteWorkspace
+                | Command::PairRemoteMachine
+                | Command::OpenRemoteWatchSettings
                 | Command::Pick(Picker::Workspace)
                 | Command::Shortcut(
                     A::OpenRepository
@@ -389,6 +397,10 @@ struct ShellState {
     active_tab_index: Option<usize>,
     /// Id del repositorio activo.
     active_repo_id: Option<String>,
+    /// Pestañas remotas de solo lectura abiertas por Tailscale.
+    remote_tabs: Vec<OpenRemoteRepoTab>,
+    /// Id de la pestaña remota activa.
+    active_remote_tab_id: Option<String>,
     workspaces: Vec<WorkspaceSummary>,
     active_workspace_id: Option<String>,
     settings_tab_open: bool,
@@ -438,6 +450,8 @@ impl ShellState {
                 .collect(),
             active_tab_index,
             active_repo_id,
+            remote_tabs: model.open_remote_tabs().to_vec(),
+            active_remote_tab_id: model.active_remote_tab_id().map(str::to_string),
             workspaces: model
                 .workspaces()
                 .iter()
@@ -493,10 +507,25 @@ struct OpenWorkspaceSwitcher {
     _subscriptions: Vec<Subscription>,
 }
 
+enum RemoteStreamMessage {
+    Event(Box<ObserveEvent>),
+    State(ObserveConnectionState),
+}
+
+struct RemoteCanvasEntry {
+    view: Entity<CanvasView>,
+    _subscription: Option<mergeon_remote_client::EventSubscription>,
+    _event_subscription: Subscription,
+    _pump: gpui_kit::Task<()>,
+}
+
 pub struct AppShell {
     model: Entity<AppModel>,
     shown: ShellState,
     workspaces: HashMap<String, Entity<RepositoryWorkspaceView>>,
+    workspace_subscriptions: HashMap<String, Subscription>,
+    remote_canvases: HashMap<String, RemoteCanvasEntry>,
+    zen_mode: bool,
     toolbar: Entity<ToolbarView>,
     operation_status: Entity<OperationStatusSlot>,
     status_bar: Entity<StatusBarView>,
@@ -545,7 +574,14 @@ impl AppShell {
             cx.observe(&model, |this: &mut Self, model, cx| {
                 let state = ShellState::read(model.read(cx));
                 if state != this.shown {
+                    let view_switched = state.active_repo_id != this.shown.active_repo_id
+                        || state.active_remote_tab_id != this.shown.active_remote_tab_id
+                        || (state.settings_tab_open && state.show_preferences)
+                            != (this.shown.settings_tab_open && this.shown.show_preferences);
                     this.shown = state;
+                    if view_switched && this.zen_mode {
+                        this.exit_zen_mode(cx);
+                    }
                     cx.notify();
                 }
             }),
@@ -571,6 +607,9 @@ impl AppShell {
             shown: ShellState::read(model.read(cx)),
             model,
             workspaces: HashMap::new(),
+            workspace_subscriptions: HashMap::new(),
+            remote_canvases: HashMap::new(),
+            zen_mode: false,
             toolbar,
             operation_status: cx.new(|cx| OperationStatusSlot::new(window, cx)),
             status_bar: cx.new(|cx| StatusBarView::new(window, cx)),
@@ -1391,6 +1430,9 @@ impl AppShell {
             }
             AppEvent::Window(WindowRequest::Reloaded) => {
                 self.workspaces.clear();
+                self.workspace_subscriptions.clear();
+                self.remote_canvases.clear();
+                self.zen_mode = false;
             }
             AppEvent::Window(WindowRequest::ToggleDevTools) => {}
             AppEvent::MutationRecorded { repo_id, .. } => {
@@ -1447,6 +1489,20 @@ impl AppShell {
         }
     }
 
+    fn exit_zen_mode(&mut self, cx: &mut Context<Self>) {
+        self.zen_mode = false;
+        for workspace in self.workspaces.values() {
+            if workspace.read(cx).is_zen_mode() {
+                workspace.update(cx, |workspace, cx| workspace.set_zen_mode(false, cx));
+            }
+        }
+        for remote in self.remote_canvases.values() {
+            remote
+                .view
+                .update(cx, |canvas, cx| canvas.set_zen_mode(false, cx));
+        }
+    }
+
     fn workspace_for(
         &mut self,
         repo_id: &str,
@@ -1459,9 +1515,199 @@ impl AppShell {
         let id = repo_id.to_string();
         let sidebar = self.sidebar.clone();
         let workspace = cx.new(|cx| RepositoryWorkspaceView::new(id, sidebar, window, cx));
+        let repo_key = repo_id.to_string();
+        let subscription = cx.subscribe(
+            &workspace,
+            move |this, _, event: &RepositoryWorkspaceEvent, cx| {
+                let RepositoryWorkspaceEvent::ZenModeChanged(zen) = *event;
+                if this.shown.active_repo_id.as_deref() == Some(repo_key.as_str()) {
+                    if this.zen_mode != zen {
+                        this.zen_mode = zen;
+                        cx.notify();
+                    }
+                } else if !zen && this.zen_mode {
+                    this.zen_mode = false;
+                    cx.notify();
+                }
+            },
+        );
+        self.workspace_subscriptions
+            .insert(repo_id.to_string(), subscription);
         self.workspaces
             .insert(repo_id.to_string(), workspace.clone());
         workspace
+    }
+
+    fn remote_canvas_for(
+        &mut self,
+        tab: &OpenRemoteRepoTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Entity<CanvasView>> {
+        if let Some(entry) = self.remote_canvases.get(&tab.tab_id) {
+            return Ok(entry.view.clone());
+        }
+        let source = Arc::new(self.model.read(cx).remote_observe_source_for_tab(tab)?);
+        let canvas = cx.new(|cx| {
+            CanvasView::new(
+                source.clone(),
+                ObserveConnectionState::Connecting,
+                false,
+                window,
+                cx,
+            )
+        });
+        let (tx, mut rx) = mpsc::unbounded::<RemoteStreamMessage>();
+        let event_tx = tx.clone();
+        let state_tx = tx;
+        let subscription = source.subscribe_events(
+            move |envelope| {
+                let _ =
+                    event_tx.unbounded_send(RemoteStreamMessage::Event(Box::new(envelope.event)));
+            },
+            move |state| {
+                let _ = state_tx.unbounded_send(RemoteStreamMessage::State(state));
+            },
+        );
+        let tab_id = tab.tab_id.clone();
+        let model = self.model.clone();
+        let canvas_weak = canvas.downgrade();
+        let pump = cx.spawn(async move |_, cx| {
+            while let Some(message) = rx.next().await {
+                match message {
+                    RemoteStreamMessage::Event(event) => {
+                        let event = *event;
+                        let status_update = match &event {
+                            ObserveEvent::Snapshot { snapshot } => Some((
+                                Some(snapshot.current_branch.clone()),
+                                !snapshot.working_tree.is_clean(),
+                            )),
+                            ObserveEvent::WorkingTreeUpdated { working_tree, .. } => {
+                                Some((None, !working_tree.is_clean()))
+                            }
+                            ObserveEvent::GraphUpdated {
+                                current_branch,
+                                working_tree,
+                                ..
+                            } => Some((Some(current_branch.clone()), !working_tree.is_clean())),
+                            ObserveEvent::Heartbeat { .. } => None,
+                        };
+                        if canvas_weak
+                            .update(cx, |canvas, cx| canvas.apply_event(event, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if let Some((branch, is_dirty)) = status_update {
+                            model.update(cx, |model, cx| {
+                                model.update_remote_tab_status(&tab_id, branch, is_dirty, cx);
+                            });
+                        }
+                    }
+                    RemoteStreamMessage::State(state) => {
+                        if canvas_weak
+                            .update(cx, |canvas, cx| canvas.set_connection_state(state, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let tab_id_for_zen = tab.tab_id.clone();
+        let event_subscription =
+            cx.subscribe(&canvas, move |this, canvas, event: &CanvasViewEvent, cx| {
+                if let CanvasViewEvent::ToggleZenMode = event
+                    && this.shown.active_remote_tab_id.as_deref() == Some(tab_id_for_zen.as_str())
+                {
+                    this.zen_mode = !this.zen_mode;
+                    let zen = this.zen_mode;
+                    canvas.update(cx, |canvas, cx| canvas.set_zen_mode(zen, cx));
+                    cx.notify();
+                }
+            });
+        self.remote_canvases.insert(
+            tab.tab_id.clone(),
+            RemoteCanvasEntry {
+                view: canvas.clone(),
+                _subscription: Some(subscription),
+                _event_subscription: event_subscription,
+                _pump: pump,
+            },
+        );
+        Ok(canvas)
+    }
+
+    fn render_remote_canvas_error(
+        &self,
+        tab: &OpenRemoteRepoTab,
+        error: String,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let palette = *cx.palette();
+        let close_tab_id = tab.tab_id.clone();
+        div()
+            .id("remote-canvas-error")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .p(px(24.))
+            .bg(cx.theme().background)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.))
+                    .max_w(px(460.))
+                    .p(px(20.))
+                    .rounded(Radius::Xl.px(cx))
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.card)
+                    .child(
+                        mergeon_ui::icon(Lucide::TriangleAlert)
+                            .size(px(24.))
+                            .text_color(palette.destructive),
+                    )
+                    .child(
+                        div()
+                            .text_size(text::TITLE)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_1)
+                            .child(format!(
+                                "Unable to open {} ({})",
+                                tab.repo_name, tab.host_label
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(text::BODY)
+                            .text_color(palette.text_2)
+                            .text_center()
+                            .child(error),
+                    )
+                    .child(
+                        div().pt(px(6.)).child(
+                            mergeon_ui::button("remote-canvas-error-close")
+                                .outline()
+                                .sm()
+                                .icon(Lucide::X)
+                                .label("Close tab")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let tab_id = close_tab_id.clone();
+                                    this.model.update(cx, |model, cx| {
+                                        model.close_remote_tab(&tab_id, cx);
+                                    });
+                                })),
+                        ),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// Botón de solo ícono de la barra de título (abrir repositorio, log,
@@ -1922,31 +2168,55 @@ impl AppShell {
 
     fn render_tab_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let repositories: Vec<RepositoryTabInfo> = self.shown.tabs.clone();
+        let remote_tabs: Vec<OpenRemoteRepoTab> = self.shown.remote_tabs.clone();
         let active_index = self.shown.active_tab_index;
+        let active_remote_tab_id = self.shown.active_remote_tab_id.clone();
+        let active_remote_index = active_remote_tab_id
+            .as_deref()
+            .and_then(|id| remote_tabs.iter().position(|tab| tab.tab_id == id));
         let settings_open = self.shown.settings_tab_open;
         let settings_active = self.shown.show_preferences;
+        let settings_visible = settings_open && settings_active;
         let restoring = self.shown.restoring;
-        let home_active = !settings_active && self.shown.active_repo_id.is_none();
+        let home_active = !settings_visible
+            && self.shown.active_repo_id.is_none()
+            && active_remote_tab_id.is_none();
         let repository_count = repositories.len();
+        let remote_tab_count = remote_tabs.len();
+        let total_tab_count = repository_count + remote_tab_count;
 
-        // Hijos de la tira desplazable: un repositorio por pestaña y Settings.
-        if !restoring && (settings_active || active_index.is_some()) {
-            let active_child = if settings_active {
-                repository_count
+        // Hijos de la tira desplazable: repositorios locales, pestañas remotas y Settings.
+        if !restoring
+            && (settings_visible || active_index.is_some() || active_remote_index.is_some())
+        {
+            let active_child = if settings_visible {
+                total_tab_count
+            } else if let Some(remote_index) = active_remote_index {
+                repository_count + remote_index
             } else {
                 active_index.unwrap_or(0)
             };
             // El punto de cambios o el spinner llegan después y ensanchan la
             // pestaña: también cuentan para volver a traerla a la vista.
-            let active_repository = active_index
-                .filter(|_| !settings_active)
-                .and_then(|index| repositories.get(index));
-            let target = (
-                active_child,
-                repository_count,
-                active_repository.is_some_and(|info| info.mark != TabMark::None),
-                active_repository.is_some_and(|info| info.busy),
-            );
+            let active_mark = if settings_visible {
+                false
+            } else if let Some(remote_index) = active_remote_index {
+                remote_tabs
+                    .get(remote_index)
+                    .is_some_and(|tab| tab.is_dirty)
+            } else {
+                active_index
+                    .and_then(|index| repositories.get(index))
+                    .is_some_and(|info| info.mark != TabMark::None)
+            };
+            let active_busy = if settings_visible || active_remote_index.is_some() {
+                false
+            } else {
+                active_index
+                    .and_then(|index| repositories.get(index))
+                    .is_some_and(|info| info.busy)
+            };
+            let target = (active_child, total_tab_count, active_mark, active_busy);
             self.scroll_active_tab_into_view(target, window);
         }
 
@@ -1984,7 +2254,8 @@ impl AppShell {
             .track_scroll(&self.tab_scroll);
 
         for (index, info) in repositories.iter().enumerate() {
-            let active = !settings_active && active_index == Some(index);
+            let active =
+                !settings_visible && active_remote_tab_id.is_none() && active_index == Some(index);
             let select_id = info.id.clone();
             let close_id = info.id.clone();
             tabs = tabs.child(self.project_tab(
@@ -2024,6 +2295,49 @@ impl AppShell {
             ));
         }
 
+        for remote_tab in &remote_tabs {
+            let active = !settings_visible
+                && active_remote_tab_id.as_deref() == Some(remote_tab.tab_id.as_str());
+            let select_tab_id = remote_tab.tab_id.clone();
+            let close_tab_id = remote_tab.tab_id.clone();
+            let tooltip = format!(
+                "{} ({}) — Read-only Live Canvas over Tailscale",
+                remote_tab.repo_path, remote_tab.host_label
+            );
+            tabs = tabs.child(self.project_tab(
+                ProjectTab {
+                    id: SharedString::from(format!("tab-remote-{}", remote_tab.tab_id)),
+                    icon: Lucide::Cloud,
+                    icon_active_tone: true,
+                    name: remote_tab.repo_name.clone().into(),
+                    suffix: Some(remote_tab.host_label.clone().into()),
+                    title: Some(tooltip.into()),
+                    active,
+                    mark: if remote_tab.is_dirty {
+                        TabMark::Dirty
+                    } else {
+                        TabMark::None
+                    },
+                    busy: false,
+                    closable: true,
+                    repository: None,
+                },
+                move |this, cx| {
+                    let tab_id = select_tab_id.clone();
+                    this.model.update(cx, |model, cx| {
+                        model.select_remote_tab(&tab_id, cx);
+                    });
+                },
+                move |this, cx| {
+                    let tab_id = close_tab_id.clone();
+                    this.model.update(cx, |model, cx| {
+                        model.close_remote_tab(&tab_id, cx);
+                    });
+                },
+                cx,
+            ));
+        }
+
         if settings_open {
             tabs = tabs.child(self.project_tab(
                 ProjectTab {
@@ -2033,7 +2347,7 @@ impl AppShell {
                     name: "Settings".into(),
                     suffix: None,
                     title: None,
-                    active: settings_active,
+                    active: settings_visible,
                     mark: TabMark::None,
                     busy: false,
                     closable: true,
@@ -2162,7 +2476,10 @@ impl AppShell {
                     .gap(px(4.))
                     .child(home_tab)
                     .children(workspace_switcher)
-                    .when(repository_count > 0 || settings_open, |bar| bar.child(tabs))
+                    .when(
+                        repository_count > 0 || remote_tab_count > 0 || settings_open,
+                        |bar| bar.child(tabs),
+                    )
                     .child(open_repository)
                     // Hueco libre: arrastra la ventana.
                     .child(div().flex_1().min_w(px(24.)).h_full())
@@ -2179,10 +2496,34 @@ impl AppShell {
         let show_preferences = self.shown.show_preferences;
         let settings_open = self.shown.settings_tab_open;
         let active = self.shown.active_repo_id.clone();
+        let active_remote_tab = self.shown.active_remote_tab_id.as_deref().and_then(|id| {
+            self.shown
+                .remote_tabs
+                .iter()
+                .find(|tab| tab.tab_id == id)
+                .cloned()
+        });
         let restoring = self.shown.restoring;
 
         if settings_open && show_preferences {
             return self.settings.clone().into_any_element();
+        }
+
+        if let Some(remote_tab) = active_remote_tab {
+            return match self.remote_canvas_for(&remote_tab, window, cx) {
+                Ok(canvas) => div()
+                    .id("remote-canvas-content")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .bg(cx.theme().background)
+                    .child(canvas)
+                    .into_any_element(),
+                Err(error) => self.render_remote_canvas_error(&remote_tab, error.to_string(), cx),
+            };
         }
 
         let Some(repo_id) = active else {
@@ -2202,6 +2543,18 @@ impl AppShell {
                 .into_any_element();
         }
         let workspace = self.workspace_for(&repo_id, window, cx);
+        if self.zen_mode {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(cx.theme().background)
+                .child(workspace)
+                .into_any_element();
+        }
         // La barra de estado muestra dónde está la selección del historial.
         // Se recalcula en cada frame (la cáscara se repinta con cualquier
         // cambio de sus vistas hijas) y solo la notifica si cambia.
@@ -2264,6 +2617,12 @@ impl Render for AppShell {
         let open_ids = &self.shown.open_repo_ids;
         self.workspaces
             .retain(|id, _| open_ids.iter().any(|open_id| open_id == id));
+        self.workspace_subscriptions
+            .retain(|id, _| open_ids.iter().any(|open_id| open_id == id));
+        // Las pestañas remotas cerradas sueltan su Canvas y detienen su hilo SSE.
+        let open_remote_tabs = &self.shown.remote_tabs;
+        self.remote_canvases
+            .retain(|tab_id, _| open_remote_tabs.iter().any(|tab| tab.tab_id == *tab_id));
 
         let content = self.render_content(window, cx);
         div()
@@ -2273,7 +2632,9 @@ impl Render for AppShell {
             .overflow_hidden()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.render_tab_bar(window, cx))
+            .when(!self.zen_mode, |el| {
+                el.child(self.render_tab_bar(window, cx))
+            })
             .child(
                 div()
                     .flex()

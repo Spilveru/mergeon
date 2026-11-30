@@ -24,9 +24,13 @@ mergeon-github.workspace = true
 mergeon-view-toolbar.workspace = true
 mergeon-view-changes.workspace = true
 mergeon-view-commits.workspace = true
+mergeon-view-canvas.workspace = true
 mergeon-view-diff.workspace = true
 mergeon-view-home.workspace = true
 mergeon-view-sidebar.workspace = true
+mergeon-observe.workspace = true
+mergeon-remote-protocol.workspace = true
+mergeon-remote-client.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

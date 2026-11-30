@@ -40,7 +40,11 @@
     </td>
   </tr>
   <tr>
-    <td colspan="2" align="center">
+    <td width="50%">
+      <img src="docs/screenshots/canvas-light.png" alt="Mergeon Live Canvas with Working Changes, Changed Files, and linked worktrees" />
+      <br /><sub><b>Live Canvas</b> — Interactive read-only branch canvas with corridor-routed curves, live <code>Working Changes</code>, scrollable <code>Changed Files</code>, and linked worktrees</sub>
+    </td>
+    <td width="50%">
       <img src="docs/screenshots/commits-light.png" alt="Mergeon Light Theme" />
       <br /><sub><b>Light & Dark Themes</b> — Crisp native GPU-rendered UI with visual branch graph</sub>
     </td>
@@ -57,6 +61,8 @@
 | **Branches, Worktrees & Stashes** | Interactive rebase, fixups & autosquash, branch comparison (`A...B` and direct), merged branch cleanup, selective stashes, Git worktrees, tags, remotes, and submodules |
 | **Undo / Redo** | Per-repository undo/redo stack (`Ctrl+Z` / `Ctrl+Y`) covering commits, amends, merges, rebases, resets, branch/tag/stash ops, and file discards |
 | **GitHub Integration** | OAuth device flow sign-in, repository browser & cloning, Pull Requests & CI check status right in the sidebar and status bar |
+| **Live Canvas** | Read-only pan/zoom visual canvas (`H` Horizontal/Vertical, `Z` Zen Mode, `F` Scope & Depth filter) with corridor-routed branch curves, compact cards by default (optional commit details), draggable cards with elastic wires (`R` Tidy), live `Working Changes` hub (1–5 file satellites or automatic scrollable `Changed Files` card for 6+ files), linked worktree mini-hubs, and Diff Spotlight / floating Dock |
+| **Remote Watch (Tailscale)** | Pair Mergeon Desktop with a headless, strictly read-only `mergeon-watch` daemon on a remote Linux server/VPS over Tailscale — browse remote repos in the Home sidebar and monitor live commits, worktrees, and working changes over SSE |
 | **Workspace & Productivity** | Multi-repo tabs with named workspaces (repo groups), customizable keyboard shortcuts (`Ctrl+/`) with direct Fetch/Pull/Push and remembered dialog options, preview/pinned file tabs, file history (`--follow`) & navigable blame, command palette (`Ctrl+Shift+P`), light & dark themes, per-repo serialized Git mutation queue |
 
 ## Installation
@@ -66,8 +72,37 @@ Download prebuilt packages from [GitHub Releases](https://github.com/Spilveru/me
 - **Linux (x86_64):** `.AppImage` (supports signed auto-updates) and `.deb` (Debian/Ubuntu, glibc ≥ 2.35)
 - **Windows (x86_64) *(Beta)*:** `Mergeon-Setup-<version>.exe` (per-user NSIS installer)
 - **macOS *(Beta)*:** `Mergeon-<version>-arm64-mac.zip` (when built with macOS release enabled)
+- **Remote Watch Daemon (Linux x86_64):** `mergeon-watch-<version>-linux-x86_64.tar.gz` — standalone read-only headless daemon for watching repositories on a VPS over Tailscale (glibc ≥ 2.35)
 
 > **Note:** Linux packages are built and verified end-to-end on real targets. Windows and macOS builds are compiled in CI and currently considered **beta** until broader real-hardware testing is complete — bug reports are very welcome!
+
+## Live Canvas & Remote Watch
+
+### Local Live Canvas
+Open any repository and switch to **Live Canvas** from the sidebar (or Command Palette `Ctrl+Shift+P` → *Open Live Canvas*) for a calm, read-only visual map of branches, merges, linked worktrees, and live uncommitted edits:
+
+- **Navigation & Layout:** Drag background to pan, scroll to zoom (`35%–200%`), `0` to recenter on `HEAD`, `H` to toggle Vertical/Horizontal, `Z` for Zen Mode, and `F` to filter branch scope, commit depth, worktrees, or toggle commit details.
+- **Draggable & Elastic:** Drag any commit card, `Working Changes` hub, file satellite, `Changed Files` header, or linked worktree card to rearrange your view, then press `R` (**Tidy**) to snap back to the clean corridor-routed layout.
+- **Diff Spotlight:** Click any changed file or commit to inspect syntax-highlighted unified/split diffs without leaving the canvas.
+
+### Remote Watch over Tailscale (`mergeon-watch`)
+Watch repositories hosted on a remote Linux machine or VPS directly from Mergeon Desktop (100% read-only; `mergeon-remote-host` and `mergeon-observe` have zero write-operation dependencies):
+
+```bash
+# 1. Install the prebuilt Linux x86_64 daemon (from GitHub Releases)
+curl -LO https://github.com/Spilveru/mergeon/releases/latest/download/mergeon-watch-<version>-linux-x86_64.tar.gz
+tar -xzf mergeon-watch-<version>-linux-x86_64.tar.gz -C ~/.local/bin
+# Or build from source:
+# cd native && cargo build --release -p mergeon-remote-host --bin mergeon-watch
+
+# 2. Install & start as a systemd user service bound to your Tailscale IP
+mergeon-watch install-service --root ~/projects --port 7420
+
+# 3. Generate a one-time pairing code & connect from Mergeon Desktop → Home → Remote Watch
+mergeon-watch pair
+```
+
+Manage paired devices anytime with `mergeon-watch status`, `mergeon-watch sessions`, and `mergeon-watch revoke <session-id>`.
 
 ## Building from Source
 
@@ -125,10 +160,11 @@ Mergeon is structured as a layered Cargo workspace inside [`native/crates/`](nat
 
 ```text
 mergeon (desktop binary, window shell, command palette, global shortcuts)
-   └─ mergeon-view-{home, sidebar, toolbar, commits, changes, diff} + mergeon-ui
+   └─ mergeon-view-{home, sidebar, toolbar, commits, changes, diff, canvas} + mergeon-ui
          └─ mergeon-app (AppModel GPUI entity, async flows, undo stack)
                └─ mergeon-backend (synchronous facade, OS keyring AES-256-GCM cipher, shell)
                      └─ mergeon-git-ops · mergeon-git-query · mergeon-runtime
+                        mergeon-observe · mergeon-remote-{protocol, host, client}
                         mergeon-gitcmd · mergeon-model · mergeon-store
                         mergeon-github · mergeon-updater
 ```

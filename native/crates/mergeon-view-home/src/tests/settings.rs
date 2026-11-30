@@ -93,6 +93,14 @@ async fn opens_on_the_requested_section_and_navigates(cx: &mut TestAppContext) {
     assert!(app.exists(cx, "github-accounts-add-first"));
     assert!(!app.exists(cx, "preferences"));
 
+    app.click(cx, "remote-watch");
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.section(), SettingsSection::RemoteWatch)
+    });
+    assert!(app.exists(cx, "remote-watch-panel"));
+    assert!(app.exists(cx, "remote-watch-host-section"));
+    assert!(app.exists(cx, "remote-watch-paired-section"));
+
     app.click(cx, "help");
     view.read_with(cx, |view, _| {
         assert_eq!(view.section(), SettingsSection::Help)
@@ -455,4 +463,50 @@ async fn shortcuts_section_records_detects_conflicts_resets_and_syncs_help(
         app.model
             .read_with(cx, |model, _| model.keyboard_shortcuts().is_empty())
     );
+}
+
+#[gpui_kit::test]
+async fn remote_watch_section_configures_exposure_mode_and_persists_settings(
+    cx: &mut TestAppContext,
+) {
+    assert_eq!(SettingsSection::ALL.len(), 6);
+    assert_eq!(SettingsSection::ALL[3], SettingsSection::Accounts);
+    assert_eq!(SettingsSection::ALL[4], SettingsSection::RemoteWatch);
+    assert_eq!(SettingsSection::ALL[5], SettingsSection::Help);
+    assert_eq!(
+        SettingsSection::parse("remote-watch"),
+        SettingsSection::RemoteWatch
+    );
+
+    let (app, _updater, view) = settings("remote-watch", cx);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.section(), SettingsSection::RemoteWatch);
+    });
+    assert!(app.exists(cx, "remote-watch-panel"));
+    assert_eq!(
+        app.label(cx, "remote-watch-host-status").as_deref(),
+        Some("Stopped")
+    );
+    assert!(!app.exists(cx, "remote-watch-root-options"));
+
+    // Selecting Root folders reveals the root folders input and depth buttons.
+    app.click_within(cx, "remote-watch-exposure-mode", "radio-rootDirectories");
+    assert!(app.exists(cx, "remote-watch-root-options"));
+    assert!(app.exists(cx, "remote-watch-depth-2"));
+    assert!(app.exists(cx, "remote-watch-depth-4"));
+    assert!(app.exists(cx, "remote-watch-depth-6"));
+
+    app.click(cx, "remote-watch-depth-6");
+    app.click(cx, "remote-watch-save");
+
+    app.wait_for(cx, "remote watch settings saved", |cx| {
+        let saved = app.backend.storage().get_remote_watch_host_settings();
+        saved.exposure_mode == mergeon_app::RemoteExposureMode::RootDirectories
+            && saved.max_depth == 6
+            && app.model.read_with(cx, |model, _| {
+                model.remote_watch_settings().exposure_mode
+                    == mergeon_app::RemoteExposureMode::RootDirectories
+                    && model.remote_watch_settings().max_depth == 6
+            })
+    });
 }

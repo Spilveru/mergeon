@@ -17,8 +17,10 @@ use std::collections::BTreeMap;
 use gpui_kit::{App, Entity};
 use mergeon_app::{ActionDialogMode, AppModel, PullRequestsAvailability, RemoteAction};
 use mergeon_model::command_palette::PaletteScope;
+use mergeon_model::dialogs::PromptOptions;
 use mergeon_model::keyboard_shortcuts::{ShortcutAction, effective_combo_label, is_mac_platform};
 use mergeon_model::repositories::RepoLifecycleState;
+use mergeon_model::workspace_tabs::CANVAS_TAB;
 use mergeon_ui::Lucide;
 
 /// Lo que hace un comando.
@@ -63,6 +65,12 @@ pub enum Command {
     RenameWorkspace,
     /// Borra el workspace activo (sin cerrar repositorios).
     DeleteWorkspace,
+    /// Abre la vista Live Canvas del repositorio local activo.
+    OpenLiveCanvas,
+    /// Pide un enlace `mergeon://pair?...` y empareja una máquina remota por Tailscale.
+    PairRemoteMachine,
+    /// Abre Settings en la sección Remote Watch.
+    OpenRemoteWatchSettings,
 }
 
 /// Los comandos de la paleta que son una entrada de menú del sidebar.
@@ -311,6 +319,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         Lucide::FilePen,
         ShortcutAction::ShowChangesView,
     ),
+    spec(
+        "live-canvas",
+        "Open Live Canvas",
+        NAVIGATION,
+        Lucide::Eye,
+        Command::OpenLiveCanvas,
+    ),
     shortcut(
         "search-commits",
         "Search commits",
@@ -465,6 +480,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         Lucide::Settings,
         ShortcutAction::OpenPreferences,
     ),
+    spec(
+        "pair-remote-machine",
+        "Pair Remote Machine (Tailscale)…",
+        APPLICATION,
+        Lucide::Cloud,
+        Command::PairRemoteMachine,
+    ),
+    spec(
+        "settings-remote-watch",
+        "Settings: Remote Watch",
+        APPLICATION,
+        Lucide::Settings,
+        Command::OpenRemoteWatchSettings,
+    ),
     shortcut(
         "shortcuts",
         "Keyboard shortcuts",
@@ -608,7 +637,9 @@ impl CommandSpec {
             )
             | Command::OpenTerminal
             | Command::ShowInFolder
+            | Command::OpenLiveCanvas
             | Command::Scope(PaletteScope::Files) => needs_repository(),
+            Command::PairRemoteMachine | Command::OpenRemoteWatchSettings => true,
             Command::Shortcut(A::NextRepositoryTab | A::PreviousRepositoryTab) => {
                 context.repository_count > 0
             }
@@ -727,6 +758,48 @@ pub fn run(command: Command, model: &Entity<AppModel>, cx: &mut App) {
             if let Some(id) = model.active_workspace_id().map(str::to_string) {
                 model.confirm_delete_workspace(&id, cx).detach();
             }
+        }
+        Command::OpenLiveCanvas => {
+            if let Some(path) = model.active_repository().map(|repo| repo.path.clone()) {
+                model.hide_preferences(cx);
+                model.activate_workspace_tab(&path, CANVAS_TAB, cx);
+            }
+        }
+        Command::PairRemoteMachine => {
+            let prompt = model.prompt(
+                PromptOptions {
+                    title: Some("Pair Remote Machine (Tailscale)".to_string()),
+                    description: Some(
+                        "Paste the one-time pairing link generated on the remote machine."
+                            .to_string(),
+                    ),
+                    confirm_text: Some("Pair".to_string()),
+                    cancel_text: Some("Cancel".to_string()),
+                    placeholder: Some("mergeon://pair?...".to_string()),
+                    pattern: Some("^\\s*mergeon://pair\\?".to_string()),
+                    input_error_message: Some(
+                        "Enter a valid mergeon://pair?... pairing link.".to_string(),
+                    ),
+                    ..Default::default()
+                },
+                cx,
+            );
+            cx.spawn(async move |this, cx| {
+                let answer = prompt.await;
+                let Some(uri) = answer
+                    .value
+                    .filter(|value| answer.confirmed && !value.trim().is_empty())
+                else {
+                    return;
+                };
+                let _ = this.update(cx, |model, cx| {
+                    model.pair_remote_host(uri, cx).detach();
+                });
+            })
+            .detach();
+        }
+        Command::OpenRemoteWatchSettings => {
+            model.open_settings("remote-watch", cx);
         }
         Command::Scope(_) | Command::Pick(_) | Command::Sidebar(_) => {}
     });
@@ -879,6 +952,11 @@ mod tests {
             has_active_workspace: true,
             ..none
         }));
+        // Live Canvas y Remote Watch.
+        assert!(!find("live-canvas").available(none));
+        assert!(find("live-canvas").available(busy));
+        assert!(find("pair-remote-machine").available(none));
+        assert!(find("settings-remote-watch").available(none));
     }
 
     #[test]

@@ -537,6 +537,7 @@ impl AppModel {
     /// `showHomeTab`.
     pub fn show_home_tab(&mut self, cx: &mut Context<Self>) {
         self.shell.show_preferences = false;
+        self.clear_active_remote_tab();
         self.set_active_repository(None, cx);
         cx.notify();
     }
@@ -544,6 +545,7 @@ impl AppModel {
     /// `selectRepositoryTab`.
     pub fn select_repository_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         self.shell.show_preferences = false;
+        self.clear_active_remote_tab();
         self.set_active_repository(Some(index), cx);
         cx.notify();
     }
