@@ -461,6 +461,11 @@ impl CanvasView {
         self.apply_filter_change(false, cx);
     }
 
+    fn toggle_commit_details(&mut self, cx: &mut Context<Self>) {
+        self.filter.show_commit_details = !self.filter.show_commit_details;
+        self.apply_filter_change(false, cx);
+    }
+
     fn reset_filter(&mut self, cx: &mut Context<Self>) {
         if !self.filter.is_default() {
             self.filter = CanvasFilter::default();
@@ -1728,9 +1733,11 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = *cx.palette();
-        let (sx, sy) = self.camera.world_to_screen((rect.x, rect.y));
-        let w = (rect.width * self.camera.zoom).clamp(240.0, 380.0);
-        let h = (rect.height * self.camera.zoom).clamp(200.0, 360.0);
+        let (sx, _) = self.camera.world_to_screen((rect.x, rect.y));
+        let (_, cy) = self.camera.world_to_screen(rect.center());
+        let w = (rect.width * self.camera.zoom).clamp(210.0, 380.0);
+        let h = (rect.height * self.camera.zoom).clamp(150.0, 360.0);
+        let sy = cy - h * 0.5;
         let files = &self.snapshot.working_tree.files;
 
         let rows: Vec<AnyElement> = files
@@ -1909,6 +1916,7 @@ impl CanvasView {
     ) -> AnyElement {
         let palette = *cx.palette();
         let (sx, sy) = self.camera.world_to_screen((wt.rect.x, wt.rect.y));
+        let (_, cy) = self.camera.world_to_screen(wt.rect.center());
         let w = (wt.rect.width * self.camera.zoom).max(156.0);
         let h = (wt.rect.height * self.camera.zoom).max(48.0);
         let is_clean = wt.is_clean();
@@ -1921,6 +1929,73 @@ impl CanvasView {
         let branch_label = wt.branch.clone().unwrap_or_else(|| "detached".to_string());
         let (primary_title, secondary_label) =
             worktree_display_labels(&wt.name, wt.branch.as_deref());
+
+        if self.camera.zoom < 0.72 {
+            let pill_w = 168.0;
+            let (right_x, _) = self.camera.world_to_screen((wt.rect.right(), wt.rect.y));
+            let pill_left = match self.orientation {
+                // In Vertical mode linked worktrees live strictly to the left of
+                // `HEAD`, so anchor the compact pill by its right edge to stay
+                // flush with the connector wire and never encroach on `HEAD`.
+                CanvasOrientation::Vertical => right_x - pill_w,
+                CanvasOrientation::Horizontal => sx,
+            };
+            return div()
+                .id(SharedString::from(format!("canvas-wt-ov-{}", wt.path)))
+                .absolute()
+                .left(px(pill_left))
+                .top(px(cy - 14.0))
+                .w(px(pill_w))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(Radius::Md.px(cx))
+                .bg(palette.bg_raised)
+                .border_1()
+                .border_color(with_alpha(accent, 0.55))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(5.0))
+                .tooltip(mergeon_ui::tooltip(format!(
+                    "Worktree: {}\nBranch: {}",
+                    wt.path, branch_label
+                )))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.select_commit(commit_hash.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(accent),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(text::MICRO)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_1)
+                        .child(primary_title),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(text::MICRO)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(accent)
+                        .child(if is_clean {
+                            "clean".to_string()
+                        } else {
+                            format!("{}f", wt.dirty_files)
+                        }),
+                )
+                .into_any_element();
+        }
 
         div()
             .id(SharedString::from(format!("canvas-wt-{}", wt.path)))
@@ -2089,14 +2164,24 @@ impl CanvasView {
 
         match tier {
             ZoomTier::Overview => {
-                // Compact glowing title + branch pills anchored near node_pos
+                // Compact glowing title + branch pills anchored near node_pos,
+                // dynamically capped to the scaled lane/column pitch so pills
+                // never overlap neighboring commits or spines even at MIN_ZOOM.
                 let (nx, ny) = self.camera.world_to_screen(commit.node_pos);
+                let pill_max_w = match self.orientation {
+                    CanvasOrientation::Horizontal => {
+                        (crate::layout::H_STEP_X * self.camera.zoom - 16.0).clamp(68.0, 148.0)
+                    }
+                    CanvasOrientation::Vertical => {
+                        (crate::layout::V_LANE_STEP_X * self.camera.zoom - 26.0).clamp(68.0, 148.0)
+                    }
+                };
                 let pill_x = match self.orientation {
-                    CanvasOrientation::Horizontal => nx - 64.0,
+                    CanvasOrientation::Horizontal => nx - pill_max_w * 0.5,
                     CanvasOrientation::Vertical => nx + 14.0,
                 };
                 let pill_y = match self.orientation {
-                    CanvasOrientation::Horizontal => ny + 12.0,
+                    CanvasOrientation::Horizontal => ny + 10.0,
                     CanvasOrientation::Vertical => ny - 13.0,
                 };
                 let primary_badge = commit.refs.first().cloned();
@@ -2108,7 +2193,7 @@ impl CanvasView {
                     .absolute()
                     .left(px(pill_x))
                     .top(px(pill_y))
-                    .max_w(px(148.0))
+                    .max_w(px(pill_max_w))
                     .px(px(7.0))
                     .py(px(3.0))
                     .rounded(Radius::Md.px(cx))
@@ -2181,6 +2266,7 @@ impl CanvasView {
             }
             ZoomTier::Standard | ZoomTier::Detail => {
                 let is_detail = tier == ZoomTier::Detail;
+                let show_details = self.filter.show_commit_details;
                 let border_color = if selected {
                     Hsla::from(palette.primary)
                 } else if commit.is_head {
@@ -2193,6 +2279,166 @@ impl CanvasView {
                 } else {
                     palette.card.into()
                 };
+
+                if !show_details {
+                    let badges: Vec<AnyElement> = commit
+                        .refs
+                        .iter()
+                        .take(2)
+                        .map(|b| self.render_branch_pill(b, &commit.full_hash, cx))
+                        .collect();
+                    let extra_refs = commit.refs.len().saturating_sub(2);
+                    let has_badges = !badges.is_empty();
+                    let compact_h = (commit.card_rect.height * self.camera.zoom).max(38.0);
+                    let (_, cy) = self.camera.world_to_screen(commit.card_rect.center());
+                    let top_y = cy - compact_h * 0.5;
+                    let tooltip_text = format!(
+                        "{}\n{} · {} · {}",
+                        commit.title, commit.hash, commit.author, commit.relative_date
+                    );
+
+                    return div()
+                        .id(SharedString::from(format!(
+                            "canvas-commit-{}",
+                            commit.full_hash
+                        )))
+                        .absolute()
+                        .left(px(sx))
+                        .top(px(top_y))
+                        .w(px(card_w))
+                        .h(px(compact_h))
+                        .rounded(Radius::Lg.px(cx))
+                        .bg(bg_color)
+                        .border_1()
+                        .border_color(border_color)
+                        .when(selected || commit.is_head, |el| {
+                            el.shadow(vec![
+                                BoxShadow::new(
+                                    px(0.0),
+                                    px(3.0),
+                                    with_alpha(accent, if selected { 0.24 } else { 0.12 }),
+                                )
+                                .blur_radius(px(12.0)),
+                            ])
+                        })
+                        .when(!selected && !commit.is_head, |el| {
+                            el.shadow(vec![
+                                BoxShadow::new(px(0.0), px(1.5), palette.shadow_raised.into())
+                                    .blur_radius(px(5.0)),
+                            ])
+                        })
+                        .when(dimmed, |el| el.opacity(0.26))
+                        .overflow_hidden()
+                        .tooltip(mergeon_ui::tooltip(tooltip_text))
+                        .when(is_being_dragged, |el| el.cursor_grabbing())
+                        .when(!is_being_dragged, |el| el.cursor_grab())
+                        .flex()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.start_drag(
+                                    CanvasDragTarget::Commit(full_hash_drag.clone()),
+                                    event.position,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if this.take_suppressed_click() {
+                                return;
+                            }
+                            this.select_commit(full_hash_click.clone(), cx);
+                        }))
+                        .child(div().w(px(3.5)).flex_shrink_0().bg(accent))
+                        .child(if has_badges {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(5.0))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .children(badges)
+                                                .when(extra_refs > 0, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(text::MICRO)
+                                                            .text_color(palette.text_3)
+                                                            .child(format!("+{extra_refs}")),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(mono.clone())
+                                                .text_size(text::MICRO)
+                                                .text_color(if commit.is_head {
+                                                    palette.primary_text
+                                                } else {
+                                                    palette.text_3
+                                                })
+                                                .child(commit.hash.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(text::UI)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_1)
+                                        .child(commit.title.clone()),
+                                )
+                        } else {
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(10.0))
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(text::UI)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_1)
+                                        .child(commit.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(mono.clone())
+                                        .text_size(text::MICRO)
+                                        .text_color(palette.text_3)
+                                        .child(commit.hash.clone()),
+                                )
+                        })
+                        .into_any_element();
+                }
 
                 let badges: Vec<AnyElement> = commit
                     .refs
@@ -2222,7 +2468,7 @@ impl CanvasView {
                     .left(px(sx))
                     .top(px(sy))
                     .w(px(card_w))
-                    .min_h(px((commit.card_rect.height * self.camera.zoom).max(76.0)))
+                    .h(px((commit.card_rect.height * self.camera.zoom).max(88.0)))
                     .rounded(Radius::Xl.px(cx))
                     .bg(bg_color)
                     .border_1()
@@ -2470,6 +2716,7 @@ impl CanvasView {
         let (sx, sy) = self
             .camera
             .world_to_screen((hub.hub_rect.x, hub.hub_rect.y));
+        let (_, cy) = self.camera.world_to_screen(hub.hub_rect.center());
         let w = (hub.hub_rect.width * self.camera.zoom).max(168.0);
         let h = (hub.hub_rect.height * self.camera.zoom).max(74.0);
         let active_pulse = self.animator.wire_flow_phase(now).is_some();
@@ -2483,6 +2730,126 @@ impl CanvasView {
         } else {
             palette.primary.into()
         };
+
+        // When zoomed out, render Working Changes as a compact single-row pill
+        // anchored to its wire attachment edge so it never drops over `HEAD`
+        // and the dashed connector always meets the pill seamlessly.
+        if self.camera.zoom < 0.78 {
+            let (_, bottom_y) = self
+                .camera
+                .world_to_screen((hub.hub_rect.x, hub.hub_rect.bottom()));
+            let pill_top = match self.orientation {
+                CanvasOrientation::Vertical => bottom_y - 32.0,
+                CanvasOrientation::Horizontal => cy - 16.0,
+            };
+            return div()
+                .id("canvas-working-hub")
+                .absolute()
+                .left(px(sx))
+                .top(px(pill_top))
+                .h(px(32.0))
+                .px(px(10.0))
+                .rounded(Radius::Lg.px(cx))
+                .bg(palette.bg_raised)
+                .border_1()
+                .border_color(if active_pulse {
+                    accent
+                } else if !is_clean {
+                    with_alpha(palette.primary, 0.55)
+                } else {
+                    palette.border_base.into()
+                })
+                .shadow(vec![
+                    BoxShadow::new(
+                        px(0.0),
+                        px(2.0),
+                        with_alpha(accent, if active_pulse { 0.24 } else { 0.12 }),
+                    )
+                    .blur_radius(px(10.0)),
+                ])
+                .when(
+                    matches!(self.drag_target, Some(CanvasDragTarget::WorkingHub))
+                        && self.drag_moved,
+                    |el| el.cursor_grabbing(),
+                )
+                .when(
+                    !(matches!(self.drag_target, Some(CanvasDragTarget::WorkingHub))
+                        && self.drag_moved),
+                    |el| el.cursor_grab(),
+                )
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.start_drag(CanvasDragTarget::WorkingHub, event.position, window, cx);
+                    }),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.take_suppressed_click() {
+                        return;
+                    }
+                    if this.snapshot.working_tree.files.len() == 1 {
+                        let entry = this.snapshot.working_tree.files[0].clone();
+                        this.open_working_file_diff(&entry, entry.staged && !entry.unstaged, cx);
+                    } else if !this.snapshot.working_tree.files.is_empty() {
+                        this.open_working_files_inspector(cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .size(px(7.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(accent),
+                )
+                .child(
+                    div()
+                        .text_size(text::CAPTION)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_1)
+                        .child("Working Changes"),
+                )
+                .child(if is_clean {
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(Radius::Sm.px(cx))
+                        .bg(palette.success_soft)
+                        .text_size(text::MICRO)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.success_foreground)
+                        .child("Clean")
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(text::MICRO)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(
+                            div()
+                                .text_color(palette.primary_text)
+                                .child(format!("{}f", hub.total_files)),
+                        )
+                        .child(
+                            div()
+                                .text_color(palette.diff_add_sign)
+                                .child(format!("+{}", hub.total_additions)),
+                        )
+                        .child(
+                            div()
+                                .text_color(palette.diff_del_sign)
+                                .child(format!("-{}", hub.total_deletions)),
+                        )
+                        .into_any_element()
+                })
+                .into_any_element();
+        }
 
         div()
             .id("canvas-working-hub")
@@ -3438,6 +3805,13 @@ impl CanvasView {
                             worktrees_toggle_label,
                             self.filter.show_worktrees,
                             Self::toggle_show_worktrees,
+                            cx,
+                        ))
+                        .child(toggle_row(
+                            "canvas-toggle-commit-details",
+                            "Show commit details".to_string(),
+                            self.filter.show_commit_details,
+                            Self::toggle_commit_details,
                             cx,
                         ))
                         .child(toggle_row(
@@ -5350,6 +5724,27 @@ mod tests {
         .unwrap();
         assert!(view.read_with(cx, |v, _| v.scene.working_hub.satellites.is_empty()));
         assert!(view.read_with(cx, |v, _| v.animator.reduced_motion));
+
+        // Compact cards are default; toggling Show commit details expands commit card height
+        assert!(view.read_with(cx, |v, _| {
+            !v.filter.show_commit_details
+                && v.scene
+                    .commits
+                    .iter()
+                    .all(|c| (c.card_rect.height - crate::layout::COMPACT_CARD_HEIGHT).abs() < 0.01)
+        }));
+        cx.update_window(window, |_, window, cx| {
+            window.click("canvas-toggle-commit-details", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(view.read_with(cx, |v, _| {
+            v.filter.show_commit_details
+                && v.scene
+                    .commits
+                    .iter()
+                    .all(|c| (c.card_rect.height - crate::layout::CARD_HEIGHT).abs() < 0.01)
+        }));
 
         // Reset filter restores default
         cx.update_window(window, |_, window, cx| {

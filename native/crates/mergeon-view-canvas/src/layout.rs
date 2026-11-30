@@ -20,15 +20,20 @@ pub const MAX_VISIBLE_SATELLITES: usize = 14;
 
 /// Commit card dimensions in world units (Standard zoom = 1.0).
 pub const CARD_WIDTH: f32 = 248.0;
+/// Expanded commit card height when `CanvasFilter::show_commit_details` is enabled.
 pub const CARD_HEIGHT: f32 = 114.0;
+/// Compact commit card height (clean default: branch badges + title + short hash).
+pub const COMPACT_CARD_HEIGHT: f32 = 54.0;
 
 /// Horizontal orientation spacing.
 pub const H_STEP_X: f32 = 308.0;
 pub const H_LANE_STEP_Y: f32 = 192.0;
+pub const H_LANE_STEP_Y_COMPACT: f32 = 126.0;
 pub const H_CARD_OFFSET_Y: f32 = 18.0;
 
 /// Vertical orientation spacing.
 pub const V_STEP_Y: f32 = 162.0;
+pub const V_STEP_Y_COMPACT: f32 = 96.0;
 pub const V_LANE_STEP_X: f32 = 322.0;
 pub const V_CARD_OFFSET_X: f32 = 22.0;
 
@@ -111,6 +116,9 @@ pub struct CanvasFilter {
     pub show_worktrees: bool,
     /// Fold the primary Working Tree's file satellite cards to keep the canvas compact.
     pub collapse_satellites: bool,
+    /// Expand commit cards to show description preview, author, and relative date
+    /// directly on the Canvas (off by default for a clean, compact graph).
+    pub show_commit_details: bool,
 }
 
 impl Default for CanvasFilter {
@@ -121,6 +129,7 @@ impl Default for CanvasFilter {
             hide_remote_only: true,
             show_worktrees: true,
             collapse_satellites: false,
+            show_commit_details: false,
         }
     }
 }
@@ -135,6 +144,7 @@ impl CanvasFilter {
             hide_remote_only: false,
             show_worktrees: true,
             collapse_satellites: false,
+            show_commit_details: false,
         }
     }
 
@@ -627,7 +637,8 @@ impl CanvasScene {
                 .unwrap_or_else(|| get_graph_color(lane))
                 .to_string();
 
-            let (mut node_pos, mut card_rect) = commit_geometry(index, lane, orientation);
+            let (mut node_pos, mut card_rect) =
+                commit_geometry(index, lane, orientation, filter.show_commit_details);
             let parents: Vec<String> = row.parents.split_whitespace().map(str::to_string).collect();
             let is_merge = parents.len() > 1;
             let full_hash = if row.full_hash.is_empty() {
@@ -694,7 +705,12 @@ impl CanvasScene {
             });
         }
 
-        // Build Bézier edges connecting every commit to each visible parent.
+        // Build corridor-routed edges connecting every commit to each visible parent.
+        let active_card_height = if filter.show_commit_details {
+            CARD_HEIGHT
+        } else {
+            COMPACT_CARD_HEIGHT
+        };
         let mut edges = Vec::new();
         for node in &commits {
             for (parent_idx, parent_hash) in node.parents.iter().enumerate() {
@@ -709,6 +725,7 @@ impl CanvasScene {
                     node.node_pos,
                     parent.node_pos,
                     orientation,
+                    active_card_height,
                     has_manual_offset,
                 );
                 let edge_lane = if is_merge_edge {
@@ -874,29 +891,45 @@ fn commit_geometry(
     index: usize,
     lane: usize,
     orientation: CanvasOrientation,
+    show_commit_details: bool,
 ) -> ((f32, f32), CanvasRect) {
+    let card_height = if show_commit_details {
+        CARD_HEIGHT
+    } else {
+        COMPACT_CARD_HEIGHT
+    };
     match orientation {
         CanvasOrientation::Horizontal => {
             // Newest / HEAD on the right (x = 0), older commits extending left.
+            let lane_step_y = if show_commit_details {
+                H_LANE_STEP_Y
+            } else {
+                H_LANE_STEP_Y_COMPACT
+            };
             let x = -(index as f32) * H_STEP_X;
-            let y = lane as f32 * H_LANE_STEP_Y;
+            let y = lane as f32 * lane_step_y;
             let card_rect = CanvasRect::new(
                 x - CARD_WIDTH * 0.5,
                 y + H_CARD_OFFSET_Y,
                 CARD_WIDTH,
-                CARD_HEIGHT,
+                card_height,
             );
             ((x, y), card_rect)
         }
         CanvasOrientation::Vertical => {
             // Newest / HEAD at the top (y = 0), older commits going downward.
+            let step_y = if show_commit_details {
+                V_STEP_Y
+            } else {
+                V_STEP_Y_COMPACT
+            };
             let x = lane as f32 * V_LANE_STEP_X;
-            let y = index as f32 * V_STEP_Y;
+            let y = index as f32 * step_y;
             let card_rect = CanvasRect::new(
                 x + V_CARD_OFFSET_X,
-                y - CARD_HEIGHT * 0.5,
+                y - card_height * 0.5,
                 CARD_WIDTH,
-                CARD_HEIGHT,
+                card_height,
             );
             ((x, y), card_rect)
         }
@@ -910,6 +943,7 @@ fn build_branch_edge_segments(
     from: (f32, f32),
     to: (f32, f32),
     orientation: CanvasOrientation,
+    card_height: f32,
     has_manual_offset: bool,
 ) -> Vec<EdgeSegment> {
     match orientation {
@@ -921,21 +955,23 @@ fn build_branch_edge_segments(
             }
             // Route through the open horizontal corridor between commit rows
             // whenever both cards follow normal vertical ordering.
-            if !has_manual_offset && dy >= CARD_HEIGHT + 24.0 {
+            let pad = 10.0;
+            if !has_manual_offset && dy >= card_height + pad * 2.0 + 4.0 {
+                let half_h = card_height * 0.5;
                 let (exit_y, enter_y) = if dx > 0.0 {
                     // Branching OUT to a higher lane: clear `from`'s card bottom
-                    // (`+CARD_HEIGHT/2`) by 12px before turning right.
-                    let exit = from.1 + CARD_HEIGHT * 0.5 + 12.0;
-                    let enter = (exit + 24.0).min(to.1 - CARD_HEIGHT * 0.5 - 12.0);
-                    (exit, enter.max(exit + 8.0))
+                    // (`+half_h`) by `pad` before turning right.
+                    let exit = from.1 + half_h + pad;
+                    let enter = (exit + 22.0).min(to.1 - half_h - pad);
+                    (exit, enter.max(exit + 6.0))
                 } else {
                     // Converging IN to a lower lane: stay on `from`'s spine until
-                    // the open corridor directly above `to`'s card top (`-CARD_HEIGHT/2`).
-                    let enter = to.1 - CARD_HEIGHT * 0.5 - 12.0;
-                    let exit = (enter - 24.0).max(from.1 + CARD_HEIGHT * 0.5 + 12.0);
-                    (exit.min(enter - 8.0), enter)
+                    // the open corridor directly above `to`'s card top (`-half_h`).
+                    let enter = to.1 - half_h - pad;
+                    let exit = (enter - 22.0).max(from.1 + half_h + pad);
+                    (exit.min(enter - 6.0), enter)
                 };
-                let span = (enter_y - exit_y).max(8.0);
+                let span = (enter_y - exit_y).max(6.0);
                 let handle = span * 0.78;
                 return vec![
                     EdgeSegment::LineTo((from.0, exit_y)),
@@ -2513,23 +2549,47 @@ mod tests {
             ..Default::default()
         };
 
-        for orientation in [CanvasOrientation::Vertical, CanvasOrientation::Horizontal] {
-            let scene = CanvasScene::build(&snapshot, orientation);
-            assert!(!scene.edges.is_empty());
-            for edge in &scene.edges {
-                let samples = edge.sample_points(24);
-                assert!(!samples.is_empty());
-                for (px, py) in samples {
-                    for commit in &scene.commits {
-                        assert!(
-                            !commit.card_rect.contains_point(px, py),
-                            "Edge {} -> {} in {:?} passed behind card {} at ({px:.1}, {py:.1}) inside {:?}",
-                            edge.from_hash,
-                            edge.to_hash,
-                            orientation,
-                            commit.hash,
-                            commit.card_rect
-                        );
+        for show_commit_details in [false, true] {
+            let expected_h = if show_commit_details {
+                CARD_HEIGHT
+            } else {
+                COMPACT_CARD_HEIGHT
+            };
+            let filter = CanvasFilter {
+                show_commit_details,
+                ..CanvasFilter::unfiltered()
+            };
+            for orientation in [CanvasOrientation::Vertical, CanvasOrientation::Horizontal] {
+                let scene = CanvasScene::build_filtered(
+                    &snapshot,
+                    orientation,
+                    &filter,
+                    &CanvasManualOffsets::default(),
+                );
+                assert!(!scene.edges.is_empty());
+                assert_zero_scene_overlaps(&scene);
+                for commit in &scene.commits {
+                    assert!(
+                        (commit.card_rect.height - expected_h).abs() < 0.01,
+                        "expected card height {expected_h}, got {}",
+                        commit.card_rect.height
+                    );
+                }
+                for edge in &scene.edges {
+                    let samples = edge.sample_points(24);
+                    assert!(!samples.is_empty());
+                    for (px, py) in samples {
+                        for commit in &scene.commits {
+                            assert!(
+                                !commit.card_rect.contains_point(px, py),
+                                "Edge {} -> {} (details={show_commit_details}) in {:?} passed behind card {} at ({px:.1}, {py:.1}) inside {:?}",
+                                edge.from_hash,
+                                edge.to_hash,
+                                orientation,
+                                commit.hash,
+                                commit.card_rect
+                            );
+                        }
                     }
                 }
             }
