@@ -230,6 +230,8 @@ jobs:
           assets=(
             "native/dist/Mergeon-$VERSION.AppImage"
             "native/dist/mergeon_${VERSION}_amd64.deb"
+            "native/dist/mergeon-watch-${VERSION}-linux-x86_64.tar.gz"
+            "native/dist/mergeon-watch-${VERSION}-linux-x86_64.tar.gz.sha256"
             "native/dist/latest-linux.yml"
           )
           if [ -f "native/dist/latest-linux.yml.sig" ]; then

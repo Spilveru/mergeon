@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Construye los artefactos de Linux de la versión nativa, sin Node ni
 # electron-builder:
-#   dist/Mergeon-<version>.AppImage          (se actualiza sola)
-#   dist/mergeon_<version>_<arch>.deb        (no se actualiza sola)
+#   dist/Mergeon-<version>.AppImage                 (se actualiza sola)
+#   dist/mergeon_<version>_<arch>.deb               (no se actualiza sola)
+#   dist/mergeon-watch-<version>-linux-<arch>.tar.gz (daemon headless para VPS)
 #
 # Uso:
 #   native/packaging/linux/build-linux.sh [--skip-build] [--bin <ruta>]
-#                                         [--appimage] [--deb]
-# Sin --appimage ni --deb construye los dos.
+#                                         [--appimage] [--deb] [--watch]
+# Sin --appimage, --deb ni --watch construye los tres.
 #
 # Variables:
 #   CARGO_BUILD_FLAGS      flags extra para cargo (p. ej. "--locked -j 2")
@@ -43,20 +44,23 @@ SKIP_BUILD=0
 BIN=""
 WANT_APPIMAGE=0
 WANT_DEB=0
+WANT_WATCH=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --skip-build) SKIP_BUILD=1 ;;
     --bin) BIN="${2:?--bin necesita una ruta}"; shift ;;
     --appimage) WANT_APPIMAGE=1 ;;
     --deb) WANT_DEB=1 ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    --watch) WANT_WATCH=1 ;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
     *) die "argumento desconocido: $1" ;;
   esac
   shift
 done
-if [ "$WANT_APPIMAGE" -eq 0 ] && [ "$WANT_DEB" -eq 0 ]; then
+if [ "$WANT_APPIMAGE" -eq 0 ] && [ "$WANT_DEB" -eq 0 ] && [ "$WANT_WATCH" -eq 0 ]; then
   WANT_APPIMAGE=1
   WANT_DEB=1
+  WANT_WATCH=1
 fi
 
 [ "$(uname -s)" = "Linux" ] || die "este script solo corre en Linux"
@@ -249,6 +253,49 @@ CONTROL
   log ".deb: $out ($(du -h "$out" | cut -f1))"
 }
 
+# --- mergeon-watch (daemon headless solo lectura para VPS/Tailscale) --------
+
+build_watch_tarball() {
+  need tar sha256sum
+  if [ "$SKIP_BUILD" -eq 0 ]; then
+    local cmd=(cargo build -p mergeon-remote-host --bin mergeon-watch --release)
+    if [ -n "${MERGEON_NICE:-}" ]; then
+      cmd=(nice -n "$MERGEON_NICE" "${cmd[@]}")
+    fi
+    if [ -n "${CARGO_BUILD_FLAGS:-}" ]; then
+      # shellcheck disable=SC2206
+      cmd+=($CARGO_BUILD_FLAGS)
+    fi
+    log "${cmd[*]}"
+    (cd "$NATIVE_DIR" && "${cmd[@]}")
+  fi
+
+  local watch_bin="${CARGO_TARGET_DIR:-$NATIVE_DIR/target}/release/mergeon-watch"
+  [ -x "$watch_bin" ] || die "no existe el binario $watch_bin"
+
+  local watch_glibc
+  watch_glibc="$(objdump -T "$watch_bin" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -Vu | tail -1)"
+  log "binario watch: $watch_bin ($(du -h "$watch_bin" | cut -f1)), glibc mínima ${watch_glibc:-n/a}"
+  if [ -n "${MERGEON_MAX_GLIBC:-}" ] && [ -n "$watch_glibc" ]; then
+    local highest
+    highest="$(printf '%s\n%s\n' "$watch_glibc" "$MERGEON_MAX_GLIBC" | sort -V | tail -1)"
+    [ "$highest" = "$MERGEON_MAX_GLIBC" ] \
+      || die "mergeon-watch exige glibc $watch_glibc (> $MERGEON_MAX_GLIBC)"
+  fi
+
+  local stage="$WORK_DIR/mergeon-watch"
+  local archive="mergeon-watch-${VERSION}-linux-${MACHINE}.tar.gz"
+  local out="$DIST_DIR/$archive"
+  rm -rf "$stage" "$out" "$out.sha256"
+  install -Dm755 "$watch_bin" "$stage/mergeon-watch"
+  touch -h -d "@$EPOCH" "$stage/mergeon-watch"
+  tar --sort=name --mtime="@$EPOCH" --owner=0 --group=0 --numeric-owner \
+    -C "$stage" -czf "$out" mergeon-watch
+  (cd "$DIST_DIR" && sha256sum "$archive" > "$archive.sha256")
+  log "mergeon-watch: $out ($(du -h "$out" | cut -f1))"
+}
+
 [ "$WANT_APPIMAGE" -eq 0 ] || build_appimage
 [ "$WANT_DEB" -eq 0 ] || build_deb
+[ "$WANT_WATCH" -eq 0 ] || build_watch_tarball
 log "listo: artefactos en $DIST_DIR"
