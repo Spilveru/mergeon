@@ -5,14 +5,13 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::base::{Button as BaseButton, TestSupportExt as _};
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, relative, rems,
-    transparent_black,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    relative, rems, transparent_black,
 };
 use mergeon_app::backend::RepositorySummary;
 use mergeon_app::model_types::dialogs::{ConfirmOptions, PromptOptions};
@@ -22,8 +21,8 @@ use mergeon_remote_protocol::RemoteRepoDescriptor;
 use mergeon_ui::menu::{MenuItem, MenuTriggerExt as _};
 use mergeon_ui::theme::with_alpha;
 use mergeon_ui::{
-    ActivePaletteExt as _, AlertVariant, AppIcon, BadgeSize, BadgeVariant, IconTone, Lucide,
-    MergeonStyled as _, Radius, SpinnerColor, SpinnerSize, TabItem,
+    ActivePaletteExt as _, AlertVariant, AppIcon, BadgeVariant, IconTone, InputEvent, InputState,
+    Lucide, MergeonStyled as _, Radius, SpinnerColor, SpinnerSize, TabItem,
 };
 
 use crate::parts::{ch, github_app_icon, plain_button};
@@ -288,6 +287,14 @@ impl HomeShown {
     }
 }
 
+/// Qué lista muestra la barra lateral del inicio (`Local` vs `Remote`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HomeSidebarTab {
+    #[default]
+    Local,
+    Remote,
+}
+
 /// El inicio de la aplicación. Se muestra cuando no hay repositorio activo.
 ///
 /// Abrir un repositorio y gestionar las cuentas se piden a [`AppModel`]
@@ -297,7 +304,11 @@ pub struct HomeView {
     model: Entity<AppModel>,
     selected_repo_path: Option<String>,
     active_summary_tab: SharedString,
+    sidebar_tab: HomeSidebarTab,
     expanded_groups: HashMap<String, bool>,
+    collapsed_remote_hosts: HashSet<String>,
+    remote_dirty_only: bool,
+    remote_filter_input: Entity<InputState>,
     refreshing_github_account: bool,
     watch_key: WatchKey,
     /// El README del repositorio elegido, interpretado una vez por contenido.
@@ -319,22 +330,33 @@ pub struct HomeView {
 }
 
 impl HomeView {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
         let avatars = crate::avatar::AvatarCache::global(cx);
+        let remote_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter remote repos…"));
         let subscriptions = vec![
             cx.observe(&model, |this, _, cx| {
                 this.sync_with_model(cx);
                 this.model_changed(cx);
             }),
             cx.observe(&avatars, |this, _, cx| this.request_render(cx)),
+            cx.subscribe(&remote_filter_input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.request_render(cx);
+                }
+            }),
         ];
 
         let mut this = Self {
             model,
             selected_repo_path: None,
             active_summary_tab: "summary".into(),
+            sidebar_tab: HomeSidebarTab::Local,
             expanded_groups: HashMap::new(),
+            collapsed_remote_hosts: HashSet::new(),
+            remote_dirty_only: false,
+            remote_filter_input,
             refreshing_github_account: false,
             watch_key: WatchKey::default(),
             readme: None,
@@ -1168,6 +1190,147 @@ impl HomeView {
         .context_menu_items(move |_, cx| home_repository_menu(&menu_model, &menu_path, cx))
     }
 
+    fn render_sidebar_mode_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let palette = *cx.palette();
+        let local_count = self.shown.entries.len();
+        let mut remote_repo_count = 0usize;
+        let mut any_remote_online = false;
+        for (_, state) in &self.shown.remote_catalogs {
+            if let RemoteCatalogState::Ready(list) = state {
+                any_remote_online = true;
+                remote_repo_count += list.repos.len();
+            }
+        }
+        let remote_badge = if remote_repo_count > 0 {
+            remote_repo_count
+        } else {
+            self.shown.paired_remote_hosts.len()
+        };
+
+        let local_active = self.sidebar_tab == HomeSidebarTab::Local;
+        let remote_active = self.sidebar_tab == HomeSidebarTab::Remote;
+
+        div()
+            .id("home-sidebar-switcher")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(4.))
+            .px(px(10.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(palette.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .radius(Radius::Md, cx)
+                    .bg(palette.bg_inset)
+                    .border_1()
+                    .border_color(palette.border)
+                    .child(
+                        div()
+                            .id("home-sidebar-tab-local")
+                            .test_support()
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.))
+                            .h(px(24.))
+                            .px(px(8.))
+                            .radius(Radius::Sm, cx)
+                            .cursor_pointer()
+                            .text_size(rems(0.75))
+                            .font_weight(if local_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if local_active {
+                                palette.text_1
+                            } else {
+                                palette.text_2
+                            })
+                            .when(local_active, |el| el.bg(palette.card))
+                            .when(!local_active, |el| {
+                                el.hover(move |s| s.bg(palette.sidebar_row_hover))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.sidebar_tab != HomeSidebarTab::Local {
+                                    this.sidebar_tab = HomeSidebarTab::Local;
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Local")
+                            .when(local_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(palette.text_3)
+                                        .child(local_count.to_string()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("home-sidebar-tab-remote")
+                            .test_support()
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.))
+                            .h(px(24.))
+                            .px(px(8.))
+                            .radius(Radius::Sm, cx)
+                            .cursor_pointer()
+                            .text_size(rems(0.75))
+                            .font_weight(if remote_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if remote_active {
+                                palette.text_1
+                            } else {
+                                palette.text_2
+                            })
+                            .when(remote_active, |el| el.bg(palette.card))
+                            .when(!remote_active, |el| {
+                                el.hover(move |s| s.bg(palette.sidebar_row_hover))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.sidebar_tab != HomeSidebarTab::Remote {
+                                    this.sidebar_tab = HomeSidebarTab::Remote;
+                                    cx.notify();
+                                }
+                            }))
+                            .when(any_remote_online, |el| {
+                                el.child(
+                                    div()
+                                        .size(px(6.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(palette.success),
+                                )
+                            })
+                            .child("Remote")
+                            .when(remote_badge > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(palette.text_3)
+                                        .child(remote_badge.to_string()),
+                                )
+                            }),
+                    ),
+            )
+    }
+
     fn render_remote_machines(
         &mut self,
         window: &mut Window,
@@ -1176,17 +1339,34 @@ impl HomeView {
         let palette = *cx.palette();
         let hosts = self.shown.paired_remote_hosts.clone();
         let catalogs = self.shown.remote_catalogs.clone();
+        let filter_query = self
+            .remote_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let dirty_only = self.remote_dirty_only;
+
+        let total_dirty: usize = catalogs
+            .iter()
+            .filter_map(|(_, state)| match state {
+                RemoteCatalogState::Ready(list) => {
+                    Some(list.repos.iter().filter(|r| r.is_dirty).count())
+                }
+                _ => None,
+            })
+            .sum();
 
         let header = div()
             .flex()
             .items_center()
             .justify_between()
-            .gap(rems(0.5))
-            .mb(rems(0.35))
+            .gap(rems(0.4))
+            .mb(rems(0.4))
             .text_size(rems(0.75))
             .line_height(relative(1.5))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(with_alpha(palette.muted_foreground, 0.6))
+            .text_color(with_alpha(palette.muted_foreground, 0.7))
             .child(
                 div()
                     .flex()
@@ -1212,13 +1392,47 @@ impl HomeView {
                     })),
             );
 
+        let filter_controls = (!hosts.is_empty()).then(|| {
+            let changed_label = if total_dirty > 0 {
+                format!("Changed ({total_dirty})")
+            } else {
+                "Changed".to_string()
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .mb(rems(0.5))
+                .child(mergeon_ui::input(&self.remote_filter_input).cleanable(true))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            mergeon_ui::button("home-remote-dirty-only")
+                                .ghost()
+                                .xs()
+                                .selected(dirty_only)
+                                .label(changed_label)
+                                .tooltip("Show only remote repositories with uncommitted changes")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.remote_dirty_only = !this.remote_dirty_only;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        });
+
         let body: AnyElement = if hosts.is_empty() {
             div()
                 .flex()
                 .flex_col()
-                .gap(rems(0.45))
+                .gap(rems(0.5))
+                .pt(rems(0.25))
                 .child(Self::sidebar_note(
-                    "Pair another machine running Mergeon or mergeon-watch over Tailscale",
+                    "Pair another machine running Mergeon or mergeon-watch over Tailscale.",
                     cx,
                 ))
                 .child(
@@ -1238,14 +1452,21 @@ impl HomeView {
             div()
                 .flex()
                 .flex_col()
-                .gap(rems(0.45))
+                .gap(rems(0.35))
                 .children(hosts.into_iter().map(|host| {
                     let catalog = catalogs
                         .iter()
                         .find(|(id, _)| id == &host.host_id)
                         .map(|(_, state)| state.clone())
                         .unwrap_or(RemoteCatalogState::Idle);
-                    self.render_remote_host_group(host, catalog, window, cx)
+                    self.render_remote_host_group(
+                        host,
+                        catalog,
+                        &filter_query,
+                        dirty_only,
+                        window,
+                        cx,
+                    )
                 }))
                 .into_any_element()
         };
@@ -1253,12 +1474,9 @@ impl HomeView {
         div()
             .id("home-remote-machines")
             .test_support()
-            .mt(rems(0.75))
-            .pt(rems(0.6))
-            .border_t_1()
-            .border_color(palette.border)
             .text_color(palette.foreground)
             .child(header)
+            .children(filter_controls)
             .child(body)
     }
 
@@ -1266,6 +1484,8 @@ impl HomeView {
         &self,
         host: PairedRemoteHost,
         catalog: RemoteCatalogState,
+        filter_query: &str,
+        dirty_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1275,40 +1495,55 @@ impl HomeView {
         } else {
             host.label.clone()
         };
+        let is_collapsed = self.collapsed_remote_hosts.contains(&host.host_id)
+            && filter_query.is_empty()
+            && !dirty_only;
+
+        let total_repos = match &catalog {
+            RemoteCatalogState::Ready(list) => Some(list.repos.len()),
+            _ => None,
+        };
+
         let status_indicator: AnyElement = match &catalog {
             RemoteCatalogState::Loading => mergeon_ui::spinner()
                 .size(SpinnerSize::Sm)
                 .color(SpinnerColor::Primary)
                 .into_any_element(),
             RemoteCatalogState::Ready(_) => div()
-                .size(px(7.))
+                .size(px(6.5))
                 .flex_shrink_0()
                 .rounded_full()
                 .bg(palette.success)
                 .into_any_element(),
             RemoteCatalogState::Error(_) => div()
-                .size(px(7.))
+                .size(px(6.5))
                 .flex_shrink_0()
                 .rounded_full()
                 .bg(palette.warning)
                 .into_any_element(),
             RemoteCatalogState::Idle => div()
-                .size(px(7.))
+                .size(px(6.5))
                 .flex_shrink_0()
                 .rounded_full()
                 .bg(palette.muted_foreground)
                 .into_any_element(),
         };
 
+        let toggle_id = host.host_id.clone();
         let refresh_id = host.host_id.clone();
         let browse_id = host.host_id.clone();
         let browse_label = host_label.clone();
-        let forget_id = host.host_id.clone();
 
         let menu_model = self.model.clone();
         let menu_host_id = host.host_id.clone();
         let menu_allows_browse = host.allows_browse;
         let menu_host_label = host_label.clone();
+
+        let chevron = if is_collapsed {
+            Lucide::ChevronRight
+        } else {
+            Lucide::ChevronDown
+        };
 
         let host_row = div()
             .id(SharedString::from(format!("remote-host:{}", host.host_id)))
@@ -1316,27 +1551,48 @@ impl HomeView {
             .flex()
             .items_center()
             .justify_between()
-            .gap(rems(0.25))
-            .px(rems(0.36))
-            .py(rems(0.2))
+            .gap(px(4.))
+            .h(px(28.))
+            .px(px(6.))
             .radius(Radius::Md, cx)
+            .cursor_pointer()
             .hover(|style| style.bg(palette.sidebar_row_hover))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.collapsed_remote_hosts.remove(&toggle_id) {
+                    this.collapsed_remote_hosts.insert(toggle_id.clone());
+                }
+                cx.notify();
+            }))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(rems(0.38))
+                    .gap(px(5.))
                     .min_w_0()
                     .flex_1()
+                    .child(
+                        mergeon_ui::icon(chevron)
+                            .size(px(12.))
+                            .tone(IconTone::Muted),
+                    )
                     .child(status_indicator)
                     .child(
                         div()
                             .truncate()
-                            .text_size(rems(0.8125))
+                            .text_size(rems(0.8))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.foreground)
                             .child(SharedString::from(host_label.clone())),
-                    ),
+                    )
+                    .when_some(total_repos, |el, count| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .text_color(palette.text_3)
+                                .child(count.to_string()),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1354,6 +1610,7 @@ impl HomeView {
                         .icon(Lucide::RefreshCw)
                         .tooltip("Refresh repositories")
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
                             this.model
                                 .update(cx, |model, cx| {
                                     model.refresh_remote_host_repos(&refresh_id, cx)
@@ -1372,6 +1629,7 @@ impl HomeView {
                             .icon(Lucide::FolderSearch2)
                             .tooltip("Browse path…")
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
                                 this.handle_browse_remote_path(
                                     browse_id.clone(),
                                     browse_label.clone(),
@@ -1379,24 +1637,7 @@ impl HomeView {
                                 );
                             })),
                         )
-                    })
-                    .child(
-                        mergeon_ui::button(SharedString::from(format!(
-                            "remote-host-forget:{}",
-                            host.host_id
-                        )))
-                        .ghost()
-                        .xs()
-                        .icon(Lucide::Trash)
-                        .tooltip("Forget machine")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.model
-                                .update(cx, |model, cx| {
-                                    model.remove_paired_remote_host(&forget_id, cx)
-                                })
-                                .detach();
-                        })),
-                    ),
+                    }),
             )
             .context_menu_items(move |_, _| {
                 let mut items = Vec::new();
@@ -1479,79 +1720,108 @@ impl HomeView {
                 items
             });
 
-        let repos_body: AnyElement = match catalog {
-            RemoteCatalogState::Ready(list) => {
-                if list.repos.is_empty() {
-                    div()
-                        .pl(rems(0.9))
-                        .child(Self::sidebar_note("No repositories exposed", cx))
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(rems(0.075))
-                        .pl(rems(0.85))
-                        .children(list.repos.into_iter().map(|repo| {
-                            self.render_remote_repo_row(&host.host_id, repo, window, cx)
-                        }))
-                        .into_any_element()
-                }
-            }
-            RemoteCatalogState::Error(err) => {
-                let retry_id = host.host_id.clone();
-                div()
-                    .pl(rems(0.9))
-                    .flex()
-                    .flex_col()
-                    .gap(rems(0.3))
-                    .child(
+        let repos_body: Option<AnyElement> =
+            if is_collapsed {
+                None
+            } else {
+                Some(match catalog {
+                    RemoteCatalogState::Ready(list) => {
+                        let mut repos: Vec<RemoteRepoDescriptor> = list
+                            .repos
+                            .into_iter()
+                            .filter(|repo| !dirty_only || repo.is_dirty)
+                            .filter(|repo| {
+                                filter_query.is_empty()
+                                    || repo.name.to_ascii_lowercase().contains(filter_query)
+                                    || repo
+                                        .current_branch
+                                        .to_ascii_lowercase()
+                                        .contains(filter_query)
+                            })
+                            .collect();
+                        // Active dirty repositories float to the top, then alphabetical.
+                        repos.sort_by(|a, b| {
+                            b.is_dirty
+                                .cmp(&a.is_dirty)
+                                .then_with(|| locale_compare(&a.name, &b.name))
+                        });
+
+                        if repos.is_empty() {
+                            let empty_msg = if !filter_query.is_empty() || dirty_only {
+                                "No matching repositories"
+                            } else {
+                                "No repositories exposed"
+                            };
+                            div()
+                                .pl(px(18.))
+                                .py(px(2.))
+                                .child(Self::sidebar_note(empty_msg, cx))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .pl(px(14.))
+                                .children(repos.into_iter().map(|repo| {
+                                    self.render_remote_repo_row(&host.host_id, repo, window, cx)
+                                }))
+                                .into_any_element()
+                        }
+                    }
+                    RemoteCatalogState::Error(err) => {
+                        let retry_id = host.host_id.clone();
                         div()
-                            .id(SharedString::from(format!(
-                                "remote-host-error:{}",
-                                host.host_id
-                            )))
-                            .test_support()
-                            .text_size(rems(0.72))
-                            .line_height(relative(1.35))
-                            .text_color(palette.destructive)
-                            .child(SharedString::from(err)),
-                    )
-                    .child(
-                        div().flex().child(
-                            mergeon_ui::button(SharedString::from(format!(
-                                "remote-host-retry:{}",
-                                host.host_id
-                            )))
-                            .outline()
-                            .xs()
-                            .label("Retry")
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.model
-                                        .update(cx, |model, cx| {
-                                            model.refresh_remote_host_repos(&retry_id, cx)
-                                        })
-                                        .detach();
-                                },
-                            )),
-                        ),
-                    )
-                    .into_any_element()
-            }
-            RemoteCatalogState::Loading => div()
-                .pl(rems(0.9))
-                .child(Self::sidebar_note("Connecting…", cx))
-                .into_any_element(),
-            RemoteCatalogState::Idle => div().into_any_element(),
-        };
+                            .pl(px(18.))
+                            .flex()
+                            .flex_col()
+                            .gap(rems(0.3))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "remote-host-error:{}",
+                                        host.host_id
+                                    )))
+                                    .test_support()
+                                    .text_size(rems(0.72))
+                                    .line_height(relative(1.35))
+                                    .text_color(palette.destructive)
+                                    .child(SharedString::from(err)),
+                            )
+                            .child(
+                                div().flex().child(
+                                    mergeon_ui::button(SharedString::from(format!(
+                                        "remote-host-retry:{}",
+                                        host.host_id
+                                    )))
+                                    .outline()
+                                    .xs()
+                                    .label("Retry")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.model
+                                            .update(cx, |model, cx| {
+                                                model.refresh_remote_host_repos(&retry_id, cx)
+                                            })
+                                            .detach();
+                                    })),
+                                ),
+                            )
+                            .into_any_element()
+                    }
+                    RemoteCatalogState::Loading => div()
+                        .pl(px(18.))
+                        .child(Self::sidebar_note("Connecting…", cx))
+                        .into_any_element(),
+                    RemoteCatalogState::Idle => div().into_any_element(),
+                })
+            };
 
         div()
             .flex()
             .flex_col()
-            .gap(rems(0.1))
+            .gap(px(1.))
             .child(host_row)
-            .child(repos_body)
+            .children(repos_body)
     }
 
     fn render_remote_repo_row(
@@ -1562,26 +1832,32 @@ impl HomeView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let palette = *cx.palette();
-        let mono = cx.theme().mono_font_family.clone();
         let open_host_id = host_id.to_string();
         let open_repo = repo.clone();
-        let has_diff_stats = repo.additions > 0 || repo.deletions > 0;
         let branch = if repo.current_branch.trim().is_empty() {
             "HEAD".to_string()
         } else {
             repo.current_branch.clone()
         };
+        let stats_hint = if repo.additions > 0 || repo.deletions > 0 {
+            format!(" · +{} -{}", repo.additions, repo.deletions)
+        } else {
+            String::new()
+        };
+        let tooltip_text = format!("{} ({branch}){stats_hint}\n{}", repo.name, repo.path);
 
+        // Single-line compact row matching local repository density (~28px).
         Self::tree_row(
             SharedString::from(format!("remote-repo:{host_id}:{}", repo.id)),
             window,
             cx,
         )
         .accessibility_label(format!("Remote repository {}", repo.name))
-        .flex_col()
-        .items_stretch()
-        .gap(rems(0.15))
-        .py(rems(0.28))
+        .tooltip(mergeon_ui::tooltip(tooltip_text))
+        .h(px(28.))
+        .px(px(6.))
+        .gap(px(6.))
+        .justify_between()
         .hover(|style| style.bg(palette.sidebar_row_hover))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.model.update(cx, |model, cx| {
@@ -1592,78 +1868,51 @@ impl HomeView {
             div()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(rems(0.35))
-                .w_full()
+                .gap(px(6.))
                 .min_w_0()
+                .flex_1()
+                .child(
+                    mergeon_ui::icon(Lucide::FolderGit2)
+                        .size(px(13.))
+                        .tone(if repo.is_dirty {
+                            IconTone::Active
+                        } else {
+                            IconTone::Muted
+                        }),
+                )
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(rems(0.35))
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            mergeon_ui::icon(Lucide::FolderGit2)
-                                .size(px(13.))
-                                .tone(IconTone::Muted),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(rems(0.8125))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(SharedString::from(repo.name)),
-                        ),
-                )
-                .when(repo.is_dirty, |this| {
-                    this.child(
-                        div()
-                            .flex_shrink_0()
-                            .size(rems(0.4))
-                            .rounded_full()
-                            .bg(palette.warning),
-                    )
-                }),
+                        .truncate()
+                        .text_size(rems(0.8125))
+                        .font_weight(if repo.is_dirty {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .child(SharedString::from(repo.name)),
+                ),
         )
         .child(
             div()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(rems(0.35))
-                .pl(rems(1.15))
-                .min_w_0()
+                .gap(px(5.))
+                .flex_shrink_0()
                 .child(
-                    mergeon_ui::badge(branch)
-                        .variant(BadgeVariant::Secondary)
-                        .size(BadgeSize::Sm)
-                        .max_w(px(110.))
-                        .truncate(),
+                    div()
+                        .max_w(px(76.))
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(palette.text_3)
+                        .child(SharedString::from(branch)),
                 )
-                .when(has_diff_stats, |this| {
+                .when(repo.is_dirty, |this| {
                     this.child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
                             .flex_shrink_0()
-                            .font_family(mono)
-                            .text_size(px(10.5))
-                            .when(repo.additions > 0, |this| {
-                                this.child(
-                                    div()
-                                        .text_color(palette.diff_add_sign)
-                                        .child(SharedString::from(format!("+{}", repo.additions))),
-                                )
-                            })
-                            .when(repo.deletions > 0, |this| {
-                                this.child(
-                                    div()
-                                        .text_color(palette.diff_del_sign)
-                                        .child(SharedString::from(format!("-{}", repo.deletions))),
-                                )
-                            }),
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(palette.primary),
                     )
                 }),
         )
@@ -2117,9 +2366,18 @@ impl Render for HomeView {
             px(260.)
         };
 
-        let workspaces = self.render_workspaces(window, cx);
-        let repositories = self.render_repositories(window, cx);
-        let remote_machines = self.render_remote_machines(window, cx);
+        let switcher = self.render_sidebar_mode_switcher(cx);
+        let sidebar_content: AnyElement = match self.sidebar_tab {
+            HomeSidebarTab::Local => {
+                let workspaces = self.render_workspaces(window, cx);
+                let repositories = self.render_repositories(window, cx);
+                div()
+                    .children(workspaces)
+                    .child(repositories)
+                    .into_any_element()
+            }
+            HomeSidebarTab::Remote => self.render_remote_machines(window, cx).into_any_element(),
+        };
         let github = self.render_github(cx);
         let main = self.render_main(window, cx);
 
@@ -2139,6 +2397,7 @@ impl Render for HomeView {
                 }
             })
             .border_color(palette.border)
+            .child(switcher)
             .child(
                 // `.sidebar-group`
                 div()
@@ -2157,9 +2416,7 @@ impl Render for HomeView {
                             .track_scroll(&self.tree_scroll)
                             .px(px(12.))
                             .py(rems(0.5))
-                            .children(workspaces)
-                            .child(repositories)
-                            .child(remote_machines),
+                            .child(sidebar_content),
                     )
                     .vertical_scrollbar(&self.tree_scroll),
             )

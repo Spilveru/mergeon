@@ -675,6 +675,13 @@ async fn home_repository_context_menu_assigns_and_toggles_multiple_workspaces(
 async fn home_shows_remote_machines_section_and_prompts_to_pair(cx: &mut TestAppContext) {
     let (app, _workspace, _open, _recent, _home) = dashboard(cx);
 
+    // Local tab is active by default so remote machines don't clutter local repos.
+    assert!(app.exists(cx, "home-sidebar-tab-local"));
+    assert!(app.exists(cx, "home-sidebar-tab-remote"));
+    assert!(!app.exists(cx, "home-remote-machines"));
+
+    // Switching to the Remote tab shows Remote Machines and the Pair… action.
+    app.click(cx, "home-sidebar-tab-remote");
     assert!(app.exists(cx, "home-remote-machines"));
     assert!(app.exists(cx, "home-remote-pair"));
     assert!(app.exists(cx, "home-remote-pair-empty"));
