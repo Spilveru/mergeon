@@ -4432,7 +4432,6 @@ dependencies = [
  "anyhow",
  "log",
  "mergeon-git-query",
- "mergeon-runtime",
  "serde",
  "serde_json",
  "tempfile",
