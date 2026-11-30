@@ -1,6 +1,6 @@
 //! Pestañas del espacio de trabajo de un repositorio (`src/lib/workspaceTabs.js`):
-//! las dos vistas fijas (Commits y Local Changes) más una pestaña por archivo
-//! abierto (los "documentos").
+//! las vistas fijas (Commits, Local Changes y Canvas) más una pestaña por
+//! archivo abierto (los "documentos").
 //!
 //! Como en VS Code, a lo sumo un documento por repositorio es la pestaña de
 //! vista previa ([`FileTab::preview`]): abrir otro archivo desde Commits (o la
@@ -18,9 +18,12 @@ use crate::repositories::distinguishing_parent_suffixes;
 
 pub const HOME_TAB: &str = "commits";
 pub const CHANGES_TAB: &str = "changes";
+pub const CANVAS_TAB: &str = "canvas";
+
+pub const FIXED_TABS: [&str; 3] = [HOME_TAB, CHANGES_TAB, CANVAS_TAB];
 
 pub fn is_fixed_tab(id: &str) -> bool {
-    id == HOME_TAB || id == CHANGES_TAB
+    matches!(id, HOME_TAB | CHANGES_TAB | CANVAS_TAB)
 }
 
 /// De dónde sale el contenido de una pestaña de archivo.
@@ -204,7 +207,7 @@ pub struct FileTab {
     /// Vacío en las pestañas de working tree e índice.
     pub commit_hash: String,
     pub scroll: Scroll,
-    /// Vista fija a la que se vuelve al cerrarla (`commits` o `changes`).
+    /// Vista fija a la que se vuelve al cerrarla (`commits`, `changes` o `canvas`).
     pub origin_tab: String,
     pub id: String,
     /// Pestaña de vista previa: la reutiliza el próximo archivo que se abra
@@ -324,7 +327,7 @@ pub struct RepositoryWorkspace {
     /// Siempre 2 tras normalizar.
     pub layout_version: u32,
     pub tabs: Vec<FileTab>,
-    /// `commits`, `changes` o el `id` de una pestaña de archivo.
+    /// `commits`, `changes`, `canvas` o el `id` de una pestaña de archivo.
     pub active_tab: String,
     pub section: WorkspaceSection,
     pub selected_commit: Option<String>,
@@ -421,6 +424,22 @@ pub fn normalize_repository_workspace(value: &Value) -> RepositoryWorkspace {
             .and_then(Value::as_bool)
             .unwrap_or_default(),
     }
+}
+
+/// Activa una de las pestañas fijas (`commits`, `changes` o `canvas`).
+/// Actualiza `section` cuando la pestaña corresponde a una [`WorkspaceSection`].
+/// Devuelve `false` si `tab_id` no es una pestaña fija.
+pub fn select_fixed_tab(workspace: &mut RepositoryWorkspace, tab_id: &str) -> bool {
+    if !is_fixed_tab(tab_id) {
+        return false;
+    }
+    workspace.active_tab = tab_id.to_string();
+    match tab_id {
+        HOME_TAB => workspace.section = WorkspaceSection::Commits,
+        CHANGES_TAB => workspace.section = WorkspaceSection::Changes,
+        _ => {}
+    }
+    true
 }
 
 pub fn open_file_tab(workspace: &mut RepositoryWorkspace, descriptor: &FileTabDescriptor) {
@@ -1251,5 +1270,46 @@ mod tests {
         }));
         assert_eq!(workspace.tabs.len(), 1);
         assert_eq!(workspace.active_tab, at_head.id);
+    }
+
+    #[test]
+    fn canvas_is_a_fixed_tab_that_survives_reload_and_anchors_opened_files() {
+        assert!(is_fixed_tab(HOME_TAB));
+        assert!(is_fixed_tab(CHANGES_TAB));
+        assert!(is_fixed_tab(CANVAS_TAB));
+        assert!(!is_fixed_tab("other"));
+        assert_eq!(FIXED_TABS, [HOME_TAB, CHANGES_TAB, CANVAS_TAB]);
+
+        let mut state = RepositoryWorkspace::default();
+        assert!(select_fixed_tab(&mut state, CANVAS_TAB));
+        assert_eq!(state.active_tab, CANVAS_TAB);
+        assert_eq!(state.section, WorkspaceSection::Commits);
+        assert!(!select_fixed_tab(&mut state, "not-a-fixed-tab"));
+        assert_eq!(state.active_tab, CANVAS_TAB);
+
+        // Canvas survives JSON serialization and normalization.
+        assert_eq!(reload(&state).active_tab, CANVAS_TAB);
+        assert_eq!(
+            normalize_repository_workspace(&json!({
+                "layoutVersion": 2,
+                "activeTab": CANVAS_TAB,
+            }))
+            .active_tab,
+            CANVAS_TAB
+        );
+
+        // Files opened from Canvas remember Canvas as their origin and return to it on close.
+        open_file_tab(&mut state, &FileTabDescriptor::working("src/canvas.rs"));
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.tabs[0].origin_tab, CANVAS_TAB);
+        let file_id = state.tabs[0].id.clone();
+        assert_eq!(reload(&state).tabs[0].origin_tab, CANVAS_TAB);
+
+        // Fixed tab cannot be closed; closing the last file returns to Canvas.
+        close_file_tab(&mut state, CANVAS_TAB);
+        assert_eq!(state.tabs.len(), 1);
+        close_file_tab(&mut state, &file_id);
+        assert!(state.tabs.is_empty());
+        assert_eq!(state.active_tab, CANVAS_TAB);
     }
 }

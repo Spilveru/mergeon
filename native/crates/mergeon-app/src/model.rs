@@ -168,6 +168,8 @@ pub struct AppModel {
     pub(crate) undo: crate::undo::UndoState,
     /// Credenciales HTTP tecleadas en la sesión (ver `credentials`).
     pub(crate) credentials: crate::credentials::CredentialState,
+    /// Remote Watch sobre Tailscale (host local, máquinas emparejadas y pestañas remotas).
+    pub(crate) remote_watch: crate::remote_watch::RemoteWatchState,
     /// Hay un aviso a las vistas pendiente ([`AppModel::notify_soon`]).
     notify_pending: bool,
     _event_pump: Task<()>,
@@ -230,6 +232,7 @@ impl AppModel {
             progress_toasts: Default::default(),
             undo: Default::default(),
             credentials: Default::default(),
+            remote_watch: Default::default(),
             notify_pending: false,
             _event_pump: event_pump,
         }
@@ -304,6 +307,7 @@ impl AppModel {
             });
             // `useUpdater`: el estado inicial del actualizador.
             let updater = this.update(cx, |this, cx| this.load_updater_state(cx));
+            this.update(cx, |this, cx| this.initialize_remote_watch(cx).detach());
 
             this.update(cx, |this, cx| this.restore_workspace_session(cx))
                 .await;

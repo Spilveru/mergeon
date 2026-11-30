@@ -136,6 +136,14 @@ pub const ACTION_DIALOGS_KEY: &str = "actionDialogs";
 pub const ACTION_DEFAULTS_KEY: &str = "actionDefaults";
 /// Clave de [`Settings::keyboard_shortcuts`] dentro de `settings`.
 pub const KEYBOARD_SHORTCUTS_KEY: &str = "keyboardShortcuts";
+/// Clave de [`Settings::remote_watch_host`] dentro de `settings`.
+pub const REMOTE_WATCH_HOST_KEY: &str = "remoteWatchHost";
+/// Clave raíz donde [`crate::Store`] guarda la lista de [`PairedRemoteHost`].
+pub const PAIRED_REMOTE_HOSTS_KEY: &str = "pairedRemoteHosts";
+/// Puerto por defecto del host local de Tailscale Remote Watch.
+pub const DEFAULT_REMOTE_WATCH_PORT: u16 = 7420;
+/// Profundidad máxima por defecto al descubrir repositorios bajo directorios raíz.
+pub const DEFAULT_REMOTE_WATCH_MAX_DEPTH: usize = 4;
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -227,6 +235,17 @@ pub(crate) fn normalize_settings(settings: Option<&Value>) -> Value {
         } else {
             normalized.insert(
                 KEYBOARD_SHORTCUTS_KEY.into(),
+                serde_json::to_value(cleaned).unwrap_or(Value::Null),
+            );
+        }
+    }
+    if let Some(remote_watch_host) = prop(settings, REMOTE_WATCH_HOST_KEY) {
+        let cleaned = RemoteWatchHostSettings::from_value(remote_watch_host);
+        if cleaned.is_default() {
+            normalized.remove(REMOTE_WATCH_HOST_KEY);
+        } else {
+            normalized.insert(
+                REMOTE_WATCH_HOST_KEY.into(),
                 serde_json::to_value(cleaned).unwrap_or(Value::Null),
             );
         }
@@ -731,6 +750,207 @@ impl ActionDefaults {
     }
 }
 
+/// Qué repositorios expone el host local de Tailscale Remote Watch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteExposureMode {
+    /// Solo los repositorios gestionados por Mergeon.
+    #[default]
+    MergeonList,
+    /// Repositorios descubiertos bajo [`RemoteWatchHostSettings::root_directories`].
+    RootDirectories,
+    /// Permite navegar por los repositorios del sistema de archivos del host.
+    BrowseAll,
+}
+
+impl RemoteExposureMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MergeonList => "mergeonList",
+            Self::RootDirectories => "rootDirectories",
+            Self::BrowseAll => "browseAll",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "mergeonlist" | "mergeon_list" => Some(Self::MergeonList),
+            "rootdirectories" | "root_directories" => Some(Self::RootDirectories),
+            "browseall" | "browse_all" => Some(Self::BrowseAll),
+            _ => None,
+        }
+    }
+}
+
+fn normalize_string_list(values: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut cleaned = Vec::new();
+    for item in values {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !cleaned.iter().any(|existing| existing == trimmed) {
+            cleaned.push(trimmed.to_string());
+        }
+    }
+    cleaned
+}
+
+fn string_list_from_value(value: Option<&Value>) -> Vec<String> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    normalize_string_list(items.iter().filter_map(Value::as_str).map(str::to_string))
+}
+
+/// Preferencias del host local para Tailscale Remote Watch (`settings.remoteWatchHost`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWatchHostSettings {
+    pub enabled: bool,
+    pub port: u16,
+    pub label: String,
+    pub exposure_mode: RemoteExposureMode,
+    pub root_directories: Vec<String>,
+    pub max_depth: usize,
+}
+
+impl Default for RemoteWatchHostSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_REMOTE_WATCH_PORT,
+            label: String::new(),
+            exposure_mode: RemoteExposureMode::MergeonList,
+            root_directories: Vec::new(),
+            max_depth: DEFAULT_REMOTE_WATCH_MAX_DEPTH,
+        }
+    }
+}
+
+impl RemoteWatchHostSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn normalized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            port: if self.port == 0 {
+                DEFAULT_REMOTE_WATCH_PORT
+            } else {
+                self.port
+            },
+            label: self.label.trim().to_string(),
+            exposure_mode: self.exposure_mode,
+            root_directories: normalize_string_list(self.root_directories.iter().cloned()),
+            max_depth: if self.max_depth == 0 {
+                DEFAULT_REMOTE_WATCH_MAX_DEPTH
+            } else {
+                self.max_depth
+            },
+        }
+    }
+
+    /// Lectura tolerante: lo que falte o tenga un tipo inválido toma su default.
+    pub fn from_value(value: &Value) -> Self {
+        let value = Some(value);
+        let defaults = Self::default();
+        let port = number_of(prop(value, "port"))
+            .filter(|port| port.is_finite() && *port >= 1.0 && *port <= f64::from(u16::MAX))
+            .map(|port| port.trunc() as u16)
+            .filter(|port| *port > 0)
+            .unwrap_or(defaults.port);
+        let max_depth = number_of(prop(value, "maxDepth"))
+            .filter(|depth| depth.is_finite() && *depth >= 1.0)
+            .map(|depth| depth.trunc().min(usize::MAX as f64) as usize)
+            .filter(|depth| *depth > 0)
+            .unwrap_or(defaults.max_depth);
+        let exposure_mode = prop(value, "exposureMode")
+            .and_then(Value::as_str)
+            .and_then(RemoteExposureMode::parse)
+            .unwrap_or(defaults.exposure_mode);
+        let label = prop(value, "label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+
+        Self {
+            enabled: bool_or(prop(value, "enabled"), defaults.enabled),
+            port,
+            label,
+            exposure_mode,
+            root_directories: string_list_from_value(prop(value, "rootDirectories")),
+            max_depth,
+        }
+    }
+}
+
+/// Máquina remota emparejada para Tailscale Remote Watch (`pairedRemoteHosts[]`).
+///
+/// En disco `access_token` y `client_key_pkcs8_b64` se guardan cifrados mediante
+/// [`crate::SecretCipher`]; en memoria [`crate::Store`] devuelve los valores
+/// descifrados.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedRemoteHost {
+    #[serde(default)]
+    pub host_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub client_key_pkcs8_b64: String,
+    #[serde(default)]
+    pub session_expires_at: String,
+    #[serde(default)]
+    pub allows_browse: bool,
+    #[serde(default)]
+    pub pinned_repos: Vec<String>,
+}
+
+impl PairedRemoteHost {
+    /// Normaliza cadenas de identidad y deduplica `pinned_repos` preservando el orden.
+    pub fn normalized(&self) -> Self {
+        Self {
+            host_id: self.host_id.trim().to_string(),
+            label: self.label.trim().to_string(),
+            base_url: self.base_url.trim().to_string(),
+            session_id: self.session_id.trim().to_string(),
+            access_token: self.access_token.clone(),
+            client_key_pkcs8_b64: self.client_key_pkcs8_b64.clone(),
+            session_expires_at: self.session_expires_at.trim().to_string(),
+            allows_browse: self.allows_browse,
+            pinned_repos: normalize_string_list(self.pinned_repos.iter().cloned()),
+        }
+    }
+
+    /// Lectura tolerante de un objeto JSON de `pairedRemoteHosts`.
+    pub fn from_value(value: &Value) -> Self {
+        let value = Some(value);
+        let text_field = |key: &str| {
+            prop(value, key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        Self {
+            host_id: text_field("hostId").trim().to_string(),
+            label: text_field("label").trim().to_string(),
+            base_url: text_field("baseUrl").trim().to_string(),
+            session_id: text_field("sessionId").trim().to_string(),
+            access_token: text_field("accessToken"),
+            client_key_pkcs8_b64: text_field("clientKeyPkcs8B64"),
+            session_expires_at: text_field("sessionExpiresAt").trim().to_string(),
+            allows_browse: bool_or(prop(value, "allowsBrowse"), false),
+            pinned_repos: string_list_from_value(prop(value, "pinnedRepos")),
+        }
+    }
+}
+
 /// Ajustes de la aplicación (`settings`), ya normalizados.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -766,6 +986,9 @@ pub struct Settings {
     /// Atajos de teclado personalizados (`action_id -> combo`, `""` = sin asignar).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub keyboard_shortcuts: BTreeMap<String, String>,
+    /// Preferencias del host local para Tailscale Remote Watch.
+    #[serde(skip_serializing_if = "RemoteWatchHostSettings::is_default")]
+    pub remote_watch_host: RemoteWatchHostSettings,
     /// Claves que este tipo no conoce; se conservan.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -786,13 +1009,14 @@ impl Default for Settings {
             action_dialogs: ActionDialogs::default(),
             action_defaults: ActionDefaults::default(),
             keyboard_shortcuts: BTreeMap::new(),
+            remote_watch_host: RemoteWatchHostSettings::default(),
             extra: Map::new(),
         }
     }
 }
 
 impl Settings {
-    const KNOWN: [&'static str; 12] = [
+    const KNOWN: [&'static str; 13] = [
         "theme",
         "autoFetch",
         "autoFetchIntervalMinutes",
@@ -805,6 +1029,7 @@ impl Settings {
         ACTION_DIALOGS_KEY,
         ACTION_DEFAULTS_KEY,
         KEYBOARD_SHORTCUTS_KEY,
+        REMOTE_WATCH_HOST_KEY,
     ];
 
     /// Lectura tolerante de unos ajustes en JSON. Interpreta cada campo como lo
@@ -853,6 +1078,9 @@ impl Settings {
             keyboard_shortcuts: prop(value, KEYBOARD_SHORTCUTS_KEY)
                 .map(normalize_keyboard_shortcuts)
                 .unwrap_or_default(),
+            remote_watch_host: prop(value, REMOTE_WATCH_HOST_KEY)
+                .map(RemoteWatchHostSettings::from_value)
+                .unwrap_or_default(),
             extra: take_extra(value, &Self::KNOWN),
         }
     }
@@ -883,7 +1111,8 @@ deserialize_from_value!(
     Settings,
     SidebarSections,
     CommitViewSettings,
-    ExternalEditorSettings
+    ExternalEditorSettings,
+    RemoteWatchHostSettings
 );
 
 /// Cambios parciales para [`crate::Store::update_settings`]: solo se tocan los
@@ -920,6 +1149,8 @@ pub struct SettingsUpdate {
     pub action_defaults: Option<ActionDefaults>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keyboard_shortcuts: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_watch_host: Option<RemoteWatchHostSettings>,
     /// Otras claves a guardar tal cual.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -1594,5 +1825,118 @@ mod tests {
         })));
         assert!(all_bogus.get(SKIP_ACTION_DIALOGS_KEY).is_none());
         assert!(all_bogus.get(ACTION_DIALOGS_KEY).is_none());
+    }
+
+    #[test]
+    fn remote_watch_host_settings_default_round_trip_and_normalize_leniently() {
+        let defaults = RemoteWatchHostSettings::default();
+        assert!(!defaults.enabled);
+        assert_eq!(defaults.port, DEFAULT_REMOTE_WATCH_PORT);
+        assert_eq!(defaults.port, 7420);
+        assert!(defaults.label.is_empty());
+        assert_eq!(defaults.exposure_mode, RemoteExposureMode::MergeonList);
+        assert!(defaults.root_directories.is_empty());
+        assert_eq!(defaults.max_depth, DEFAULT_REMOTE_WATCH_MAX_DEPTH);
+        assert_eq!(defaults.max_depth, 4);
+        assert!(defaults.is_default());
+
+        // Default Settings omits remoteWatchHost so parity JSON stays identical.
+        let default_json = serde_json::to_value(Settings::default()).unwrap();
+        assert!(default_json.get(REMOTE_WATCH_HOST_KEY).is_none());
+        assert_eq!(default_json, default_settings());
+        assert!(
+            normalize_settings(None)
+                .get(REMOTE_WATCH_HOST_KEY)
+                .is_none()
+        );
+
+        // Mode parsing supports camelCase and snake_case.
+        assert_eq!(
+            RemoteExposureMode::parse("mergeonList"),
+            Some(RemoteExposureMode::MergeonList)
+        );
+        assert_eq!(
+            RemoteExposureMode::parse("root_directories"),
+            Some(RemoteExposureMode::RootDirectories)
+        );
+        assert_eq!(
+            RemoteExposureMode::parse("BrowseAll"),
+            Some(RemoteExposureMode::BrowseAll)
+        );
+        assert_eq!(RemoteExposureMode::parse("invalid"), None);
+        assert_eq!(RemoteExposureMode::MergeonList.as_str(), "mergeonList");
+        assert_eq!(
+            RemoteExposureMode::RootDirectories.as_str(),
+            "rootDirectories"
+        );
+        assert_eq!(RemoteExposureMode::BrowseAll.as_str(), "browseAll");
+
+        // Round-trip custom RemoteWatchHostSettings via SettingsUpdate.
+        let custom = RemoteWatchHostSettings {
+            enabled: true,
+            port: 8420,
+            label: "workstation".to_string(),
+            exposure_mode: RemoteExposureMode::RootDirectories,
+            root_directories: vec!["/code".to_string(), "/work".to_string()],
+            max_depth: 6,
+        };
+        let update = SettingsUpdate {
+            remote_watch_host: Some(custom.clone()),
+            ..Default::default()
+        };
+        let merged = merge_settings_update(
+            &normalize_settings(None),
+            &serde_json::to_value(&update).unwrap(),
+        );
+        assert_eq!(
+            merged[REMOTE_WATCH_HOST_KEY],
+            json!({
+                "enabled": true,
+                "port": 8420,
+                "label": "workstation",
+                "exposureMode": "rootDirectories",
+                "rootDirectories": ["/code", "/work"],
+                "maxDepth": 6
+            })
+        );
+        let parsed = Settings::from_value(&merged);
+        assert_eq!(parsed.remote_watch_host, custom);
+        assert!(!parsed.extra.contains_key(REMOTE_WATCH_HOST_KEY));
+
+        // Resetting back to defaults removes the key cleanly.
+        let reset = SettingsUpdate {
+            remote_watch_host: Some(RemoteWatchHostSettings::default()),
+            ..Default::default()
+        };
+        let cleared = merge_settings_update(&merged, &serde_json::to_value(&reset).unwrap());
+        assert!(cleared.get(REMOTE_WATCH_HOST_KEY).is_none());
+
+        // Lenient parsing of malformed/partial JSON.
+        let lenient = RemoteWatchHostSettings::from_value(&json!({
+            "enabled": 1,
+            "port": 0,
+            "label": "  studio  ",
+            "exposureMode": "unknown",
+            "rootDirectories": [" /repos ", "", "  ", "/repos", 7, "/other"],
+            "maxDepth": -3
+        }));
+        assert!(lenient.enabled);
+        assert_eq!(lenient.port, DEFAULT_REMOTE_WATCH_PORT);
+        assert_eq!(lenient.label, "studio");
+        assert_eq!(lenient.exposure_mode, RemoteExposureMode::MergeonList);
+        assert_eq!(lenient.root_directories, vec!["/repos", "/other"]);
+        assert_eq!(lenient.max_depth, DEFAULT_REMOTE_WATCH_MAX_DEPTH);
+
+        let port_overflow = RemoteWatchHostSettings::from_value(&json!({ "port": 70000 }));
+        assert_eq!(port_overflow.port, DEFAULT_REMOTE_WATCH_PORT);
+
+        // PairedRemoteHost deserializes partial JSON with defaults.
+        let partial: PairedRemoteHost =
+            serde_json::from_value(json!({ "hostId": "h-1", "allowsBrowse": true })).unwrap();
+        assert_eq!(partial.host_id, "h-1");
+        assert!(partial.allows_browse);
+        assert!(partial.pinned_repos.is_empty());
+        assert!(partial.access_token.is_empty());
+        assert!(partial.client_key_pkcs8_b64.is_empty());
     }
 }

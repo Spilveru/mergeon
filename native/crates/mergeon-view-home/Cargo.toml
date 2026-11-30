@@ -23,6 +23,9 @@ mergeon-gitcmd.workspace = true
 mergeon-git-ops.workspace = true
 mergeon-git-query.workspace = true
 mergeon-store.workspace = true
+mergeon-remote-protocol.workspace = true
+mergeon-remote-host.workspace = true
+mergeon-remote-client.workspace = true
 mergeon-github.workspace = true
 mergeon-updater.workspace = true
 

@@ -670,3 +670,24 @@ async fn home_repository_context_menu_assigns_and_toggles_multiple_workspaces(
         assert!(model.is_repository_in_workspace(&open, &personal_id));
     });
 }
+
+#[gpui_kit::test]
+async fn home_shows_remote_machines_section_and_prompts_to_pair(cx: &mut TestAppContext) {
+    let (app, _workspace, _open, _recent, _home) = dashboard(cx);
+
+    assert!(app.exists(cx, "home-remote-machines"));
+    assert!(app.exists(cx, "home-remote-pair"));
+    assert!(app.exists(cx, "home-remote-pair-empty"));
+
+    // Clicking Pair… opens a prompt for a mergeon://pair?... URI.
+    app.click(cx, "home-remote-pair");
+    let prompt = app.host.prompts().pop().expect("pair machine prompt");
+    assert_eq!(
+        prompt.title.as_deref(),
+        Some("Pair remote machine (Tailscale)")
+    );
+    assert_eq!(
+        prompt.placeholder.as_deref(),
+        Some("mergeon://pair?host=...")
+    );
+}

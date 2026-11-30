@@ -23,7 +23,8 @@ use crate::schema::{
     is_valid_item, schema_violation, validate_key,
 };
 use crate::settings::{
-    Settings, SettingsUpdate, merge_settings_update, normalize_settings, recent_repositories_limit,
+    PAIRED_REMOTE_HOSTS_KEY, PairedRemoteHost, RemoteWatchHostSettings, Settings, SettingsUpdate,
+    merge_settings_update, normalize_settings, recent_repositories_limit,
 };
 use crate::time::iso_now;
 use crate::types::{GitHubAccount, RecentRepository, RepoWorkspace, WorkspaceSession};
@@ -393,6 +394,67 @@ fn branch_names(branches: &[Value]) -> Vec<String> {
         .iter()
         .filter_map(|branch| branch.as_str().map(str::to_string))
         .collect()
+}
+
+struct StoredPairedHost {
+    host: PairedRemoteHost,
+    access_token_cipher: String,
+    client_key_pkcs8_b64_cipher: String,
+}
+
+fn paired_host_to_storage_value(entry: &StoredPairedHost) -> Value {
+    let mut object = Map::new();
+    object.insert(
+        "hostId".to_string(),
+        Value::String(entry.host.host_id.clone()),
+    );
+    object.insert("label".to_string(), Value::String(entry.host.label.clone()));
+    object.insert(
+        "baseUrl".to_string(),
+        Value::String(entry.host.base_url.clone()),
+    );
+    object.insert(
+        "sessionId".to_string(),
+        Value::String(entry.host.session_id.clone()),
+    );
+    object.insert(
+        "accessTokenCipher".to_string(),
+        Value::String(entry.access_token_cipher.clone()),
+    );
+    object.insert(
+        "clientKeyPkcs8B64Cipher".to_string(),
+        Value::String(entry.client_key_pkcs8_b64_cipher.clone()),
+    );
+    object.insert(
+        "sessionExpiresAt".to_string(),
+        Value::String(entry.host.session_expires_at.clone()),
+    );
+    object.insert(
+        "allowsBrowse".to_string(),
+        Value::Bool(entry.host.allows_browse),
+    );
+    object.insert(
+        "pinnedRepos".to_string(),
+        Value::Array(
+            entry
+                .host
+                .pinned_repos
+                .iter()
+                .cloned()
+                .map(Value::String)
+                .collect(),
+        ),
+    );
+    Value::Object(object)
+}
+
+fn write_paired_hosts(state: &mut State, entries: &[StoredPairedHost]) {
+    if entries.is_empty() {
+        state.remove(PAIRED_REMOTE_HOSTS_KEY);
+    } else {
+        let items = entries.iter().map(paired_host_to_storage_value).collect();
+        state.insert(PAIRED_REMOTE_HOSTS_KEY.to_string(), Value::Array(items));
+    }
 }
 
 impl Store {
@@ -1021,5 +1083,401 @@ impl Store {
             set_starred(draft, repo_path, filtered.clone());
             Ok(branch_names(&filtered))
         })
+    }
+
+    // ---- Tailscale Remote Watch ----
+
+    /// Preferencias del host local para Tailscale Remote Watch.
+    pub fn get_remote_watch_host_settings(&self) -> RemoteWatchHostSettings {
+        self.get_settings().remote_watch_host
+    }
+
+    /// Actualiza y persiste de forma atómica las preferencias del host local
+    /// para Tailscale Remote Watch.
+    pub fn set_remote_watch_host_settings(
+        &self,
+        settings: &RemoteWatchHostSettings,
+    ) -> Result<RemoteWatchHostSettings, StoreError> {
+        let updated = self.update_settings(&SettingsUpdate {
+            remote_watch_host: Some(settings.normalized()),
+            ..Default::default()
+        })?;
+        Ok(updated.remote_watch_host)
+    }
+
+    fn decode_paired_secret(
+        &self,
+        raw: &State,
+        plain_key: &str,
+        cipher_key: &str,
+    ) -> Result<(String, String, bool), StoreError> {
+        let cipher = self.cipher.as_ref();
+        let plain = text(raw, plain_key);
+        let ciphered = text(raw, cipher_key);
+
+        if ciphered.is_empty() {
+            let decoded = decode_token(cipher, plain);
+            let stored_cipher = encode_token(cipher, plain)?;
+            Ok((decoded, stored_cipher, !plain.is_empty()))
+        } else {
+            let decoded = decode_token(cipher, ciphered);
+            Ok((decoded, ciphered.to_string(), !plain.is_empty()))
+        }
+    }
+
+    fn read_paired_remote_hosts(
+        &self,
+        state: &State,
+    ) -> Result<(Vec<StoredPairedHost>, bool), StoreError> {
+        let mut migrated = false;
+        let mut entries: Vec<StoredPairedHost> = Vec::new();
+
+        for stored in array_of(state, PAIRED_REMOTE_HOSTS_KEY) {
+            let Some(raw) = stored.as_object() else {
+                migrated = true;
+                continue;
+            };
+            let mut host = PairedRemoteHost::from_value(&stored);
+            if host.host_id.is_empty() {
+                migrated = true;
+                continue;
+            }
+
+            let (access_token, access_token_cipher, token_migrated) =
+                self.decode_paired_secret(raw, "accessToken", "accessTokenCipher")?;
+            let (client_key, client_key_cipher, key_migrated) =
+                self.decode_paired_secret(raw, "clientKeyPkcs8B64", "clientKeyPkcs8B64Cipher")?;
+
+            host.access_token = access_token;
+            host.client_key_pkcs8_b64 = client_key;
+            migrated |= token_migrated || key_migrated;
+
+            if let Some(existing) = entries
+                .iter_mut()
+                .find(|entry| entry.host.host_id == host.host_id)
+            {
+                *existing = StoredPairedHost {
+                    host,
+                    access_token_cipher,
+                    client_key_pkcs8_b64_cipher: client_key_cipher,
+                };
+                migrated = true;
+            } else {
+                entries.push(StoredPairedHost {
+                    host,
+                    access_token_cipher,
+                    client_key_pkcs8_b64_cipher: client_key_cipher,
+                });
+            }
+        }
+
+        Ok((entries, migrated))
+    }
+
+    /// Devuelve las máquinas remotas emparejadas con sus credenciales
+    /// (`access_token` y `client_key_pkcs8_b64`) descifradas mediante
+    /// [`SecretCipher`].
+    pub fn get_paired_remote_hosts(&self) -> Result<Vec<PairedRemoteHost>, StoreError> {
+        let mut guard = self.lock();
+        let (entries, migrated) = self.read_paired_remote_hosts(&guard)?;
+
+        if migrated {
+            let mut draft = guard.clone();
+            write_paired_hosts(&mut draft, &entries);
+            self.commit_quietly(&mut guard, draft);
+        }
+
+        Ok(entries.into_iter().map(|entry| entry.host).collect())
+    }
+
+    /// Inserta o actualiza una máquina remota emparejada (clave: `host_id`).
+    ///
+    /// Cifra `access_token` y `client_key_pkcs8_b64` en disco mediante
+    /// [`SecretCipher`]. Si al actualizar un host existente alguno de esos
+    /// secretos llega vacío, se conserva su valor cifrado previo para no
+    /// perder credenciales cuando el llavero no está disponible temporalmente.
+    pub fn upsert_paired_remote_host(
+        &self,
+        host: &PairedRemoteHost,
+    ) -> Result<PairedRemoteHost, StoreError> {
+        let mut incoming = host.normalized();
+        if incoming.host_id.is_empty() {
+            return Err(StoreError::Schema(
+                "Config schema violation: `pairedRemoteHosts/hostId` must not be empty".to_string(),
+            ));
+        }
+
+        let cipher = self.cipher.as_ref();
+        self.mutate(|draft| {
+            let (mut entries, _) = self.read_paired_remote_hosts(draft)?;
+            let existing_index = entries
+                .iter()
+                .position(|entry| entry.host.host_id == incoming.host_id);
+
+            let (existing_token_cipher, existing_key_cipher) = existing_index
+                .map(|index| {
+                    (
+                        entries[index].access_token_cipher.clone(),
+                        entries[index].client_key_pkcs8_b64_cipher.clone(),
+                    )
+                })
+                .unwrap_or_default();
+
+            let access_token_cipher = if incoming.access_token.is_empty() {
+                incoming.access_token = decode_token(cipher, &existing_token_cipher);
+                existing_token_cipher
+            } else {
+                encode_token(cipher, &incoming.access_token)?
+            };
+
+            let client_key_pkcs8_b64_cipher = if incoming.client_key_pkcs8_b64.is_empty() {
+                incoming.client_key_pkcs8_b64 = decode_token(cipher, &existing_key_cipher);
+                existing_key_cipher
+            } else {
+                encode_token(cipher, &incoming.client_key_pkcs8_b64)?
+            };
+
+            let stored = StoredPairedHost {
+                host: incoming.clone(),
+                access_token_cipher,
+                client_key_pkcs8_b64_cipher,
+            };
+
+            match existing_index {
+                Some(index) => entries[index] = stored,
+                None => entries.push(stored),
+            }
+
+            write_paired_hosts(draft, &entries);
+            Ok(incoming)
+        })
+    }
+
+    /// Alias de [`Self::upsert_paired_remote_host`] con la misma convención de
+    /// nombre que [`Self::save_github_account`].
+    pub fn save_paired_remote_host(
+        &self,
+        host: &PairedRemoteHost,
+    ) -> Result<PairedRemoteHost, StoreError> {
+        self.upsert_paired_remote_host(host)
+    }
+
+    /// Elimina una máquina remota emparejada por `host_id`. Funciona incluso si
+    /// el llavero del sistema no está disponible.
+    pub fn remove_paired_remote_host(&self, host_id: &str) -> Result<(), StoreError> {
+        let target = host_id.trim();
+
+        self.mutate(|draft| {
+            let filtered: Vec<Value> = array_of(draft, PAIRED_REMOTE_HOSTS_KEY)
+                .into_iter()
+                .filter(|item| {
+                    item.as_object()
+                        .map(|obj| text(obj, "hostId").trim() != target)
+                        .unwrap_or(false)
+                })
+                .collect();
+
+            if filtered.is_empty() {
+                draft.remove(PAIRED_REMOTE_HOSTS_KEY);
+            } else {
+                draft.insert(PAIRED_REMOTE_HOSTS_KEY.to_string(), Value::Array(filtered));
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cipher::{PlainTextCipher, TestCipher};
+    use crate::settings::RemoteExposureMode;
+    use serde_json::json;
+
+    fn sample_host(host_id: &str) -> PairedRemoteHost {
+        PairedRemoteHost {
+            host_id: host_id.to_string(),
+            label: "Mac Studio".to_string(),
+            base_url: "https://mac-studio.tail1234.ts.net:7420".to_string(),
+            session_id: "sess-1".to_string(),
+            access_token: "tok_secret_value".to_string(),
+            client_key_pkcs8_b64: "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSECRET"
+                .to_string(),
+            session_expires_at: "2026-12-31T00:00:00Z".to_string(),
+            allows_browse: true,
+            pinned_repos: vec!["repo-a".to_string(), "repo-b".to_string()],
+        }
+    }
+
+    #[test]
+    fn remote_watch_host_settings_persist_atomically_and_load_from_legacy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        // Legacy settings.json without remoteWatchHost or pairedRemoteHosts.
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&crate::schema::default_config()).unwrap(),
+        )
+        .unwrap();
+
+        let store = Store::open(&path, StoreOptions::new(Arc::new(PlainTextCipher))).unwrap();
+        assert_eq!(
+            store.get_remote_watch_host_settings(),
+            RemoteWatchHostSettings::default()
+        );
+        assert!(store.get_paired_remote_hosts().unwrap().is_empty());
+
+        let updated = RemoteWatchHostSettings {
+            enabled: true,
+            port: 9001,
+            label: "  devbox  ".to_string(),
+            exposure_mode: RemoteExposureMode::BrowseAll,
+            root_directories: vec![" /srv/git ".to_string(), "/srv/git".to_string()],
+            max_depth: 5,
+        };
+        let saved = store.set_remote_watch_host_settings(&updated).unwrap();
+        assert_eq!(saved.label, "devbox");
+        assert_eq!(saved.root_directories, vec!["/srv/git"]);
+        assert_eq!(saved.port, 9001);
+        assert_eq!(saved.exposure_mode, RemoteExposureMode::BrowseAll);
+
+        // Reload from disk.
+        let reloaded = Store::open(&path, StoreOptions::new(Arc::new(PlainTextCipher))).unwrap();
+        assert_eq!(reloaded.get_remote_watch_host_settings(), saved);
+
+        // Resetting to defaults removes remoteWatchHost from disk.
+        reloaded
+            .set_remote_watch_host_settings(&RemoteWatchHostSettings::default())
+            .unwrap();
+        let disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(disk["settings"].get("remoteWatchHost").is_none());
+    }
+
+    #[test]
+    fn paired_remote_hosts_encrypt_credentials_on_disk_and_preserve_ciphers_when_keyring_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let cipher = Arc::new(TestCipher::new());
+        let store = Store::open(&path, StoreOptions::new(cipher.clone())).unwrap();
+
+        let host = sample_host("host-1");
+        let saved = store.upsert_paired_remote_host(&host).unwrap();
+        assert_eq!(saved, host);
+
+        // Inspect raw disk JSON: secrets MUST be encrypted, never plaintext.
+        let raw_text = fs::read_to_string(&path).unwrap();
+        assert!(!raw_text.contains("tok_secret_value"));
+        assert!(!raw_text.contains("MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSECRET"));
+        let disk: Value = serde_json::from_str(&raw_text).unwrap();
+        let disk_host = &disk[PAIRED_REMOTE_HOSTS_KEY][0];
+        assert!(disk_host.get("accessToken").is_none());
+        assert!(disk_host.get("clientKeyPkcs8B64").is_none());
+        assert!(
+            disk_host["accessTokenCipher"]
+                .as_str()
+                .unwrap()
+                .starts_with("safe:")
+        );
+        assert!(
+            disk_host["clientKeyPkcs8B64Cipher"]
+                .as_str()
+                .unwrap()
+                .starts_with("safe:")
+        );
+
+        // Reopen from disk: credentials decrypt cleanly.
+        let reopened = Store::open(&path, StoreOptions::new(cipher.clone())).unwrap();
+        assert_eq!(
+            reopened.get_paired_remote_hosts().unwrap(),
+            vec![host.clone()]
+        );
+
+        // Upserting the same host_id updates in place without duplicates.
+        let mut updated = host.clone();
+        updated.label = "Mac Studio Pro".to_string();
+        updated.pinned_repos = vec!["repo-a".to_string(), "repo-c".to_string()];
+        reopened.save_paired_remote_host(&updated).unwrap();
+        assert_eq!(
+            reopened.get_paired_remote_hosts().unwrap(),
+            vec![updated.clone()]
+        );
+
+        // Simulate locked/unavailable keyring: read returns empty secrets, updating
+        // non-secret fields preserves existing ciphers, and unlocking recovers them.
+        cipher.set_available(false);
+        let locked_hosts = reopened.get_paired_remote_hosts().unwrap();
+        assert_eq!(locked_hosts.len(), 1);
+        assert!(locked_hosts[0].access_token.is_empty());
+        assert!(locked_hosts[0].client_key_pkcs8_b64.is_empty());
+
+        let mut pinned_update = locked_hosts[0].clone();
+        pinned_update.pinned_repos.push("repo-d".to_string());
+        reopened.upsert_paired_remote_host(&pinned_update).unwrap();
+
+        // Attempting to write new plaintext secrets while keyring is unavailable fails.
+        let mut bad_update = locked_hosts[0].clone();
+        bad_update.access_token = "new_secret".to_string();
+        assert!(matches!(
+            reopened.upsert_paired_remote_host(&bad_update),
+            Err(StoreError::KeyringUnavailable)
+        ));
+
+        // Unlock keyring again: original secrets are still intact alongside new pinned_repos.
+        cipher.set_available(true);
+        let unlocked = reopened.get_paired_remote_hosts().unwrap();
+        assert_eq!(unlocked.len(), 1);
+        assert_eq!(unlocked[0].access_token, host.access_token);
+        assert_eq!(unlocked[0].client_key_pkcs8_b64, host.client_key_pkcs8_b64);
+        assert_eq!(unlocked[0].pinned_repos, vec!["repo-a", "repo-c", "repo-d"]);
+
+        // Removing works even when keyring is unavailable and cleans up the root key.
+        cipher.set_available(false);
+        reopened.remove_paired_remote_host("host-1").unwrap();
+        assert!(reopened.get_paired_remote_hosts().unwrap().is_empty());
+        let disk_after_remove: Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(disk_after_remove.get(PAIRED_REMOTE_HOSTS_KEY).is_none());
+    }
+
+    #[test]
+    fn paired_remote_hosts_migrate_legacy_plaintext_and_reject_empty_host_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let mut doc = crate::schema::default_config();
+        doc[PAIRED_REMOTE_HOSTS_KEY] = json!([
+            {
+                "hostId": "legacy-1",
+                "label": "Legacy Box",
+                "baseUrl": "https://legacy.ts.net:7420",
+                "sessionId": "s-legacy",
+                "accessToken": "plain_legacy_token",
+                "clientKeyPkcs8B64": "plain_legacy_key",
+                "sessionExpiresAt": "2026-12-01T00:00:00Z",
+                "allowsBrowse": false,
+                "pinnedRepos": ["r1"]
+            }
+        ]);
+        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        let cipher = Arc::new(TestCipher::new());
+        let store = Store::open(&path, StoreOptions::new(cipher)).unwrap();
+        let hosts = store.get_paired_remote_hosts().unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].access_token, "plain_legacy_token");
+        assert_eq!(hosts[0].client_key_pkcs8_b64, "plain_legacy_key");
+
+        // After read migration, disk has encrypted ciphers and no plaintext tokens.
+        let raw_text = fs::read_to_string(&path).unwrap();
+        assert!(!raw_text.contains("plain_legacy_token"));
+        assert!(!raw_text.contains("plain_legacy_key"));
+
+        // Empty host_id is rejected.
+        let empty = PairedRemoteHost::default();
+        assert!(matches!(
+            store.upsert_paired_remote_host(&empty),
+            Err(StoreError::Schema(_))
+        ));
     }
 }

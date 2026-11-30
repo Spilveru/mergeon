@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use gpui_kit::{Context, Task};
 use mergeon_model::workspace_tabs::{
-    CHANGES_TAB, FileOpener, FileTabDescriptor, HOME_TAB, RepositoryWorkspace, Scroll,
+    CANVAS_TAB, CHANGES_TAB, FileOpener, FileTabDescriptor, HOME_TAB, RepositoryWorkspace, Scroll,
     TabReplacement, WorkspaceSection, adjacent_file_tab, close_file_tab, is_fixed_tab,
     move_file_tab, open_preview_file_tab, pin_file_tab,
 };
@@ -388,10 +388,14 @@ impl AppModel {
         cx: &mut Context<Self>,
     ) -> String {
         let workspace = self.repository_workspace(path);
-        let ids: Vec<String> = [HOME_TAB.to_string(), CHANGES_TAB.to_string()]
-            .into_iter()
-            .chain(workspace.tabs.iter().map(|tab| tab.id.clone()))
-            .collect();
+        let ids: Vec<String> = [
+            HOME_TAB.to_string(),
+            CHANGES_TAB.to_string(),
+            CANVAS_TAB.to_string(),
+        ]
+        .into_iter()
+        .chain(workspace.tabs.iter().map(|tab| tab.id.clone()))
+        .collect();
         let count = ids.len();
         let current = ids.iter().position(|id| *id == workspace.active_tab);
 

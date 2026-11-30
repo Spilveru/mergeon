@@ -1,0 +1,3306 @@
+//! Aesthetic, read-only Live Canvas GPUI view (`CanvasView`).
+//!
+//! Works identically for local and remote repositories through
+//! `Arc<dyn ObserveSource>`. Renders a dot-grid vector canvas with smooth
+//! Bézier branch edges, viewport-culled commit cards with 3 zoom-level detail
+//! tiers, a Live Working Tree Hub with animated file satellites, a minimalist
+//! floating HUD, a bottom-left Commit / Working Files Inspector, and a
+//! strictly read-only slide-over Diff Drawer.
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, AppContext as _, BorderStyle, Bounds, BoxShadow, ContentMask, Context,
+    DispatchPhase, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point, Render,
+    ScrollWheelEvent, SharedString, StatefulInteractiveElement as _, Styled, Task, Window, canvas,
+    div, point, px, quad, relative, rems, size, transparent_black,
+};
+use mergeon_git_query::{DiffOptions, DiffPayload, FileChange};
+use mergeon_model::format::format_size;
+use mergeon_observe::{
+    DEFAULT_OBSERVE_COMMIT_LIMIT, FileDeltaKind, ObserveConnectionState, ObserveDiffTarget,
+    ObserveEvent, ObserveSnapshot, ObserveSource, ObserveSourceKind, WorkingFileEntry,
+    compute_working_tree_deltas,
+};
+use mergeon_ui::style::{MergeonStyled as _, Radius, floating_shadow, text};
+use mergeon_ui::theme::with_alpha;
+use mergeon_ui::{ActivePaletteExt as _, IconTone, Lucide, SpinnerColor, SpinnerSize};
+use mergeon_view_diff::{
+    DiffViewMode, DiffViewer, code_font_family, ignore_whitespace_tooltip, view_toggle_label,
+    whole_file_tooltip,
+};
+
+use crate::anim::CanvasAnimator;
+use crate::camera::{Camera, DEFAULT_ZOOM, ZoomTier};
+use crate::colors::resolve_color;
+use crate::layout::{
+    BranchBadge, BranchBadgeKind, CanvasOrientation, CanvasRect, CanvasScene, CommitCardNode,
+    FileSatelliteNode, split_path,
+};
+
+/// Events emitted by [`CanvasView`] to its host shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CanvasViewEvent {
+    ToggleZenMode,
+    OpenInTab(ObserveDiffTarget),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BranchHighlight {
+    label: String,
+    tip_hash: String,
+    lineage: HashSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InspectorPanel {
+    Commit(String),
+    WorkingFiles,
+}
+
+#[derive(Debug, Clone)]
+enum CommitFilesState {
+    Idle,
+    Loading,
+    Ready(Vec<FileChange>),
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+struct DiffDrawerState {
+    target: ObserveDiffTarget,
+    path: String,
+    status: String,
+    subtitle: String,
+    additions: u64,
+    deletions: u64,
+    both_sides: bool,
+    loading: bool,
+    payload: Option<DiffPayload>,
+    error: Option<String>,
+}
+
+/// Interactive, read-only Live Git Canvas view.
+pub struct CanvasView {
+    source: Arc<dyn ObserveSource>,
+    source_kind: ObserveSourceKind,
+    connection: ObserveConnectionState,
+    allow_open_in_tab: bool,
+    zen_mode: bool,
+
+    snapshot: ObserveSnapshot,
+    has_loaded_snapshot: bool,
+    load_error: Option<String>,
+    last_heartbeat_ms: Option<u64>,
+
+    orientation: CanvasOrientation,
+    scene: CanvasScene,
+    camera: Camera,
+    animator: CanvasAnimator,
+    last_frame_at: Option<Instant>,
+
+    viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
+    has_framed_initial: bool,
+    initial_frame_retries: u8,
+
+    dragging: bool,
+    drag_last_pos: Point<Pixels>,
+    drag_moved: bool,
+
+    highlighted_branch: Option<BranchHighlight>,
+    hovered_branch: Option<BranchHighlight>,
+    inspector: Option<InspectorPanel>,
+    commit_files_for: Option<String>,
+    commit_files_state: CommitFilesState,
+
+    diff_drawer: Option<DiffDrawerState>,
+    diff_viewer: Entity<DiffViewer>,
+    diff_view_mode: DiffViewMode,
+    ignore_whitespace: bool,
+    whole_file: bool,
+    diff_generation: u64,
+
+    focus_handle: FocusHandle,
+    _snapshot_task: Option<Task<()>>,
+    _commit_files_task: Option<Task<()>>,
+    _diff_task: Option<Task<()>>,
+}
+
+impl EventEmitter<CanvasViewEvent> for CanvasView {}
+
+impl Focusable for CanvasView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl CanvasView {
+    pub fn new(
+        source: Arc<dyn ObserveSource>,
+        connection: ObserveConnectionState,
+        allow_open_in_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let source_kind = source.source_kind();
+        let diff_viewer = cx.new(|cx| DiffViewer::new(window, cx));
+        let focus_handle = cx.focus_handle();
+        let orientation = CanvasOrientation::Horizontal;
+        let snapshot = ObserveSnapshot::default();
+        let scene = CanvasScene::build(&snapshot, orientation);
+
+        let mut view = Self {
+            source,
+            source_kind,
+            connection,
+            allow_open_in_tab,
+            zen_mode: false,
+            snapshot,
+            has_loaded_snapshot: false,
+            load_error: None,
+            last_heartbeat_ms: None,
+            orientation,
+            scene,
+            camera: Camera::new(),
+            animator: CanvasAnimator::new(false),
+            last_frame_at: None,
+            viewport_bounds: Rc::new(Cell::new(Bounds::default())),
+            has_framed_initial: false,
+            initial_frame_retries: 0,
+            dragging: false,
+            drag_last_pos: Point::default(),
+            drag_moved: false,
+            highlighted_branch: None,
+            hovered_branch: None,
+            inspector: None,
+            commit_files_for: None,
+            commit_files_state: CommitFilesState::Idle,
+            diff_drawer: None,
+            diff_viewer,
+            diff_view_mode: DiffViewMode::Unified,
+            ignore_whitespace: false,
+            whole_file: false,
+            diff_generation: 0,
+            focus_handle,
+            _snapshot_task: None,
+            _commit_files_task: None,
+            _diff_task: None,
+        };
+        view.refresh(cx);
+        view
+    }
+
+    pub fn apply_snapshot(&mut self, snapshot: ObserveSnapshot, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let mut changed_paths = HashSet::new();
+
+        if self.has_loaded_snapshot {
+            let deltas =
+                compute_working_tree_deltas(&self.snapshot.working_tree, &snapshot.working_tree);
+            for d in &deltas {
+                changed_paths.insert(d.path.clone());
+            }
+            self.animator.on_working_tree_deltas(&deltas, now);
+
+            if snapshot.head_hash != self.snapshot.head_hash
+                && let Some(new_head) = snapshot.head_hash.as_deref()
+            {
+                self.animator.on_head_changed(new_head, now);
+            }
+        }
+
+        self.snapshot = snapshot;
+        self.has_loaded_snapshot = true;
+        self.load_error = None;
+        self.rebuild_scene();
+
+        if !self.has_framed_initial {
+            self.try_initial_frame();
+        }
+
+        if !changed_paths.is_empty() {
+            self.maybe_refresh_open_working_diff(&changed_paths, cx);
+        }
+
+        cx.notify();
+    }
+
+    pub fn apply_event(&mut self, event: ObserveEvent, cx: &mut Context<Self>) {
+        match event {
+            ObserveEvent::Snapshot { snapshot } => self.apply_snapshot(snapshot, cx),
+            ObserveEvent::WorkingTreeUpdated {
+                working_tree,
+                deltas,
+                timestamp_ms,
+            } => {
+                let now = Instant::now();
+                let effective_deltas = if deltas.is_empty() {
+                    compute_working_tree_deltas(&self.snapshot.working_tree, &working_tree)
+                } else {
+                    deltas
+                };
+                let changed_paths: HashSet<String> =
+                    effective_deltas.iter().map(|d| d.path.clone()).collect();
+                self.animator.on_working_tree_deltas(&effective_deltas, now);
+                self.snapshot.working_tree = working_tree;
+                self.snapshot.timestamp_ms = timestamp_ms;
+                self.rebuild_scene();
+                if !changed_paths.is_empty() {
+                    self.maybe_refresh_open_working_diff(&changed_paths, cx);
+                }
+                cx.notify();
+            }
+            ObserveEvent::GraphUpdated {
+                current_branch,
+                head_hash,
+                branches,
+                commits,
+                working_tree,
+                deltas,
+                timestamp_ms,
+            } => {
+                let now = Instant::now();
+                let effective_deltas = if deltas.is_empty() {
+                    compute_working_tree_deltas(&self.snapshot.working_tree, &working_tree)
+                } else {
+                    deltas
+                };
+                let changed_paths: HashSet<String> =
+                    effective_deltas.iter().map(|d| d.path.clone()).collect();
+                if self.has_loaded_snapshot
+                    && head_hash != self.snapshot.head_hash
+                    && let Some(new_head) = head_hash.as_deref()
+                {
+                    self.animator.on_head_changed(new_head, now);
+                }
+                self.animator.on_working_tree_deltas(&effective_deltas, now);
+                self.snapshot.current_branch = current_branch;
+                self.snapshot.head_hash = head_hash;
+                self.snapshot.branches = branches;
+                self.snapshot.commits = commits;
+                self.snapshot.working_tree = working_tree;
+                self.snapshot.timestamp_ms = timestamp_ms;
+                self.has_loaded_snapshot = true;
+                self.rebuild_scene();
+                if !self.has_framed_initial {
+                    self.try_initial_frame();
+                }
+                if !changed_paths.is_empty() {
+                    self.maybe_refresh_open_working_diff(&changed_paths, cx);
+                }
+                cx.notify();
+            }
+            ObserveEvent::Heartbeat { timestamp_ms } => {
+                self.last_heartbeat_ms = Some(timestamp_ms);
+            }
+        }
+    }
+
+    pub fn set_connection_state(&mut self, state: ObserveConnectionState, cx: &mut Context<Self>) {
+        if self.connection != state {
+            self.connection = state;
+            cx.notify();
+        }
+    }
+
+    pub fn set_zen_mode(&mut self, zen: bool, cx: &mut Context<Self>) {
+        if self.zen_mode != zen {
+            self.zen_mode = zen;
+            cx.notify();
+        }
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let source = Arc::clone(&self.source);
+        let read =
+            cx.background_spawn(async move { source.snapshot(DEFAULT_OBSERVE_COMMIT_LIMIT) });
+        self._snapshot_task = Some(cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(snapshot) => this.apply_snapshot(snapshot, cx),
+                    Err(error) => {
+                        log::warn!("Live Canvas snapshot failed: {error}");
+                        this.load_error = Some(error.to_string());
+                        cx.notify();
+                    }
+                }
+                this._snapshot_task = None;
+            });
+        }));
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal state transitions
+    // -----------------------------------------------------------------------
+
+    fn rebuild_scene(&mut self) {
+        self.scene = CanvasScene::build(&self.snapshot, self.orientation);
+        if let Some(highlight) = &mut self.highlighted_branch {
+            highlight.lineage = self.scene.lineage_hashes(&highlight.tip_hash);
+        }
+        if let Some(hovered) = &mut self.hovered_branch {
+            hovered.lineage = self.scene.lineage_hashes(&hovered.tip_hash);
+        }
+    }
+
+    fn active_branch_highlight(&self) -> Option<&BranchHighlight> {
+        self.highlighted_branch
+            .as_ref()
+            .or(self.hovered_branch.as_ref())
+    }
+
+    fn set_hovered_branch(
+        &mut self,
+        hovered: bool,
+        label: String,
+        tip_hash: String,
+        cx: &mut Context<Self>,
+    ) {
+        if hovered {
+            let already = self
+                .hovered_branch
+                .as_ref()
+                .is_some_and(|h| h.label == label && h.tip_hash == tip_hash);
+            if !already {
+                let lineage = self.scene.lineage_hashes(&tip_hash);
+                self.hovered_branch = Some(BranchHighlight {
+                    label,
+                    tip_hash,
+                    lineage,
+                });
+                cx.notify();
+            }
+        } else if self
+            .hovered_branch
+            .as_ref()
+            .is_some_and(|h| h.label == label && h.tip_hash == tip_hash)
+        {
+            self.hovered_branch = None;
+            cx.notify();
+        }
+    }
+
+    fn viewport_size(&self) -> (f32, f32) {
+        let b = self.viewport_bounds.get();
+        (f32::from(b.size.width), f32::from(b.size.height))
+    }
+
+    fn hero_world_focus(&self) -> (f32, f32) {
+        let head = self.scene.head_pos;
+        match self.orientation {
+            CanvasOrientation::Horizontal => {
+                if self.scene.working_hub.is_clean() {
+                    (head.0 + 40.0, head.1 + 48.0)
+                } else {
+                    (head.0 + 130.0, head.1 + 36.0)
+                }
+            }
+            CanvasOrientation::Vertical => (head.0 + 120.0, head.1 + 60.0),
+        }
+    }
+
+    fn try_initial_frame(&mut self) {
+        let (vw, vh) = self.viewport_size();
+        if vw > 1.0 && vh > 1.0 {
+            self.camera
+                .jump_to_center_world(self.hero_world_focus(), (vw, vh), DEFAULT_ZOOM);
+            self.has_framed_initial = true;
+        }
+    }
+
+    fn center_on_head(&mut self, cx: &mut Context<Self>) {
+        let (vw, vh) = self.viewport_size();
+        let viewport = if vw > 1.0 && vh > 1.0 {
+            (vw, vh)
+        } else {
+            (1200.0, 760.0)
+        };
+        let target = self.hero_world_focus();
+        if self.animator.reduced_motion {
+            self.camera
+                .jump_to_center_world(target, viewport, DEFAULT_ZOOM);
+        } else {
+            self.camera
+                .animate_to_center_world(target, viewport, DEFAULT_ZOOM);
+        }
+        cx.notify();
+    }
+
+    fn zoom_step(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let (vw, vh) = self.viewport_size();
+        let center = if vw > 1.0 && vh > 1.0 {
+            (vw * 0.5, vh * 0.5)
+        } else {
+            (600.0, 380.0)
+        };
+        self.camera.zoom_at(center, factor);
+        if self.animator.reduced_motion {
+            self.camera.snap_to_target();
+        }
+        cx.notify();
+    }
+
+    fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        let (vw, vh) = self.viewport_size();
+        let center = if vw > 1.0 && vh > 1.0 {
+            (vw * 0.5, vh * 0.5)
+        } else {
+            (600.0, 380.0)
+        };
+        let factor = DEFAULT_ZOOM / self.camera.target_zoom.max(0.01);
+        self.camera.zoom_at(center, factor);
+        if self.animator.reduced_motion {
+            self.camera.snap_to_target();
+        }
+        cx.notify();
+    }
+
+    fn toggle_orientation(&mut self, cx: &mut Context<Self>) {
+        self.orientation = self.orientation.toggle();
+        self.rebuild_scene();
+        self.center_on_head(cx);
+    }
+
+    fn toggle_reduced_motion(&mut self, cx: &mut Context<Self>) {
+        let next = !self.animator.reduced_motion;
+        self.animator.set_reduced_motion(next);
+        if next {
+            self.camera.snap_to_target();
+        }
+        cx.notify();
+    }
+
+    fn toggle_branch_highlight(&mut self, label: String, tip_hash: String, cx: &mut Context<Self>) {
+        let already = self
+            .highlighted_branch
+            .as_ref()
+            .is_some_and(|h| h.label == label && h.tip_hash == tip_hash);
+        if already {
+            self.highlighted_branch = None;
+        } else {
+            let lineage = self.scene.lineage_hashes(&tip_hash);
+            self.highlighted_branch = Some(BranchHighlight {
+                label,
+                tip_hash,
+                lineage,
+            });
+        }
+        cx.notify();
+    }
+
+    fn select_commit(&mut self, full_hash: String, cx: &mut Context<Self>) {
+        self.inspector = Some(InspectorPanel::Commit(full_hash.clone()));
+        if self.commit_files_for.as_deref() == Some(full_hash.as_str())
+            && matches!(
+                self.commit_files_state,
+                CommitFilesState::Ready(_) | CommitFilesState::Loading
+            )
+        {
+            cx.notify();
+            return;
+        }
+
+        self.commit_files_for = Some(full_hash.clone());
+        self.commit_files_state = CommitFilesState::Loading;
+
+        let source = Arc::clone(&self.source);
+        let requested_hash = full_hash.clone();
+        let read = cx.background_spawn(async move { source.commit_files(&requested_hash) });
+        self._commit_files_task = Some(cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.commit_files_for.as_deref() != Some(full_hash.as_str()) {
+                    return;
+                }
+                this.commit_files_state = match result {
+                    Ok(files) => CommitFilesState::Ready(files),
+                    Err(error) => CommitFilesState::Error(error.to_string()),
+                };
+                this._commit_files_task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn open_working_files_inspector(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.inspector, Some(InspectorPanel::WorkingFiles)) {
+            self.inspector = None;
+        } else {
+            self.inspector = Some(InspectorPanel::WorkingFiles);
+        }
+        cx.notify();
+    }
+
+    fn open_working_file_diff(
+        &mut self,
+        entry: &WorkingFileEntry,
+        staged: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let target = ObserveDiffTarget::WorkingTree {
+            path: entry.path.clone(),
+            staged,
+            untracked: entry.untracked,
+        };
+        let (additions, deletions) = if entry.staged && entry.unstaged {
+            if staged {
+                (entry.staged_additions, entry.staged_deletions)
+            } else {
+                (entry.unstaged_additions, entry.unstaged_deletions)
+            }
+        } else {
+            (entry.additions, entry.deletions)
+        };
+        let subtitle = if entry.untracked {
+            "Working Tree · Untracked".to_string()
+        } else if staged {
+            "Working Tree · Staged".to_string()
+        } else {
+            "Working Tree · Unstaged".to_string()
+        };
+        self.open_diff_drawer(
+            DiffDrawerState {
+                target,
+                path: entry.path.clone(),
+                status: entry.status.clone(),
+                subtitle,
+                additions,
+                deletions,
+                both_sides: entry.staged && entry.unstaged,
+                loading: true,
+                payload: None,
+                error: None,
+            },
+            cx,
+        );
+    }
+
+    fn open_commit_file_diff(
+        &mut self,
+        commit_hash: &str,
+        short_hash: &str,
+        file: &FileChange,
+        cx: &mut Context<Self>,
+    ) {
+        let target = ObserveDiffTarget::CommitFile {
+            commit_hash: commit_hash.to_string(),
+            path: file.path.clone(),
+        };
+        self.open_diff_drawer(
+            DiffDrawerState {
+                target,
+                path: file.path.clone(),
+                status: file.status.clone(),
+                subtitle: format!("Commit {short_hash}"),
+                additions: file.additions,
+                deletions: file.deletions,
+                both_sides: false,
+                loading: true,
+                payload: None,
+                error: None,
+            },
+            cx,
+        );
+    }
+
+    fn open_diff_drawer(&mut self, drawer: DiffDrawerState, cx: &mut Context<Self>) {
+        self.diff_drawer = Some(drawer);
+        self.reload_diff_drawer(cx);
+    }
+
+    fn reload_diff_drawer(&mut self, cx: &mut Context<Self>) {
+        let Some(drawer) = self.diff_drawer.as_mut() else {
+            return;
+        };
+        drawer.loading = true;
+        drawer.error = None;
+        let target = drawer.target.clone();
+        let path = drawer.path.clone();
+        let options = DiffOptions {
+            ignore_whitespace: self.ignore_whitespace,
+            whole_file: self.whole_file,
+        };
+        self.diff_generation = self.diff_generation.wrapping_add(1);
+        let generation = self.diff_generation;
+
+        let source = Arc::clone(&self.source);
+        let read = cx.background_spawn(async move { source.file_diff(&target, &options) });
+        self._diff_task = Some(cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.diff_generation != generation {
+                    return;
+                }
+                let Some(drawer) = this.diff_drawer.as_mut() else {
+                    return;
+                };
+                drawer.loading = false;
+                match result {
+                    Ok(payload) => {
+                        let diff_text: SharedString = payload.diff.clone().into();
+                        let file_path: SharedString = path.clone().into();
+                        let mode = this.diff_view_mode;
+                        this.diff_viewer.update(cx, |viewer, cx| {
+                            viewer.set_hunk_action(None, cx);
+                            viewer.set_hunk_buttons(false, cx);
+                            viewer.set_view_mode(mode, cx);
+                            viewer.set_diff(diff_text, file_path, cx);
+                        });
+                        drawer.payload = Some(payload);
+                        drawer.error = None;
+                    }
+                    Err(error) => {
+                        drawer.payload = None;
+                        drawer.error = Some(error.to_string());
+                    }
+                }
+                this._diff_task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn maybe_refresh_open_working_diff(
+        &mut self,
+        changed_paths: &HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let should_reload = self.diff_drawer.as_ref().and_then(|drawer| {
+            if let ObserveDiffTarget::WorkingTree { path, staged, .. } = &drawer.target
+                && changed_paths.contains(path)
+            {
+                return Some((path.clone(), *staged));
+            }
+            None
+        });
+        if let Some((path, staged)) = should_reload {
+            if let Some(entry) = self
+                .snapshot
+                .working_tree
+                .files
+                .iter()
+                .find(|f| f.path == path)
+                .cloned()
+            {
+                let effective_staged = if entry.staged && entry.unstaged {
+                    staged
+                } else {
+                    entry.staged && !entry.unstaged
+                };
+                self.open_working_file_diff(&entry, effective_staged, cx);
+            } else {
+                // File became clean; keep drawer open with empty diff payload.
+                if let Some(drawer) = self.diff_drawer.as_mut() {
+                    drawer.additions = 0;
+                    drawer.deletions = 0;
+                    drawer.both_sides = false;
+                    drawer.payload = Some(DiffPayload::default());
+                    drawer.loading = false;
+                }
+                self.diff_viewer.update(cx, |viewer, cx| {
+                    viewer.set_diff("", path, cx);
+                });
+            }
+        }
+    }
+
+    fn switch_drawer_working_side(&mut self, staged: bool, cx: &mut Context<Self>) {
+        let path = self.diff_drawer.as_ref().and_then(|d| match &d.target {
+            ObserveDiffTarget::WorkingTree { path, .. } => Some(path.clone()),
+            _ => None,
+        });
+        if let Some(path) = path
+            && let Some(entry) = self
+                .snapshot
+                .working_tree
+                .files
+                .iter()
+                .find(|f| f.path == path)
+                .cloned()
+        {
+            self.open_working_file_diff(&entry, staged, cx);
+        }
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.control
+            || event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.alt
+        {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "0" => {
+                cx.stop_propagation();
+                self.center_on_head(cx);
+            }
+            "+" | "=" => {
+                cx.stop_propagation();
+                self.zoom_step(1.2, cx);
+            }
+            "-" | "_" => {
+                cx.stop_propagation();
+                self.zoom_step(1.0 / 1.2, cx);
+            }
+            "z" => {
+                cx.stop_propagation();
+                cx.emit(CanvasViewEvent::ToggleZenMode);
+            }
+            "h" => {
+                cx.stop_propagation();
+                self.toggle_orientation(cx);
+            }
+            "escape" => {
+                if self.diff_drawer.is_some() {
+                    cx.stop_propagation();
+                    self.diff_drawer = None;
+                    cx.notify();
+                } else if self.inspector.is_some() {
+                    cx.stop_propagation();
+                    self.inspector = None;
+                    cx.notify();
+                } else if self.highlighted_branch.is_some() {
+                    cx.stop_propagation();
+                    self.highlighted_branch = None;
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_commit_dimmed(&self, full_hash: &str) -> bool {
+        self.active_branch_highlight()
+            .is_some_and(|h| !h.lineage.contains(full_hash))
+    }
+
+    // -----------------------------------------------------------------------
+    // Vector Canvas Painting (dot grid, Bézier edges, wires, dots, ripples)
+    // -----------------------------------------------------------------------
+
+    fn render_vector_canvas(&self, now: Instant, cx: &mut Context<Self>) -> AnyElement {
+        let palette = *cx.palette();
+        let camera = self.camera;
+        let scene = self.scene.clone();
+        let viewport_cell = Rc::clone(&self.viewport_bounds);
+        let highlighted = self.active_branch_highlight().cloned();
+        let wire_phase = self.animator.wire_flow_phase(now);
+        let dragging = self.dragging;
+        let view_entity = cx.entity().clone();
+
+        // Pre-resolve colors and animation states for the paint closure.
+        let edge_colors: Vec<Hsla> = scene
+            .edges
+            .iter()
+            .map(|e| resolve_color(&e.color_spec, cx))
+            .collect();
+        let commit_colors: Vec<(Hsla, Option<f32>)> = scene
+            .commits
+            .iter()
+            .map(|c| {
+                (
+                    resolve_color(&c.color_spec, cx),
+                    self.animator.crystallize_progress(&c.full_hash, now),
+                )
+            })
+            .collect();
+        let sat_glows: Vec<Option<(FileDeltaKind, f32)>> = scene
+            .working_hub
+            .satellites
+            .iter()
+            .map(|sat| self.animator.file_glow(&sat.path, now))
+            .collect();
+
+        canvas(
+            move |bounds, _, _| {
+                viewport_cell.set(bounds);
+                bounds
+            },
+            move |bounds, _, window, _| {
+                // Global mouse drag tracking while panning so dragging stays smooth
+                // even if cursor passes quickly over cards or window edges.
+                if dragging {
+                    let entity_move = view_entity.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        entity_move.update(cx, |this, cx| {
+                            if !this.dragging {
+                                return;
+                            }
+                            let dx = f32::from(event.position.x - this.drag_last_pos.x);
+                            let dy = f32::from(event.position.y - this.drag_last_pos.y);
+                            if dx.abs() > 0.5 || dy.abs() > 0.5 {
+                                this.drag_moved = true;
+                                this.drag_last_pos = event.position;
+                                this.camera.pan_by(dx, dy);
+                                cx.notify();
+                            }
+                        });
+                    });
+
+                    let entity_up = view_entity.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                            return;
+                        }
+                        entity_up.update(cx, |this, cx| {
+                            if this.dragging {
+                                let was_click = !this.drag_moved;
+                                this.dragging = false;
+                                this.drag_moved = false;
+                                if was_click && this.highlighted_branch.is_some() {
+                                    this.highlighted_branch = None;
+                                }
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    let vw = f32::from(bounds.size.width);
+                    let vh = f32::from(bounds.size.height);
+                    if vw <= 1.0 || vh <= 1.0 {
+                        return;
+                    }
+
+                    let to_screen = |world: (f32, f32)| -> Point<Pixels> {
+                        let (sx, sy) = camera.world_to_screen(world);
+                        point(bounds.origin.x + px(sx), bounds.origin.y + px(sy))
+                    };
+                    let world_viewport = camera.visible_world_rect((vw, vh)).expanded(160.0);
+
+                    // 1. Architectural Dot Grid
+                    let mut grid_step = 28.0 * camera.zoom;
+                    while grid_step < 18.0 {
+                        grid_step *= 2.0;
+                    }
+                    let offset_x = camera.pan_x.rem_euclid(grid_step);
+                    let offset_y = camera.pan_y.rem_euclid(grid_step);
+                    let dot_color = with_alpha(palette.border_control, 0.22);
+                    let dot_size = if camera.zoom >= 1.1 { 2.0 } else { 1.5 };
+                    let mut y = offset_y;
+                    while y < vh {
+                        let mut x = offset_x;
+                        while x < vw {
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
+                                    size(px(dot_size), px(dot_size)),
+                                ),
+                                px(dot_size * 0.5),
+                                dot_color,
+                                px(0.0),
+                                transparent_black(),
+                                BorderStyle::Solid,
+                            ));
+                            x += grid_step;
+                        }
+                        y += grid_step;
+                    }
+
+                    // 2. Smooth Cubic Bézier Branch Edges (viewport-culled)
+                    let base_stroke = (2.2 * camera.zoom).clamp(1.25, 3.6);
+                    for (idx, edge) in scene.edges.iter().enumerate() {
+                        if !edge.bounds().intersects(&world_viewport) {
+                            continue;
+                        }
+                        let in_focus = highlighted.as_ref().is_none_or(|h| {
+                            h.lineage.contains(&edge.from_hash) && h.lineage.contains(&edge.to_hash)
+                        });
+                        let alpha = if in_focus { 0.92 } else { 0.14 };
+                        let color = with_alpha(edge_colors[idx], alpha);
+
+                        let p_from = to_screen(edge.from);
+                        let p_to = to_screen(edge.to);
+                        let p_c1 = to_screen(edge.ctrl1);
+                        let p_c2 = to_screen(edge.ctrl2);
+
+                        // Subtle ambient glow under active/HEAD lane edges
+                        if in_focus && (edge.lane == 0 || highlighted.is_some()) {
+                            let mut glow = PathBuilder::stroke(px(base_stroke * 2.6));
+                            glow.move_to(p_from);
+                            glow.cubic_bezier_to(p_to, p_c1, p_c2);
+                            if let Ok(path) = glow.build() {
+                                window.paint_path(path, with_alpha(edge_colors[idx], 0.14));
+                            }
+                        }
+
+                        let mut stroke = PathBuilder::stroke(px(base_stroke));
+                        stroke.move_to(p_from);
+                        stroke.cubic_bezier_to(p_to, p_c1, p_c2);
+                        if let Ok(path) = stroke.build() {
+                            window.paint_path(path, color);
+                        }
+                    }
+
+                    // 3. Animated Dashed Live Wire: HEAD -> Working Tree Hub
+                    let (wire_start_w, wire_end_w) = scene.working_hub.wire_from_head;
+                    let wire_start = to_screen(wire_start_w);
+                    let wire_end = to_screen(wire_end_w);
+                    let hub_dirty = !scene.working_hub.is_clean();
+                    let wire_base_color: Hsla = if hub_dirty {
+                        palette.primary.into()
+                    } else {
+                        with_alpha(palette.muted_foreground, 0.55)
+                    };
+
+                    if hub_dirty {
+                        let mut wire_glow =
+                            PathBuilder::stroke(px((5.5 * camera.zoom).clamp(3.0, 8.0)));
+                        wire_glow.move_to(wire_start);
+                        wire_glow.line_to(wire_end);
+                        if let Ok(path) = wire_glow.build() {
+                            window.paint_path(path, with_alpha(palette.primary, 0.14));
+                        }
+                    }
+
+                    let dash = (6.0 * camera.zoom).clamp(3.0, 10.0);
+                    let gap = (5.0 * camera.zoom).clamp(2.5, 8.0);
+                    let mut wire = PathBuilder::stroke(px((2.0 * camera.zoom).clamp(1.2, 3.0)))
+                        .dash_array(&[px(dash), px(gap)]);
+                    wire.move_to(wire_start);
+                    wire.line_to(wire_end);
+                    if let Ok(path) = wire.build() {
+                        window.paint_path(path, wire_base_color);
+                    }
+
+                    // Active flow energy beads gliding from HEAD toward Working Tree Hub
+                    if let Some(phase) = wire_phase {
+                        for k in 0..3 {
+                            let t = (phase + k as f32 / 3.0).fract();
+                            let bx = wire_start.x + (wire_end.x - wire_start.x) * t;
+                            let by = wire_start.y + (wire_end.y - wire_start.y) * t;
+                            let bead_r = (3.5 * camera.zoom).clamp(2.0, 5.5);
+                            let halo_r = bead_r * 2.4;
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(bx - px(halo_r), by - px(halo_r)),
+                                    size(px(halo_r * 2.0), px(halo_r * 2.0)),
+                                ),
+                                px(halo_r),
+                                with_alpha(palette.primary, 0.25),
+                                px(0.0),
+                                transparent_black(),
+                                BorderStyle::Solid,
+                            ));
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(bx - px(bead_r), by - px(bead_r)),
+                                    size(px(bead_r * 2.0), px(bead_r * 2.0)),
+                                ),
+                                px(bead_r),
+                                palette.primary,
+                                px(0.0),
+                                transparent_black(),
+                                BorderStyle::Solid,
+                            ));
+                        }
+                    }
+
+                    // 4. Hub -> File Satellite delicate curved connectors & glow halos
+                    let hub_out_w = (
+                        scene.working_hub.hub_rect.right(),
+                        scene.working_hub.hub_rect.center().1,
+                    );
+                    let hub_out = to_screen(hub_out_w);
+                    for (idx, sat) in scene.working_hub.satellites.iter().enumerate() {
+                        if !sat.rect.expanded(80.0).intersects(&world_viewport) {
+                            continue;
+                        }
+                        let anchor = to_screen(sat.anchor);
+                        let dx = (f32::from(anchor.x - hub_out.x)).abs().max(24.0);
+                        let c1 = point(hub_out.x + px(dx * 0.48), hub_out.y);
+                        let c2 = point(anchor.x - px(dx * 0.42), anchor.y);
+
+                        let (conn_color, conn_width) = match sat_glows[idx] {
+                            Some((kind, intensity)) => {
+                                let glow_col = delta_kind_color(kind, &palette);
+                                (
+                                    with_alpha(glow_col, 0.35 + 0.55 * intensity),
+                                    (1.5 + 1.4 * intensity) * camera.zoom,
+                                )
+                            }
+                            None => (
+                                with_alpha(palette.border_control, 0.42),
+                                (1.25 * camera.zoom).clamp(0.9, 2.0),
+                            ),
+                        };
+
+                        let mut path = PathBuilder::stroke(px(conn_width.clamp(1.0, 3.2)));
+                        path.move_to(hub_out);
+                        path.cubic_bezier_to(anchor, c1, c2);
+                        if let Ok(built) = path.build() {
+                            window.paint_path(built, conn_color);
+                        }
+
+                        // Soft glowing aura behind recently modified satellite cards
+                        if let Some((kind, intensity)) = sat_glows[idx] {
+                            let glow_col = delta_kind_color(kind, &palette);
+                            let tl = to_screen((sat.rect.x, sat.rect.y));
+                            let pad = (6.0 + 8.0 * intensity) * camera.zoom;
+                            let sw = sat.rect.width * camera.zoom;
+                            let sh = sat.rect.height * camera.zoom;
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(tl.x - px(pad), tl.y - px(pad)),
+                                    size(px(sw + pad * 2.0), px(sh + pad * 2.0)),
+                                ),
+                                px((10.0 * camera.zoom).clamp(4.0, 14.0)),
+                                with_alpha(glow_col, 0.16 * intensity),
+                                px(1.5),
+                                with_alpha(glow_col, 0.42 * intensity),
+                                BorderStyle::Solid,
+                            ));
+                        }
+                    }
+
+                    // 5. Commit Nodes (dots, merge rings, HEAD aura, crystallize ripple, stems)
+                    let dot_r = (5.5 * camera.zoom).clamp(3.2, 8.5);
+                    for (idx, commit) in scene.commits.iter().enumerate() {
+                        let dot_box = CanvasRect::new(
+                            commit.node_pos.0 - 48.0,
+                            commit.node_pos.1 - 48.0,
+                            96.0,
+                            96.0,
+                        );
+                        if !dot_box.intersects(&world_viewport) {
+                            continue;
+                        }
+                        let in_focus = highlighted
+                            .as_ref()
+                            .is_none_or(|h| h.lineage.contains(&commit.full_hash));
+                        let alpha = if in_focus { 1.0 } else { 0.18 };
+                        let (base_color, crystallize) = commit_colors[idx];
+                        let dot_color = with_alpha(base_color, alpha);
+                        let center = to_screen(commit.node_pos);
+
+                        // Subtle connector stem from graph dot to card
+                        let stem_end = match scene.orientation {
+                            CanvasOrientation::Horizontal => {
+                                to_screen((commit.node_pos.0, commit.card_rect.y))
+                            }
+                            CanvasOrientation::Vertical => {
+                                to_screen((commit.card_rect.x, commit.node_pos.1))
+                            }
+                        };
+                        let mut stem = PathBuilder::stroke(px((1.2 * camera.zoom).clamp(0.8, 1.8)));
+                        stem.move_to(center);
+                        stem.line_to(stem_end);
+                        if let Ok(path) = stem.build() {
+                            window.paint_path(path, with_alpha(base_color, 0.32 * alpha));
+                        }
+
+                        // HEAD ambient aura + outer ring
+                        if commit.is_head {
+                            let aura_r = dot_r * 3.0;
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(center.x - px(aura_r), center.y - px(aura_r)),
+                                    size(px(aura_r * 2.0), px(aura_r * 2.0)),
+                                ),
+                                px(aura_r),
+                                with_alpha(palette.primary, 0.14 * alpha),
+                                px(0.0),
+                                transparent_black(),
+                                BorderStyle::Solid,
+                            ));
+                            let ring_r = dot_r * 1.85;
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(center.x - px(ring_r), center.y - px(ring_r)),
+                                    size(px(ring_r * 2.0), px(ring_r * 2.0)),
+                                ),
+                                px(ring_r),
+                                transparent_black(),
+                                px((1.8 * camera.zoom).clamp(1.2, 2.5)),
+                                with_alpha(palette.primary, 0.92 * alpha),
+                                BorderStyle::Solid,
+                            ));
+                        }
+
+                        // Commit crystallization ripple ring when HEAD advances!
+                        if let Some(p) = crystallize {
+                            let eased = 1.0 - (1.0 - p).powi(3);
+                            let ripple_r = (dot_r + 36.0 * eased * camera.zoom).max(dot_r);
+                            let ripple_alpha = (1.0 - p).powf(1.3).clamp(0.0, 1.0) * 0.85;
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(center.x - px(ripple_r), center.y - px(ripple_r)),
+                                    size(px(ripple_r * 2.0), px(ripple_r * 2.0)),
+                                ),
+                                px(ripple_r),
+                                with_alpha(palette.primary, ripple_alpha * 0.12),
+                                px((2.4 * camera.zoom).clamp(1.2, 3.2)),
+                                with_alpha(palette.primary, ripple_alpha),
+                                BorderStyle::Solid,
+                            ));
+                        }
+
+                        // Knockout halo so branch edges terminate crisply at the dot
+                        let halo_r = dot_r + 2.0;
+                        window.paint_quad(quad(
+                            Bounds::new(
+                                point(center.x - px(halo_r), center.y - px(halo_r)),
+                                size(px(halo_r * 2.0), px(halo_r * 2.0)),
+                            ),
+                            px(halo_r),
+                            palette.background,
+                            px(0.0),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        ));
+
+                        // Commit dot (solid) or merge ring (hollow)
+                        if commit.is_merge {
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(center.x - px(dot_r), center.y - px(dot_r)),
+                                    size(px(dot_r * 2.0), px(dot_r * 2.0)),
+                                ),
+                                px(dot_r),
+                                palette.background,
+                                px((2.2 * camera.zoom).clamp(1.5, 3.0)),
+                                dot_color,
+                                BorderStyle::Solid,
+                            ));
+                        } else {
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(center.x - px(dot_r), center.y - px(dot_r)),
+                                    size(px(dot_r * 2.0), px(dot_r * 2.0)),
+                                ),
+                                px(dot_r),
+                                dot_color,
+                                px(0.0),
+                                transparent_black(),
+                                BorderStyle::Solid,
+                            ));
+                        }
+                    }
+                });
+            },
+        )
+        .size_full()
+        .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // World-Space Interactive Cards (Commit Cards, Working Hub, Satellites)
+    // -----------------------------------------------------------------------
+
+    fn render_world_cards(&self, now: Instant, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let (vw, vh) = self.viewport_size();
+        let viewport = if vw > 1.0 && vh > 1.0 {
+            self.camera.visible_world_rect((vw, vh)).expanded(160.0)
+        } else {
+            CanvasRect::new(-2000.0, -1000.0, 4000.0, 2000.0)
+        };
+        let tier = self.camera.zoom_tier();
+
+        let mut elements: Vec<AnyElement> = Vec::new();
+
+        // Viewport-culled Commit Cards
+        for commit in self.scene.visible_commits(viewport) {
+            elements.push(self.render_commit_card(commit, tier, cx));
+        }
+
+        // Live Working Tree Hub
+        if self
+            .scene
+            .working_hub
+            .hub_rect
+            .expanded(120.0)
+            .intersects(&viewport)
+        {
+            elements.push(self.render_working_hub_card(now, cx));
+        }
+
+        // Animated File Satellites + Floating Delta Pills
+        for sat in &self.scene.working_hub.satellites {
+            if !sat.rect.expanded(80.0).intersects(&viewport) {
+                continue;
+            }
+            elements.push(self.render_satellite_card(sat, now, cx));
+            for floater in self.animator.floating_deltas_for(&sat.path, now) {
+                elements.push(self.render_floating_delta(sat, floater, now, cx));
+            }
+        }
+
+        // Overflow pill (+N more files)
+        if self.scene.working_hub.overflow_count > 0
+            && let Some(rect) = self.scene.working_hub.overflow_rect
+            && rect.expanded(80.0).intersects(&viewport)
+        {
+            elements.push(self.render_overflow_card(
+                rect,
+                self.scene.working_hub.overflow_count,
+                cx,
+            ));
+        }
+
+        elements
+    }
+
+    fn render_commit_card(
+        &self,
+        commit: &CommitCardNode,
+        tier: ZoomTier,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = *cx.palette();
+        let mono = code_font_family(cx);
+        let accent = if commit.is_head {
+            Hsla::from(palette.primary)
+        } else {
+            resolve_color(&commit.color_spec, cx)
+        };
+        let dimmed = self.is_commit_dimmed(&commit.full_hash);
+        let selected = matches!(
+            &self.inspector,
+            Some(InspectorPanel::Commit(hash)) if hash == &commit.full_hash
+        );
+
+        let full_hash_click = commit.full_hash.clone();
+        let (sx, sy) = self
+            .camera
+            .world_to_screen((commit.card_rect.x, commit.card_rect.y));
+        let card_w = (commit.card_rect.width * self.camera.zoom).max(120.0);
+
+        match tier {
+            ZoomTier::Overview => {
+                // Compact glowing title + branch pills anchored near node_pos
+                let (nx, ny) = self.camera.world_to_screen(commit.node_pos);
+                let pill_x = match self.orientation {
+                    CanvasOrientation::Horizontal => nx - 64.0,
+                    CanvasOrientation::Vertical => nx + 14.0,
+                };
+                let pill_y = match self.orientation {
+                    CanvasOrientation::Horizontal => ny + 12.0,
+                    CanvasOrientation::Vertical => ny - 13.0,
+                };
+                let primary_badge = commit.refs.first().cloned();
+                div()
+                    .id(SharedString::from(format!(
+                        "canvas-commit-ov-{}",
+                        commit.full_hash
+                    )))
+                    .absolute()
+                    .left(px(pill_x))
+                    .top(px(pill_y))
+                    .max_w(px(148.0))
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .rounded(Radius::Md.px(cx))
+                    .bg(if selected {
+                        palette.primary_soft.into()
+                    } else {
+                        with_alpha(palette.card, 0.94)
+                    })
+                    .border_1()
+                    .border_color(if selected || commit.is_head {
+                        accent
+                    } else {
+                        palette.border_base.into()
+                    })
+                    .when(dimmed, |el| el.opacity(0.24))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select_commit(full_hash_click.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(accent),
+                    )
+                    .when_some(primary_badge, |el, badge| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if badge.is_head {
+                                    palette.primary_text
+                                } else {
+                                    palette.text_2
+                                })
+                                .child(badge.label),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(text::MICRO)
+                            .text_color(palette.text_1)
+                            .child(commit.title.clone()),
+                    )
+                    .into_any_element()
+            }
+            ZoomTier::Standard | ZoomTier::Detail => {
+                let is_detail = tier == ZoomTier::Detail;
+                let border_color = if selected {
+                    Hsla::from(palette.primary)
+                } else if commit.is_head {
+                    with_alpha(palette.primary, 0.65)
+                } else {
+                    palette.border_base.into()
+                };
+                let bg_color: Hsla = if selected {
+                    palette.bg_raised.into()
+                } else {
+                    palette.card.into()
+                };
+
+                let badges: Vec<AnyElement> = commit
+                    .refs
+                    .iter()
+                    .take(3)
+                    .map(|b| self.render_branch_pill(b, &commit.full_hash, cx))
+                    .collect();
+                let extra_refs = commit.refs.len().saturating_sub(3);
+
+                let body_text = if is_detail && !commit.description.is_empty() {
+                    let lines: Vec<&str> = commit.description.lines().take(6).collect();
+                    let mut text = lines.join("\n");
+                    if commit.description.lines().count() > 6 {
+                        text.push('…');
+                    }
+                    text
+                } else {
+                    commit.description_preview.clone()
+                };
+
+                div()
+                    .id(SharedString::from(format!(
+                        "canvas-commit-{}",
+                        commit.full_hash
+                    )))
+                    .absolute()
+                    .left(px(sx))
+                    .top(px(sy))
+                    .w(px(card_w))
+                    .min_h(px((commit.card_rect.height * self.camera.zoom).max(76.0)))
+                    .rounded(Radius::Xl.px(cx))
+                    .bg(bg_color)
+                    .border_1()
+                    .border_color(border_color)
+                    .when(selected || commit.is_head, |el| {
+                        el.shadow(vec![
+                            BoxShadow::new(
+                                px(0.0),
+                                px(4.0),
+                                with_alpha(accent, if selected { 0.24 } else { 0.12 }),
+                            )
+                            .blur_radius(px(14.0)),
+                        ])
+                    })
+                    .when(!selected && !commit.is_head, |el| {
+                        el.shadow(vec![
+                            BoxShadow::new(px(0.0), px(2.0), palette.shadow_raised.into())
+                                .blur_radius(px(6.0)),
+                        ])
+                    })
+                    .when(dimmed, |el| el.opacity(0.26))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .flex()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select_commit(full_hash_click.clone(), cx);
+                    }))
+                    // Colored left accent spine
+                    .child(div().w(px(3.5)).flex_shrink_0().bg(accent))
+                    // Card content
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .gap(px(4.0))
+                            // Top metadata row: refs + short SHA
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(4.0))
+                                            .min_w_0()
+                                            .children(badges)
+                                            .when(extra_refs > 0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(text::MICRO)
+                                                        .text_color(palette.text_3)
+                                                        .child(format!("+{extra_refs}")),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(mono.clone())
+                                            .text_size(text::MICRO)
+                                            .text_color(if commit.is_head {
+                                                palette.primary_text
+                                            } else {
+                                                palette.text_3
+                                            })
+                                            .child(commit.hash.clone()),
+                                    ),
+                            )
+                            // Commit Subject (Title)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(if is_detail { text::BODY } else { text::UI })
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_1)
+                                    .child(commit.title.clone()),
+                            )
+                            // Commit Description Preview / Detail body
+                            .when(!body_text.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_size(text::CAPTION)
+                                        .line_height(relative(1.35))
+                                        .text_color(palette.text_2)
+                                        .child(body_text),
+                                )
+                            })
+                            // Footer: Author + Relative Date
+                            .child(
+                                div()
+                                    .mt_auto()
+                                    .pt(px(2.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .text_size(text::MICRO)
+                                    .text_color(palette.text_3)
+                                    .child(div().min_w_0().truncate().child(commit.author.clone()))
+                                    .child(
+                                        div().flex_shrink_0().child(commit.relative_date.clone()),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_branch_pill(
+        &self,
+        badge: &BranchBadge,
+        tip_hash: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = *cx.palette();
+        let active_filter = self
+            .highlighted_branch
+            .as_ref()
+            .is_some_and(|h| h.label == badge.label && h.tip_hash == tip_hash);
+        let (bg, fg, border): (Hsla, Hsla, Hsla) =
+            if badge.is_head || badge.kind == BranchBadgeKind::Head {
+                (
+                    palette.primary_soft.into(),
+                    palette.primary_soft_foreground.into(),
+                    palette.primary_soft_border.into(),
+                )
+            } else {
+                match badge.kind {
+                    BranchBadgeKind::Tag => (
+                        palette.warning_soft.into(),
+                        palette.warning_soft_foreground.into(),
+                        with_alpha(palette.warning, 0.45),
+                    ),
+                    BranchBadgeKind::RemoteBranch => (
+                        palette.info_soft.into(),
+                        palette.info_foreground.into(),
+                        with_alpha(palette.info, 0.35),
+                    ),
+                    BranchBadgeKind::LocalBranch | BranchBadgeKind::Head => {
+                        let c = resolve_color(&badge.color_spec, cx);
+                        (
+                            with_alpha(c, 0.14),
+                            palette.text_1.into(),
+                            with_alpha(c, 0.42),
+                        )
+                    }
+                }
+            };
+
+        let icon = match badge.kind {
+            BranchBadgeKind::Tag => Lucide::Tag,
+            BranchBadgeKind::RemoteBranch => Lucide::Cloud,
+            BranchBadgeKind::Head | BranchBadgeKind::LocalBranch => Lucide::GitBranch,
+        };
+
+        let label_click = badge.label.clone();
+        let hash_click = tip_hash.to_string();
+        let label_hover = badge.label.clone();
+        let hash_hover = tip_hash.to_string();
+
+        div()
+            .id(SharedString::from(format!(
+                "canvas-ref-{}-{}",
+                tip_hash, badge.full_name
+            )))
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .px(px(5.0))
+            .py(px(1.5))
+            .rounded(Radius::Sm.px(cx))
+            .bg(if active_filter {
+                palette.primary.into()
+            } else {
+                bg
+            })
+            .border_1()
+            .border_color(if active_filter {
+                palette.primary.into()
+            } else {
+                border
+            })
+            .text_size(text::MICRO)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if active_filter {
+                palette.primary_foreground.into()
+            } else {
+                fg
+            })
+            .cursor_pointer()
+            .tooltip(mergeon_ui::tooltip(format!(
+                "Highlight lineage for {}",
+                badge.full_name
+            )))
+            .on_hover(cx.listener(move |this, &hovered, _, cx| {
+                this.set_hovered_branch(hovered, label_hover.clone(), hash_hover.clone(), cx);
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_branch_highlight(label_click.clone(), hash_click.clone(), cx);
+            }))
+            .child(
+                mergeon_ui::icon(icon)
+                    .size(px(10.0))
+                    .tone(IconTone::Current),
+            )
+            .child(div().max_w(px(108.0)).truncate().child(badge.label.clone()))
+            .into_any_element()
+    }
+
+    fn render_working_hub_card(&self, now: Instant, cx: &mut Context<Self>) -> AnyElement {
+        let palette = *cx.palette();
+        let hub = &self.scene.working_hub;
+        let (sx, sy) = self
+            .camera
+            .world_to_screen((hub.hub_rect.x, hub.hub_rect.y));
+        let w = (hub.hub_rect.width * self.camera.zoom).max(168.0);
+        let h = (hub.hub_rect.height * self.camera.zoom).max(74.0);
+        let active_pulse = self.animator.wire_flow_phase(now).is_some();
+        let is_clean = hub.is_clean();
+
+        let (add_frac, del_frac) =
+            proportional_bar_fractions(hub.total_additions as f32, hub.total_deletions as f32);
+
+        let accent: Hsla = if is_clean {
+            palette.success.into()
+        } else {
+            palette.primary.into()
+        };
+
+        div()
+            .id("canvas-working-hub")
+            .absolute()
+            .left(px(sx))
+            .top(px(sy))
+            .w(px(w))
+            .min_h(px(h))
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(Radius::Xl.px(cx))
+            .bg(palette.bg_raised)
+            .border_1()
+            .border_color(if active_pulse {
+                accent
+            } else if !is_clean {
+                with_alpha(palette.primary, 0.55)
+            } else {
+                palette.border_base.into()
+            })
+            .shadow(vec![
+                BoxShadow::new(
+                    px(0.0),
+                    px(4.0),
+                    with_alpha(accent, if active_pulse { 0.24 } else { 0.12 }),
+                )
+                .blur_radius(px(16.0)),
+            ])
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                if this.snapshot.working_tree.files.len() == 1 {
+                    let entry = this.snapshot.working_tree.files[0].clone();
+                    this.open_working_file_diff(&entry, entry.staged && !entry.unstaged, cx);
+                } else if !this.snapshot.working_tree.files.is_empty() {
+                    this.open_working_files_inspector(cx);
+                }
+            }))
+            // Header row
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().size(px(8.0)).rounded_full().bg(accent))
+                            .child(
+                                div()
+                                    .text_size(text::UI)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_1)
+                                    .child("Working Tree"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(Radius::Sm.px(cx))
+                            .bg(if is_clean {
+                                palette.success_soft
+                            } else {
+                                palette.primary_soft
+                            })
+                            .text_size(text::MICRO)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_clean {
+                                palette.success_soft_foreground
+                            } else {
+                                palette.primary_soft_foreground
+                            })
+                            .child(if is_clean {
+                                "Clean".to_string()
+                            } else if hub.total_files == 1 {
+                                "1 file".to_string()
+                            } else {
+                                format!("{} files", hub.total_files)
+                            }),
+                    ),
+            )
+            // Stats row
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(text::CAPTION)
+                    .child(if is_clean {
+                        div()
+                            .text_color(palette.text_3)
+                            .child("All changes committed")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.diff_add_sign)
+                                    .child(format!("+{}", hub.total_additions)),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.diff_del_sign)
+                                    .child(format!("-{}", hub.total_deletions)),
+                            )
+                            .into_any_element()
+                    })
+                    .when(!is_clean, |el| {
+                        el.child(
+                            div()
+                                .text_size(text::MICRO)
+                                .text_color(palette.text_3)
+                                .child(format!("{}S · {}U", hub.staged_count, hub.unstaged_count)),
+                        )
+                    }),
+            )
+            // Proportional green/red bar
+            .child(render_diff_bar(add_frac, del_frac, &palette, 4.0))
+            .into_any_element()
+    }
+
+    fn render_satellite_card(
+        &self,
+        sat: &FileSatelliteNode,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = *cx.palette();
+        let (sx, sy) = self.camera.world_to_screen((sat.rect.x, sat.rect.y));
+        let w = (sat.rect.width * self.camera.zoom).max(160.0);
+        let h = (sat.rect.height * self.camera.zoom).max(46.0);
+
+        let glow = self.animator.file_glow(&sat.path, now);
+        let (anim_add, anim_del) =
+            self.animator
+                .animated_stats(&sat.path, sat.additions, sat.deletions, now);
+        let (add_frac, del_frac) = proportional_bar_fractions(anim_add, anim_del);
+
+        let is_open = self.diff_drawer.as_ref().is_some_and(|d| {
+            matches!(&d.target, ObserveDiffTarget::WorkingTree { path, .. } if path == &sat.path)
+        });
+
+        let border_color = if is_open {
+            Hsla::from(palette.primary)
+        } else if let Some((kind, intensity)) = glow {
+            with_alpha(delta_kind_color(kind, &palette), 0.38 + 0.62 * intensity)
+        } else {
+            palette.border_base.into()
+        };
+
+        let path_click = sat.path.clone();
+
+        div()
+            .id(SharedString::from(format!("canvas-sat-{}", sat.path)))
+            .absolute()
+            .left(px(sx))
+            .top(px(sy))
+            .w(px(w))
+            .min_h(px(h))
+            .px(px(9.0))
+            .py(px(6.0))
+            .rounded(Radius::Lg.px(cx))
+            .bg(if is_open {
+                palette.bg_raised
+            } else {
+                palette.card
+            })
+            .border_1()
+            .border_color(border_color)
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(2.0), palette.shadow_raised.into()).blur_radius(px(6.0)),
+            ])
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(5.0))
+            .tooltip(mergeon_ui::tooltip(sat.path.clone()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(entry) = this
+                    .snapshot
+                    .working_tree
+                    .files
+                    .iter()
+                    .find(|f| f.path == path_click)
+                    .cloned()
+                {
+                    let staged = entry.staged && !entry.unstaged;
+                    this.open_working_file_diff(&entry, staged, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .child(mergeon_ui::status_badge(&sat.status))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(text::UI)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text_1)
+                                            .child(sat.basename.clone()),
+                                    )
+                                    .when(!sat.dir_prefix.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .truncate()
+                                                .text_size(text::MICRO)
+                                                .text_color(palette.text_3)
+                                                .child(sat.dir_prefix.clone()),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(text::MICRO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(sat.additions > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(palette.diff_add_sign)
+                                        .child(format!("+{}", sat.additions)),
+                                )
+                            })
+                            .when(sat.deletions > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(palette.diff_del_sign)
+                                        .child(format!("-{}", sat.deletions)),
+                                )
+                            }),
+                    ),
+            )
+            .child(render_diff_bar(add_frac, del_frac, &palette, 3.0))
+            .into_any_element()
+    }
+
+    fn render_floating_delta(
+        &self,
+        sat: &FileSatelliteNode,
+        floater: &crate::anim::FloatingDelta,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = *cx.palette();
+        let (sx, sy) = self
+            .camera
+            .world_to_screen((sat.rect.right() - 62.0, sat.rect.y - 6.0));
+        let y_off = floater.y_offset(now);
+        let opacity = floater.opacity(now);
+
+        let mut parts = Vec::new();
+        if floater.delta_add > 0 {
+            parts.push((
+                format!("+{}", floater.delta_add),
+                Hsla::from(palette.diff_add_sign),
+            ));
+        } else if floater.delta_add < 0 {
+            parts.push((format!("{}", floater.delta_add), Hsla::from(palette.text_2)));
+        }
+        if floater.delta_del > 0 {
+            parts.push((
+                format!("-{}", floater.delta_del),
+                Hsla::from(palette.diff_del_sign),
+            ));
+        } else if floater.delta_del < 0 {
+            parts.push((
+                format!("+{} del", -floater.delta_del),
+                Hsla::from(palette.text_2),
+            ));
+        }
+
+        div()
+            .id(SharedString::from(format!("canvas-floater-{}", floater.id)))
+            .absolute()
+            .left(px(sx))
+            .top(px(sy + y_off))
+            .opacity(opacity)
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(Radius::Md.px(cx))
+            .bg(palette.bg_raised)
+            .border_1()
+            .border_color(palette.floating_border)
+            .shadow(floating_shadow(cx))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(text::MICRO)
+            .font_weight(FontWeight::SEMIBOLD)
+            .children(
+                parts
+                    .into_iter()
+                    .map(|(label, color)| div().text_color(color).child(label)),
+            )
+            .into_any_element()
+    }
+
+    fn render_overflow_card(
+        &self,
+        rect: CanvasRect,
+        overflow_count: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = *cx.palette();
+        let (sx, sy) = self.camera.world_to_screen((rect.x, rect.y));
+        let w = (rect.width * self.camera.zoom).max(160.0);
+
+        div()
+            .id("canvas-sat-overflow")
+            .absolute()
+            .left(px(sx))
+            .top(px(sy))
+            .w(px(w))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(Radius::Lg.px(cx))
+            .bg(palette.bg_raised)
+            .border_1()
+            .border_color(palette.border_base)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(text::CAPTION)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.primary_text)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_working_files_inspector(cx);
+            }))
+            .child(format!("+{overflow_count} more files"))
+            .child(
+                mergeon_ui::icon(Lucide::List)
+                    .size(px(12.0))
+                    .tone(IconTone::Active),
+            )
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Floating Minimalist HUD (Top-Left & Top-Right)
+    // -----------------------------------------------------------------------
+
+    fn render_top_left_hud(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = *cx.palette();
+        let (dot_color, conn_label): (Hsla, String) = match &self.connection {
+            ObserveConnectionState::Local => (palette.success.into(), "Live".to_string()),
+            ObserveConnectionState::Live { latency_ms } => {
+                let host = match &self.source_kind {
+                    ObserveSourceKind::Remote { host_label, .. } => host_label.as_str(),
+                    ObserveSourceKind::Local => "Live",
+                };
+                let label = match latency_ms {
+                    Some(ms) => format!("{host} · {ms}ms"),
+                    None => host.to_string(),
+                };
+                (palette.success.into(), label)
+            }
+            ObserveConnectionState::Connecting => {
+                (palette.warning.into(), "Connecting…".to_string())
+            }
+            ObserveConnectionState::Reconnecting { attempt, .. } => (
+                palette.warning.into(),
+                format!("Reconnecting (#{attempt})…"),
+            ),
+            ObserveConnectionState::Offline { .. } => {
+                (palette.destructive.into(), "Offline".to_string())
+            }
+        };
+
+        let repo_name = if self.snapshot.repo_name.is_empty() {
+            "Repository".to_string()
+        } else {
+            self.snapshot.repo_name.clone()
+        };
+        let branch_name = if self.snapshot.current_branch.is_empty() {
+            "HEAD".to_string()
+        } else {
+            self.snapshot.current_branch.clone()
+        };
+        let hub = &self.scene.working_hub;
+        let (add_frac, del_frac) =
+            proportional_bar_fractions(hub.total_additions as f32, hub.total_deletions as f32);
+
+        div()
+            .id("canvas-hud-left")
+            .absolute()
+            .top(px(14.0))
+            .left(px(14.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .floating_surface(cx)
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    // Connection indicator
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().size(px(8.0)).rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .text_size(text::CAPTION)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_1)
+                                    .child(conn_label),
+                            ),
+                    )
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(palette.border))
+                    // Repo name
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                mergeon_ui::icon(Lucide::FolderGit2)
+                                    .size(px(13.0))
+                                    .tone(IconTone::Muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(text::UI)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_1)
+                                    .child(repo_name),
+                            ),
+                    )
+                    // Current branch pill
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(Radius::Sm.px(cx))
+                            .bg(palette.primary_soft)
+                            .border_1()
+                            .border_color(palette.primary_soft_border)
+                            .text_size(text::CAPTION)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.primary_soft_foreground)
+                            .child(
+                                mergeon_ui::icon(Lucide::GitBranch)
+                                    .size(px(11.0))
+                                    .tone(IconTone::Current),
+                            )
+                            .child(branch_name),
+                    )
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(palette.border))
+                    // Uncommitted +A -D summary
+                    .child(if hub.is_clean() {
+                        div()
+                            .text_size(text::CAPTION)
+                            .text_color(palette.text_3)
+                            .child("Clean")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(text::CAPTION)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.diff_add_sign)
+                                    .child(format!("+{}", hub.total_additions)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(text::CAPTION)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.diff_del_sign)
+                                    .child(format!("-{}", hub.total_deletions)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(42.0))
+                                    .child(render_diff_bar(add_frac, del_frac, &palette, 4.0)),
+                            )
+                            .into_any_element()
+                    }),
+            )
+            // Active branch lineage filter chip
+            .when_some(self.highlighted_branch.clone(), |el, highlight| {
+                el.child(
+                    div()
+                        .id("canvas-clear-branch-filter")
+                        .floating_surface(cx)
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(text::CAPTION)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.primary_text)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.highlighted_branch = None;
+                            cx.notify();
+                        }))
+                        .child(format!("Lineage: {}", highlight.label))
+                        .child(
+                            mergeon_ui::icon(Lucide::X)
+                                .size(px(12.0))
+                                .tone(IconTone::Active),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_top_right_hud(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = *cx.palette();
+        let zoom_pct = format!("{}%", (self.camera.target_zoom * 100.0).round() as i32);
+        let reduced = self.animator.reduced_motion;
+        let orient_icon = match self.orientation {
+            CanvasOrientation::Horizontal => Lucide::GitCommitHorizontal,
+            CanvasOrientation::Vertical => Lucide::GitCommitVertical,
+        };
+
+        div()
+            .id("canvas-hud-right")
+            .absolute()
+            .top(px(14.0))
+            .right(px(14.0))
+            .floating_surface(cx)
+            .px(px(6.0))
+            .py(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Orientation toggle
+            .child(
+                mergeon_ui::button("canvas-toggle-orientation")
+                    .ghost()
+                    .xs()
+                    .icon(orient_icon)
+                    .label(self.orientation.label())
+                    .tooltip("Switch Horizontal / Vertical layout (H)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_orientation(cx);
+                    })),
+            )
+            .child(div().w(px(1.0)).h(px(14.0)).bg(palette.border))
+            // Center HEAD
+            .child(
+                mergeon_ui::button("canvas-center-head")
+                    .ghost()
+                    .xs()
+                    .icon(Lucide::CircleDot)
+                    .label("HEAD")
+                    .tooltip("Center camera on HEAD (0)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.center_on_head(cx);
+                    })),
+            )
+            .child(div().w(px(1.0)).h(px(14.0)).bg(palette.border))
+            // Zoom - / 100% / +
+            .child(
+                mergeon_ui::button("canvas-zoom-out")
+                    .ghost()
+                    .xs()
+                    .icon(Lucide::Minus)
+                    .tooltip("Zoom out (-)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.zoom_step(1.0 / 1.2, cx);
+                    })),
+            )
+            .child(
+                mergeon_ui::button("canvas-zoom-reset")
+                    .ghost()
+                    .xs()
+                    .label(zoom_pct)
+                    .tooltip("Reset zoom to 100%")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.reset_zoom(cx);
+                    })),
+            )
+            .child(
+                mergeon_ui::button("canvas-zoom-in")
+                    .ghost()
+                    .xs()
+                    .icon(Lucide::Plus)
+                    .tooltip("Zoom in (+)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.zoom_step(1.2, cx);
+                    })),
+            )
+            .child(div().w(px(1.0)).h(px(14.0)).bg(palette.border))
+            // Reduced motion toggle
+            .child(
+                mergeon_ui::button("canvas-reduced-motion")
+                    .ghost()
+                    .xs()
+                    .icon(Lucide::Eye)
+                    .selected(reduced)
+                    .tooltip(if reduced {
+                        "Reduced motion enabled — click to re-enable live animations"
+                    } else {
+                        "Reduce motion (disables pulse & camera easing)"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_reduced_motion(cx);
+                    })),
+            )
+            // Zen mode toggle
+            .child(
+                mergeon_ui::button("canvas-zen-mode")
+                    .ghost()
+                    .xs()
+                    .icon(Lucide::Minimize2)
+                    .label(if self.zen_mode { "Exit Zen" } else { "Zen" })
+                    .selected(self.zen_mode)
+                    .tooltip("Toggle Zen Mode (Z)")
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(CanvasViewEvent::ToggleZenMode);
+                    })),
+            )
+            // Refresh button
+            .child(
+                mergeon_ui::button("canvas-refresh")
+                    .ghost()
+                    .xs()
+                    .icon(Lucide::RefreshCw)
+                    .tooltip("Refresh canvas snapshot")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.refresh(cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Bottom-Left Floating Inspector (Selected Commit or All Working Files)
+    // -----------------------------------------------------------------------
+
+    fn render_inspector(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        match self.inspector.as_ref()? {
+            InspectorPanel::Commit(full_hash) => {
+                let commit = self.scene.commit_by_hash(full_hash)?;
+                Some(self.render_commit_inspector(commit, cx))
+            }
+            InspectorPanel::WorkingFiles => Some(self.render_working_files_inspector(cx)),
+        }
+    }
+
+    fn render_commit_inspector(
+        &self,
+        commit: &CommitCardNode,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = *cx.palette();
+        let mono = code_font_family(cx);
+        let commit_hash = commit.full_hash.clone();
+        let short_hash = commit.hash.clone();
+        let badges: Vec<AnyElement> = commit
+            .refs
+            .iter()
+            .map(|b| self.render_branch_pill(b, &commit.full_hash, cx))
+            .collect();
+
+        let files_body = match &self.commit_files_state {
+            CommitFilesState::Idle | CommitFilesState::Loading => div()
+                .py(px(14.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .text_size(text::CAPTION)
+                .text_color(palette.text_3)
+                .child(
+                    mergeon_ui::spinner()
+                        .size(SpinnerSize::Sm)
+                        .color(SpinnerColor::Primary),
+                )
+                .child("Loading changed files…")
+                .into_any_element(),
+            CommitFilesState::Error(err) => div()
+                .py(px(10.0))
+                .text_size(text::CAPTION)
+                .text_color(palette.destructive_foreground)
+                .child(format!("Could not load files: {err}"))
+                .into_any_element(),
+            CommitFilesState::Ready(files) if files.is_empty() => div()
+                .py(px(10.0))
+                .text_size(text::CAPTION)
+                .text_color(palette.text_3)
+                .child("No file changes in this commit.")
+                .into_any_element(),
+            CommitFilesState::Ready(files) => {
+                let rows: Vec<AnyElement> = files
+                    .iter()
+                    .map(|file| {
+                        let file_clone = file.clone();
+                        let ch = commit_hash.clone();
+                        let sh = short_hash.clone();
+                        let (dir, name) = split_path(&file.path);
+                        let is_open = self.diff_drawer.as_ref().is_some_and(|d| {
+                            matches!(
+                                &d.target,
+                                ObserveDiffTarget::CommitFile { commit_hash: h, path }
+                                if h == &ch && path == &file.path
+                            )
+                        });
+                        div()
+                            .id(SharedString::from(format!("insp-file-{}", file.path)))
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(Radius::Md.px(cx))
+                            .bg(if is_open {
+                                palette.primary_soft.into()
+                            } else {
+                                transparent_black()
+                            })
+                            .hover(|style| style.bg(palette.bg_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_commit_file_diff(&ch, &sh, &file_clone, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(mergeon_ui::status_badge(&file.status))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_baseline()
+                                            .gap(px(4.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(text::UI)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.text_1)
+                                                    .child(name),
+                                            )
+                                            .when(!dir.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(text::MICRO)
+                                                        .text_color(palette.text_3)
+                                                        .child(dir),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(text::MICRO)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .when(file.additions > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .text_color(palette.diff_add_sign)
+                                                .child(format!("+{}", file.additions)),
+                                        )
+                                    })
+                                    .when(file.deletions > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .text_color(palette.diff_del_sign)
+                                                .child(format!("-{}", file.deletions)),
+                                        )
+                                    }),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
+                div()
+                    .id("canvas-inspector-files-scroll")
+                    .max_h(px(180.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .children(rows)
+                    .into_any_element()
+            }
+        };
+
+        let files_count_label = match &self.commit_files_state {
+            CommitFilesState::Ready(files) => format!("Files changed ({})", files.len()),
+            _ => "Files changed".to_string(),
+        };
+
+        div()
+            .id("canvas-commit-inspector")
+            .absolute()
+            .bottom(px(14.0))
+            .left(px(14.0))
+            .w(px(396.0))
+            .max_h(px(460.0))
+            .floating_surface(cx)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            // Header
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(palette.border_hair)
+                    .bg(palette.bg_inset)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(5.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id("inspector-sha")
+                                    .font_family(mono)
+                                    .text_size(text::CAPTION)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.primary_text)
+                                    .tooltip(mergeon_ui::tooltip(commit.full_hash.clone()))
+                                    .child(commit.hash.clone()),
+                            )
+                            .children(badges),
+                    )
+                    .child(
+                        mergeon_ui::button("inspector-close")
+                            .ghost()
+                            .xs()
+                            .icon(Lucide::X)
+                            .tooltip("Close inspector (Esc)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.inspector = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            // Body: Title + Full Description + Author/Date + Changed Files
+            .child(
+                div()
+                    .p(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .min_h_0()
+                    .child(
+                        div()
+                            .text_size(text::TITLE)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_1)
+                            .child(commit.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(text::CAPTION)
+                            .text_color(palette.text_3)
+                            .child(commit.author.clone())
+                            .child(
+                                div()
+                                    .id("inspector-date")
+                                    .tooltip(mergeon_ui::tooltip(commit.full_date.clone()))
+                                    .child(commit.relative_date.clone()),
+                            ),
+                    )
+                    .when(!commit.description.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .id("canvas-inspector-body-scroll")
+                                .max_h(px(128.0))
+                                .overflow_y_scroll()
+                                .p(px(8.0))
+                                .rounded(Radius::Md.px(cx))
+                                .bg(palette.bg_inset)
+                                .border_1()
+                                .border_color(palette.border_hair)
+                                .text_size(text::CAPTION)
+                                .line_height(relative(1.45))
+                                .text_color(palette.text_2)
+                                .child(commit.description.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .pt(px(4.0))
+                            .border_t_1()
+                            .border_color(palette.border_hair)
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(text::CAPTION)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_2)
+                                    .child(files_count_label),
+                            )
+                            .child(files_body),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_working_files_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = *cx.palette();
+        let files = &self.snapshot.working_tree.files;
+
+        let rows: Vec<AnyElement> = files
+            .iter()
+            .map(|entry| {
+                let entry_clone = entry.clone();
+                let (dir, name) = split_path(&entry.path);
+                let is_open = self.diff_drawer.as_ref().is_some_and(|d| {
+                    matches!(&d.target, ObserveDiffTarget::WorkingTree { path, .. } if path == &entry.path)
+                });
+                div()
+                    .id(SharedString::from(format!("wf-row-{}", entry.path)))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(Radius::Md.px(cx))
+                    .bg(if is_open {
+                        palette.primary_soft.into()
+                    } else {
+                        transparent_black()
+                    })
+                    .hover(|style| style.bg(palette.bg_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let staged = entry_clone.staged && !entry_clone.unstaged;
+                        this.open_working_file_diff(&entry_clone, staged, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .child(mergeon_ui::status_badge(&entry.status))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(4.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(text::UI)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text_1)
+                                            .child(name),
+                                    )
+                                    .when(!dir.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(text::MICRO)
+                                                .text_color(palette.text_3)
+                                                .child(dir),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(text::MICRO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(entry.additions > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(palette.diff_add_sign)
+                                        .child(format!("+{}", entry.additions)),
+                                )
+                            })
+                            .when(entry.deletions > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(palette.diff_del_sign)
+                                        .child(format!("-{}", entry.deletions)),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("canvas-working-files-inspector")
+            .absolute()
+            .bottom(px(14.0))
+            .left(px(14.0))
+            .w(px(380.0))
+            .max_h(px(420.0))
+            .floating_surface(cx)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(palette.border_hair)
+                    .bg(palette.bg_inset)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(text::UI)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_1)
+                            .child(format!("Working Tree Files ({})", files.len())),
+                    )
+                    .child(
+                        mergeon_ui::button("wf-inspector-close")
+                            .ghost()
+                            .xs()
+                            .icon(Lucide::X)
+                            .tooltip("Close (Esc)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.inspector = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("canvas-wf-list-scroll")
+                    .p(px(8.0))
+                    .max_h(px(360.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Right Slide-Over Read-Only Diff Drawer (~44% width, Esc to close)
+    // -----------------------------------------------------------------------
+
+    fn render_diff_drawer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let drawer = self.diff_drawer.as_ref()?;
+        let palette = *cx.palette();
+        let (dir, name) = split_path(&drawer.path);
+        let toggle_label = view_toggle_label(self.diff_view_mode);
+        let target_for_tab = drawer.target.clone();
+        let is_staged_view = matches!(
+            drawer.target,
+            ObserveDiffTarget::WorkingTree { staged: true, .. }
+        );
+
+        let is_empty = self.diff_viewer.read(cx).is_empty();
+        let whole_file_fell_back = drawer
+            .payload
+            .as_ref()
+            .is_some_and(|p| p.whole_file_fell_back);
+        let too_large = drawer
+            .payload
+            .as_ref()
+            .filter(|p| p.too_large)
+            .map(|p| p.size);
+
+        let body = if drawer.loading {
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(rems(0.5))
+                .text_color(palette.muted_foreground)
+                .child(mergeon_ui::spinner().color(SpinnerColor::Primary))
+                .child("Loading diff…")
+                .into_any_element()
+        } else if let Some(err) = &drawer.error {
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .p(px(20.0))
+                .gap(px(6.0))
+                .text_color(palette.destructive_foreground)
+                .child(
+                    mergeon_ui::icon(Lucide::CircleAlert)
+                        .size(px(20.0))
+                        .tone(IconTone::Danger),
+                )
+                .child(err.clone())
+                .into_any_element()
+        } else if let Some(size) = too_large {
+            div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .text_color(palette.muted_foreground)
+                .child(format!(
+                    "Diff too large to display here (over {})",
+                    format_size(size as f64)
+                ))
+                .into_any_element()
+        } else if is_empty {
+            div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .text_color(palette.muted_foreground)
+                .child("No changes to display")
+                .into_any_element()
+        } else {
+            self.diff_viewer.clone().into_any_element()
+        };
+
+        Some(
+            div()
+                .id("canvas-diff-drawer")
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(relative(0.44))
+                .min_w(px(380.0))
+                .max_w(px(860.0))
+                .bg(palette.card)
+                .border_l_1()
+                .border_color(palette.floating_border)
+                .shadow(floating_shadow(cx))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                // Strictly read-only Drawer Header
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .bg(palette.bg_inset)
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .gap(px(6.0))
+                        // Top row: file path + status + stats + close
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .min_w_0()
+                                        .child(mergeon_ui::status_badge(&drawer.status))
+                                        .child(
+                                            div()
+                                                .id("drawer-file-path")
+                                                .flex()
+                                                .items_baseline()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .tooltip(mergeon_ui::tooltip(drawer.path.clone()))
+                                                .when(!dir.is_empty(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_size(text::CAPTION)
+                                                            .text_color(palette.text_3)
+                                                            .child(dir),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(text::BODY)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(palette.text_1)
+                                                        .child(name),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .text_size(text::CAPTION)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .when(drawer.additions > 0, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_color(palette.diff_add_sign)
+                                                            .child(format!("+{}", drawer.additions)),
+                                                    )
+                                                })
+                                                .when(drawer.deletions > 0, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_color(palette.diff_del_sign)
+                                                            .child(format!("-{}", drawer.deletions)),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    mergeon_ui::button("drawer-close")
+                                        .ghost()
+                                        .xs()
+                                        .icon(Lucide::X)
+                                        .tooltip("Close diff drawer (Esc)")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.diff_drawer = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        // Bottom row: context label + read-only viewer toggles
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(text::MICRO)
+                                                .text_color(palette.text_3)
+                                                .child(drawer.subtitle.clone()),
+                                        )
+                                        .when(drawer.both_sides, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        mergeon_ui::button("drawer-side-unstaged")
+                                                            .ghost()
+                                                            .xs()
+                                                            .label("Unstaged")
+                                                            .selected(!is_staged_view)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.switch_drawer_working_side(false, cx);
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        mergeon_ui::button("drawer-side-staged")
+                                                            .ghost()
+                                                            .xs()
+                                                            .label("Staged")
+                                                            .selected(is_staged_view)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.switch_drawer_working_side(true, cx);
+                                                            })),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            mergeon_ui::button("drawer-toggle-view")
+                                                .ghost()
+                                                .xs()
+                                                .label(toggle_label)
+                                                .tooltip(format!("Switch to {toggle_label} view"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.diff_view_mode = match this.diff_view_mode {
+                                                        DiffViewMode::Unified => DiffViewMode::Split,
+                                                        DiffViewMode::Split => DiffViewMode::Unified,
+                                                    };
+                                                    let mode = this.diff_view_mode;
+                                                    this.diff_viewer.update(cx, |v, cx| {
+                                                        v.set_view_mode(mode, cx);
+                                                    });
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            mergeon_ui::button("drawer-toggle-ws")
+                                                .ghost()
+                                                .xs()
+                                                .label("Ignore spaces")
+                                                .selected(self.ignore_whitespace)
+                                                .tooltip(ignore_whitespace_tooltip(
+                                                    self.ignore_whitespace,
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.ignore_whitespace = !this.ignore_whitespace;
+                                                    this.reload_diff_drawer(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            mergeon_ui::button("drawer-toggle-whole")
+                                                .ghost()
+                                                .xs()
+                                                .label("Whole file")
+                                                .selected(self.whole_file)
+                                                .tooltip(whole_file_tooltip(self.whole_file))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.whole_file = !this.whole_file;
+                                                    this.reload_diff_drawer(cx);
+                                                })),
+                                        )
+                                        .when(self.allow_open_in_tab, |el| {
+                                            el.child(
+                                                mergeon_ui::button("drawer-open-tab")
+                                                    .outline()
+                                                    .xs()
+                                                    .icon(Lucide::ExternalLink)
+                                                    .label("Open in tab")
+                                                    .tooltip("Open this file diff in a workspace tab")
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        cx.emit(CanvasViewEvent::OpenInTab(
+                                                            target_for_tab.clone(),
+                                                        ));
+                                                    })),
+                                            )
+                                        }),
+                                ),
+                        ),
+                )
+                // DiffViewer body
+                .child(div().flex().flex_1().min_h_0().min_w_0().child(body))
+                .when(whole_file_fell_back, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .border_t_1()
+                            .border_color(palette.border)
+                            .text_size(text::MICRO)
+                            .text_color(palette.muted_foreground)
+                            .child("File too large for Whole file — showing changes only."),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+}
+
+impl Render for CanvasView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *cx.palette();
+        let now = Instant::now();
+
+        if !self.has_framed_initial && self.has_loaded_snapshot {
+            self.try_initial_frame();
+        }
+
+        let dt = self
+            .last_frame_at
+            .map_or(1.0 / 60.0, |prev| now.duration_since(prev).as_secs_f32());
+        let camera_animating = if self.animator.reduced_motion {
+            self.camera.snap_to_target();
+            false
+        } else {
+            self.camera.step(dt)
+        };
+        self.animator.prune(now);
+        let anim_active = self.animator.has_active(now);
+
+        let needs_initial_measure =
+            !self.has_framed_initial && self.has_loaded_snapshot && self.initial_frame_retries < 2;
+        if needs_initial_measure {
+            self.initial_frame_retries += 1;
+        }
+
+        if anim_active || camera_animating || needs_initial_measure {
+            self.last_frame_at = Some(now);
+            window.request_animation_frame();
+        } else {
+            self.last_frame_at = None;
+        }
+
+        let vector_layer = self.render_vector_canvas(now, cx);
+        let world_cards = self.render_world_cards(now, cx);
+        let hud_left = self.render_top_left_hud(cx);
+        let hud_right = self.render_top_right_hud(cx);
+        let inspector = self.render_inspector(cx);
+        let diff_drawer = self.render_diff_drawer(cx);
+
+        let empty_or_error = if let Some(err) = &self.load_error {
+            Some(
+                div()
+                    .absolute()
+                    .bottom(px(18.0))
+                    .right(px(18.0))
+                    .floating_surface(cx)
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_size(text::CAPTION)
+                    .text_color(palette.destructive_foreground)
+                    .child(
+                        mergeon_ui::icon(Lucide::TriangleAlert)
+                            .size(px(14.0))
+                            .tone(IconTone::Danger),
+                    )
+                    .child(err.clone())
+                    .into_any_element(),
+            )
+        } else if !self.has_loaded_snapshot {
+            Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .text_size(text::BODY)
+                    .text_color(palette.text_3)
+                    .child(mergeon_ui::spinner().color(SpinnerColor::Primary))
+                    .child("Observing repository…")
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        div()
+            .id("mergeon-live-canvas")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(palette.background)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            // Interactive Canvas Surface (pan + cursor-anchored wheel zoom)
+            .child(
+                div()
+                    .id("live-canvas-viewport")
+                    .relative()
+                    .size_full()
+                    .overflow_hidden()
+                    .cursor_grab()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            this.dragging = true;
+                            this.drag_last_pos = event.position;
+                            this.drag_moved = false;
+                            cx.notify();
+                        }),
+                    )
+                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+                        let bounds = this.viewport_bounds.get();
+                        let local = (
+                            f32::from(event.position.x - bounds.origin.x),
+                            f32::from(event.position.y - bounds.origin.y),
+                        );
+                        let delta = event.delta.pixel_delta(window.line_height());
+                        let dy = f32::from(delta.y);
+                        if dy.abs() > 0.01 {
+                            let factor = (1.0 + dy * 0.0022).clamp(0.75, 1.35);
+                            this.camera.zoom_at(local, factor);
+                            if this.animator.reduced_motion {
+                                this.camera.snap_to_target();
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .child(vector_layer)
+                    .children(world_cards),
+            )
+            // Floating HUD & overlays (outside viewport scroll/drag container)
+            .child(hud_left)
+            .child(hud_right)
+            .children(inspector)
+            .children(empty_or_error)
+            .children(diff_drawer)
+    }
+}
+
+fn delta_kind_color(kind: FileDeltaKind, palette: &mergeon_ui::Palette) -> Hsla {
+    match kind {
+        FileDeltaKind::Added => palette.success.into(),
+        FileDeltaKind::Modified => palette.primary.into(),
+        FileDeltaKind::Deleted => palette.destructive.into(),
+        FileDeltaKind::RemovedFromDirty => palette.muted_foreground.into(),
+    }
+}
+
+fn proportional_bar_fractions(additions: f32, deletions: f32) -> (f32, f32) {
+    let add = additions.max(0.0);
+    let del = deletions.max(0.0);
+    let total = add + del;
+    if total <= 0.0001 {
+        (0.0, 0.0)
+    } else {
+        (add / total, del / total)
+    }
+}
+
+fn render_diff_bar(
+    add_frac: f32,
+    del_frac: f32,
+    palette: &mergeon_ui::Palette,
+    height_px: f32,
+) -> impl IntoElement {
+    let has_changes = add_frac > 0.0 || del_frac > 0.0;
+    div()
+        .w_full()
+        .h(px(height_px))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(palette.bg_sunken)
+        .flex()
+        .when(has_changes, |bar| {
+            bar.when(add_frac > 0.0, |b| {
+                b.child(
+                    div()
+                        .h_full()
+                        .w(relative(add_frac))
+                        .bg(palette.diff_add_sign),
+                )
+            })
+            .when(del_frac > 0.0, |b| {
+                b.child(
+                    div()
+                        .h_full()
+                        .w(relative(del_frac))
+                        .bg(palette.diff_del_sign),
+                )
+            })
+        })
+}

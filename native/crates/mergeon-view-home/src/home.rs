@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::base::{Button as BaseButton, TestSupportExt as _};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -13,14 +14,15 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, relative, rems,
     transparent_black,
 };
-use mergeon_app::AppModel;
 use mergeon_app::backend::RepositorySummary;
-use mergeon_app::model_types::dialogs::ConfirmOptions;
+use mergeon_app::model_types::dialogs::{ConfirmOptions, PromptOptions};
 use mergeon_app::model_types::format::format_date_time;
+use mergeon_app::{AppModel, PairedRemoteHost, RemoteCatalogState};
+use mergeon_remote_protocol::RemoteRepoDescriptor;
 use mergeon_ui::menu::{MenuItem, MenuTriggerExt as _};
 use mergeon_ui::theme::with_alpha;
 use mergeon_ui::{
-    ActivePaletteExt as _, AlertVariant, AppIcon, BadgeVariant, IconTone, Lucide,
+    ActivePaletteExt as _, AlertVariant, AppIcon, BadgeSize, BadgeVariant, IconTone, Lucide,
     MergeonStyled as _, Radius, SpinnerColor, SpinnerSize, TabItem,
 };
 
@@ -231,11 +233,18 @@ struct HomeShown {
     selected_repo_path: Option<String>,
     loading_summary_path: Option<String>,
     summary: Option<RepositorySummary>,
+    paired_remote_hosts: Vec<PairedRemoteHost>,
+    remote_catalogs: Vec<(String, RemoteCatalogState)>,
 }
 
 impl HomeShown {
     fn read(model: &AppModel, selected_repo_path: Option<&str>) -> Self {
         let entries = recent_entries(model);
+        let paired_remote_hosts = model.paired_remote_hosts().to_vec();
+        let remote_catalogs = paired_remote_hosts
+            .iter()
+            .map(|host| (host.host_id.clone(), model.remote_catalog(&host.host_id)))
+            .collect();
         Self {
             entries,
             open_paths: model
@@ -273,6 +282,8 @@ impl HomeShown {
             summary: selected_repo_path
                 .and_then(|path| model.repository_summary(path))
                 .cloned(),
+            paired_remote_hosts,
+            remote_catalogs,
         }
     }
 }
@@ -764,6 +775,77 @@ impl HomeView {
             .detach();
     }
 
+    fn handle_pair_remote_machine(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        let prompt = model.update(cx, |model, cx| {
+            model.prompt(
+                PromptOptions {
+                    title: Some("Pair remote machine (Tailscale)".to_string()),
+                    description: Some(
+                        "Paste a mergeon://pair?... link generated on the remote host.".to_string(),
+                    ),
+                    confirm_text: Some("Pair".to_string()),
+                    cancel_text: Some("Cancel".to_string()),
+                    placeholder: Some("mergeon://pair?host=...".to_string()),
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        cx.spawn(async move |_, cx| {
+            let answer = prompt.await;
+            if !answer.confirmed {
+                return;
+            }
+            let Some(uri) = answer.value.filter(|value| !value.trim().is_empty()) else {
+                return;
+            };
+            model
+                .update(cx, |model, cx| model.pair_remote_host(uri, cx))
+                .detach();
+        })
+        .detach();
+    }
+
+    fn handle_browse_remote_path(
+        &mut self,
+        host_id: String,
+        host_label: String,
+        cx: &mut Context<Self>,
+    ) {
+        let model = self.model.clone();
+        let prompt = model.update(cx, |model, cx| {
+            model.prompt(
+                PromptOptions {
+                    title: Some(format!("Browse repository on {host_label}")),
+                    description: Some(
+                        "Enter the path to a Git repository on this remote machine.".to_string(),
+                    ),
+                    confirm_text: Some("Open".to_string()),
+                    cancel_text: Some("Cancel".to_string()),
+                    placeholder: Some("/home/ubuntu/proyectos/app".to_string()),
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        cx.spawn(async move |_, cx| {
+            let answer = prompt.await;
+            if !answer.confirmed {
+                return;
+            }
+            let Some(path) = answer.value.filter(|value| !value.trim().is_empty()) else {
+                return;
+            };
+            model
+                .update(cx, |model, cx| {
+                    model.browse_remote_repo_path(&host_id, path, cx)
+                })
+                .detach();
+        })
+        .detach();
+    }
+
     fn render_workspaces(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         if self.shown.workspaces.is_empty() {
             return None;
@@ -1084,6 +1166,507 @@ impl HomeView {
             )
         })
         .context_menu_items(move |_, cx| home_repository_menu(&menu_model, &menu_path, cx))
+    }
+
+    fn render_remote_machines(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let palette = *cx.palette();
+        let hosts = self.shown.paired_remote_hosts.clone();
+        let catalogs = self.shown.remote_catalogs.clone();
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(rems(0.5))
+            .mb(rems(0.35))
+            .text_size(rems(0.75))
+            .line_height(relative(1.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(with_alpha(palette.muted_foreground, 0.6))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(rems(0.3))
+                    .min_w_0()
+                    .child(
+                        mergeon_ui::icon(Lucide::Globe)
+                            .size(px(12.))
+                            .tone(IconTone::Muted),
+                    )
+                    .child("Remote Machines"),
+            )
+            .child(
+                mergeon_ui::button("home-remote-pair")
+                    .ghost()
+                    .xs()
+                    .icon(Lucide::Plus)
+                    .label("Pair…")
+                    .tooltip("Pair remote machine (Tailscale)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.handle_pair_remote_machine(cx);
+                    })),
+            );
+
+        let body: AnyElement = if hosts.is_empty() {
+            div()
+                .flex()
+                .flex_col()
+                .gap(rems(0.45))
+                .child(Self::sidebar_note(
+                    "Pair another machine running Mergeon or mergeon-watch over Tailscale",
+                    cx,
+                ))
+                .child(
+                    div().flex().child(
+                        mergeon_ui::button("home-remote-pair-empty")
+                            .outline()
+                            .xs()
+                            .icon(Lucide::Link2)
+                            .label("Pair machine…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.handle_pair_remote_machine(cx);
+                            })),
+                    ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(rems(0.45))
+                .children(hosts.into_iter().map(|host| {
+                    let catalog = catalogs
+                        .iter()
+                        .find(|(id, _)| id == &host.host_id)
+                        .map(|(_, state)| state.clone())
+                        .unwrap_or(RemoteCatalogState::Idle);
+                    self.render_remote_host_group(host, catalog, window, cx)
+                }))
+                .into_any_element()
+        };
+
+        div()
+            .id("home-remote-machines")
+            .test_support()
+            .mt(rems(0.75))
+            .pt(rems(0.6))
+            .border_t_1()
+            .border_color(palette.border)
+            .text_color(palette.foreground)
+            .child(header)
+            .child(body)
+    }
+
+    fn render_remote_host_group(
+        &self,
+        host: PairedRemoteHost,
+        catalog: RemoteCatalogState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let palette = *cx.palette();
+        let host_label = if host.label.trim().is_empty() {
+            host.host_id.clone()
+        } else {
+            host.label.clone()
+        };
+        let status_indicator: AnyElement = match &catalog {
+            RemoteCatalogState::Loading => mergeon_ui::spinner()
+                .size(SpinnerSize::Sm)
+                .color(SpinnerColor::Primary)
+                .into_any_element(),
+            RemoteCatalogState::Ready(_) => div()
+                .size(px(7.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(palette.success)
+                .into_any_element(),
+            RemoteCatalogState::Error(_) => div()
+                .size(px(7.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(palette.warning)
+                .into_any_element(),
+            RemoteCatalogState::Idle => div()
+                .size(px(7.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(palette.muted_foreground)
+                .into_any_element(),
+        };
+
+        let refresh_id = host.host_id.clone();
+        let browse_id = host.host_id.clone();
+        let browse_label = host_label.clone();
+        let forget_id = host.host_id.clone();
+
+        let menu_model = self.model.clone();
+        let menu_host_id = host.host_id.clone();
+        let menu_allows_browse = host.allows_browse;
+        let menu_host_label = host_label.clone();
+
+        let host_row = div()
+            .id(SharedString::from(format!("remote-host:{}", host.host_id)))
+            .test_support()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(rems(0.25))
+            .px(rems(0.36))
+            .py(rems(0.2))
+            .radius(Radius::Md, cx)
+            .hover(|style| style.bg(palette.sidebar_row_hover))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(rems(0.38))
+                    .min_w_0()
+                    .flex_1()
+                    .child(status_indicator)
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(rems(0.8125))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.foreground)
+                            .child(SharedString::from(host_label.clone())),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .flex_shrink_0()
+                    .child(
+                        mergeon_ui::button(SharedString::from(format!(
+                            "remote-host-refresh:{}",
+                            host.host_id
+                        )))
+                        .ghost()
+                        .xs()
+                        .icon(Lucide::RefreshCw)
+                        .tooltip("Refresh repositories")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.model
+                                .update(cx, |model, cx| {
+                                    model.refresh_remote_host_repos(&refresh_id, cx)
+                                })
+                                .detach();
+                        })),
+                    )
+                    .when(host.allows_browse, |this| {
+                        this.child(
+                            mergeon_ui::button(SharedString::from(format!(
+                                "remote-host-browse:{}",
+                                host.host_id
+                            )))
+                            .ghost()
+                            .xs()
+                            .icon(Lucide::FolderSearch2)
+                            .tooltip("Browse path…")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.handle_browse_remote_path(
+                                    browse_id.clone(),
+                                    browse_label.clone(),
+                                    cx,
+                                );
+                            })),
+                        )
+                    })
+                    .child(
+                        mergeon_ui::button(SharedString::from(format!(
+                            "remote-host-forget:{}",
+                            host.host_id
+                        )))
+                        .ghost()
+                        .xs()
+                        .icon(Lucide::Trash)
+                        .tooltip("Forget machine")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.model
+                                .update(cx, |model, cx| {
+                                    model.remove_paired_remote_host(&forget_id, cx)
+                                })
+                                .detach();
+                        })),
+                    ),
+            )
+            .context_menu_items(move |_, _| {
+                let mut items = Vec::new();
+                let refresh_model = menu_model.clone();
+                let refresh_host = menu_host_id.clone();
+                items.push(
+                    MenuItem::new("Refresh repositories")
+                        .icon(Lucide::RefreshCw)
+                        .on_click(move |_, cx| {
+                            refresh_model
+                                .update(cx, |model, cx| {
+                                    model.refresh_remote_host_repos(&refresh_host, cx)
+                                })
+                                .detach();
+                        }),
+                );
+                if menu_allows_browse {
+                    let browse_model = menu_model.clone();
+                    let browse_host = menu_host_id.clone();
+                    let browse_title = format!("Browse repository on {menu_host_label}");
+                    items.push(
+                        MenuItem::new("Browse path…")
+                            .icon(Lucide::FolderSearch2)
+                            .on_click(move |_, cx| {
+                                let prompt = browse_model.update(cx, |model, cx| {
+                                    model.prompt(
+                                        PromptOptions {
+                                            title: Some(browse_title.clone()),
+                                            description: Some(
+                                                "Enter the path to a Git repository on this remote machine."
+                                                    .to_string(),
+                                            ),
+                                            confirm_text: Some("Open".to_string()),
+                                            cancel_text: Some("Cancel".to_string()),
+                                            placeholder: Some(
+                                                "/home/ubuntu/proyectos/app".to_string(),
+                                            ),
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                    )
+                                });
+                                let model_for_task = browse_model.clone();
+                                let host_for_task = browse_host.clone();
+                                cx.spawn(async move |cx| {
+                                    let answer = prompt.await;
+                                    if !answer.confirmed {
+                                        return;
+                                    }
+                                    let Some(path) =
+                                        answer.value.filter(|value| !value.trim().is_empty())
+                                    else {
+                                        return;
+                                    };
+                                    model_for_task.update(cx, |model, cx| {
+                                        model
+                                            .browse_remote_repo_path(&host_for_task, path, cx)
+                                            .detach();
+                                    });
+                                })
+                                .detach();
+                            }),
+                    );
+                }
+                items.push(MenuItem::separator());
+                let forget_model = menu_model.clone();
+                let forget_host = menu_host_id.clone();
+                items.push(
+                    MenuItem::new("Forget machine")
+                        .icon(Lucide::Trash)
+                        .danger()
+                        .on_click(move |_, cx| {
+                            forget_model
+                                .update(cx, |model, cx| {
+                                    model.remove_paired_remote_host(&forget_host, cx)
+                                })
+                                .detach();
+                        }),
+                );
+                items
+            });
+
+        let repos_body: AnyElement = match catalog {
+            RemoteCatalogState::Ready(list) => {
+                if list.repos.is_empty() {
+                    div()
+                        .pl(rems(0.9))
+                        .child(Self::sidebar_note("No repositories exposed", cx))
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.075))
+                        .pl(rems(0.85))
+                        .children(list.repos.into_iter().map(|repo| {
+                            self.render_remote_repo_row(&host.host_id, repo, window, cx)
+                        }))
+                        .into_any_element()
+                }
+            }
+            RemoteCatalogState::Error(err) => {
+                let retry_id = host.host_id.clone();
+                div()
+                    .pl(rems(0.9))
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.3))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "remote-host-error:{}",
+                                host.host_id
+                            )))
+                            .test_support()
+                            .text_size(rems(0.72))
+                            .line_height(relative(1.35))
+                            .text_color(palette.destructive)
+                            .child(SharedString::from(err)),
+                    )
+                    .child(
+                        div().flex().child(
+                            mergeon_ui::button(SharedString::from(format!(
+                                "remote-host-retry:{}",
+                                host.host_id
+                            )))
+                            .outline()
+                            .xs()
+                            .label("Retry")
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.model
+                                        .update(cx, |model, cx| {
+                                            model.refresh_remote_host_repos(&retry_id, cx)
+                                        })
+                                        .detach();
+                                },
+                            )),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            RemoteCatalogState::Loading => div()
+                .pl(rems(0.9))
+                .child(Self::sidebar_note("Connecting…", cx))
+                .into_any_element(),
+            RemoteCatalogState::Idle => div().into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(rems(0.1))
+            .child(host_row)
+            .child(repos_body)
+    }
+
+    fn render_remote_repo_row(
+        &self,
+        host_id: &str,
+        repo: RemoteRepoDescriptor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let palette = *cx.palette();
+        let mono = cx.theme().mono_font_family.clone();
+        let open_host_id = host_id.to_string();
+        let open_repo = repo.clone();
+        let has_diff_stats = repo.additions > 0 || repo.deletions > 0;
+        let branch = if repo.current_branch.trim().is_empty() {
+            "HEAD".to_string()
+        } else {
+            repo.current_branch.clone()
+        };
+
+        Self::tree_row(
+            SharedString::from(format!("remote-repo:{host_id}:{}", repo.id)),
+            window,
+            cx,
+        )
+        .accessibility_label(format!("Remote repository {}", repo.name))
+        .flex_col()
+        .items_stretch()
+        .gap(rems(0.15))
+        .py(rems(0.28))
+        .hover(|style| style.bg(palette.sidebar_row_hover))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.model.update(cx, |model, cx| {
+                model.open_remote_repository(&open_host_id, open_repo.clone(), cx);
+            });
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(rems(0.35))
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.35))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            mergeon_ui::icon(Lucide::FolderGit2)
+                                .size(px(13.))
+                                .tone(IconTone::Muted),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(rems(0.8125))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(SharedString::from(repo.name)),
+                        ),
+                )
+                .when(repo.is_dirty, |this| {
+                    this.child(
+                        div()
+                            .flex_shrink_0()
+                            .size(rems(0.4))
+                            .rounded_full()
+                            .bg(palette.warning),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(rems(0.35))
+                .pl(rems(1.15))
+                .min_w_0()
+                .child(
+                    mergeon_ui::badge(branch)
+                        .variant(BadgeVariant::Secondary)
+                        .size(BadgeSize::Sm)
+                        .max_w(px(110.))
+                        .truncate(),
+                )
+                .when(has_diff_stats, |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .flex_shrink_0()
+                            .font_family(mono)
+                            .text_size(px(10.5))
+                            .when(repo.additions > 0, |this| {
+                                this.child(
+                                    div()
+                                        .text_color(palette.diff_add_sign)
+                                        .child(SharedString::from(format!("+{}", repo.additions))),
+                                )
+                            })
+                            .when(repo.deletions > 0, |this| {
+                                this.child(
+                                    div()
+                                        .text_color(palette.diff_del_sign)
+                                        .child(SharedString::from(format!("-{}", repo.deletions))),
+                                )
+                            }),
+                    )
+                }),
+        )
     }
 
     fn render_github(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1536,6 +2119,7 @@ impl Render for HomeView {
 
         let workspaces = self.render_workspaces(window, cx);
         let repositories = self.render_repositories(window, cx);
+        let remote_machines = self.render_remote_machines(window, cx);
         let github = self.render_github(cx);
         let main = self.render_main(window, cx);
 
@@ -1574,7 +2158,8 @@ impl Render for HomeView {
                             .px(px(12.))
                             .py(rems(0.5))
                             .children(workspaces)
-                            .child(repositories),
+                            .child(repositories)
+                            .child(remote_machines),
                     )
                     .vertical_scrollbar(&self.tree_scroll),
             )

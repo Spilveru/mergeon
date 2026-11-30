@@ -161,6 +161,7 @@ pub mod github;
 pub mod history;
 pub mod progress;
 pub mod pull_requests;
+pub mod remote_watch;
 pub mod repositories;
 pub mod repository_sync;
 pub mod settings;
@@ -184,7 +185,8 @@ pub use git_client::{GitMutation, GitOperation};
 pub use mergeon_model::repositories::RepoWorkspace;
 pub use mergeon_store::{
     ACTION_DIALOGS_KEY, ActionDefaults, ActionDialogMode, ActionDialogs, FetchActionDefaults,
-    PullActionDefaults, PushActionDefaults, RemoteAction,
+    PairedRemoteHost, PullActionDefaults, PushActionDefaults, RemoteAction, RemoteExposureMode,
+    RemoteWatchHostSettings,
 };
 pub use model::{
     AppEvent, AppModel, EventReceiver, OpenRepository, Repositories, backend_with_events,
@@ -193,6 +195,7 @@ pub use model::{
 pub use pull_requests::{
     GitHubRemote, PullRequestCheckout, PullRequestItem, PullRequestsAvailability, RepoPullRequests,
 };
+pub use remote_watch::{OpenRemoteRepoTab, RemoteCatalogState};
 pub use repositories::AddRepository;
 pub use repository_sync::{SyncOutcome, SyncRequest};
 pub use shell::{

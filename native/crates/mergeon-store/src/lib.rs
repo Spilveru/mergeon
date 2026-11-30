@@ -43,9 +43,11 @@ pub use schema::{
 pub use settings::{
     ACTION_DEFAULTS_KEY, ACTION_DIALOGS_KEY, ActionDefaults, ActionDialogMode, ActionDialogs,
     CommitViewSettings, CommitViewUpdate, DEFAULT_AUTO_FETCH_INTERVAL_MINUTES,
-    DEFAULT_MAX_RECENT_REPOS, DiffViewMode, EXTERNAL_EDITOR_KEY, ExternalEditorSettings,
-    FetchActionDefaults, KEYBOARD_SHORTCUTS_KEY, PullActionDefaults, PushActionDefaults,
-    RemoteAction, SKIP_ACTION_DIALOGS_KEY, Settings, SettingsUpdate, SidebarSections,
+    DEFAULT_MAX_RECENT_REPOS, DEFAULT_REMOTE_WATCH_MAX_DEPTH, DEFAULT_REMOTE_WATCH_PORT,
+    DiffViewMode, EXTERNAL_EDITOR_KEY, ExternalEditorSettings, FetchActionDefaults,
+    KEYBOARD_SHORTCUTS_KEY, PAIRED_REMOTE_HOSTS_KEY, PairedRemoteHost, PullActionDefaults,
+    PushActionDefaults, REMOTE_WATCH_HOST_KEY, RemoteAction, RemoteExposureMode,
+    RemoteWatchHostSettings, SKIP_ACTION_DIALOGS_KEY, Settings, SettingsUpdate, SidebarSections,
     SidebarSectionsUpdate, Theme,
 };
 pub use store::{ElectronImport, LoadReport, LoadStatus, Store, StoreOptions};

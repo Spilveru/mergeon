@@ -1,0 +1,22 @@
+[package]
+name = "mergeon-remote-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+mergeon-git-query.workspace = true
+mergeon-observe.workspace = true
+mergeon-remote-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq = "3.4"
+url = "2.5"
+
+[dev-dependencies]
+mergeon-remote-host.workspace = true
+tempfile.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

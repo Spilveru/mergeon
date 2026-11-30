@@ -32,6 +32,7 @@ mod parts;
 mod path_field;
 mod preferences;
 mod readme;
+mod remote_watch;
 mod settings;
 mod shortcuts;
 
@@ -64,6 +65,7 @@ pub use path_field::{RepositoryPathField, open_repository_path_dialog};
 pub use preferences::{
     PreferencesPanel, PreferencesSection, editor_options, open_preferences_dialog,
 };
+pub use remote_watch::RemoteWatchPanel;
 pub use settings::{SettingsEvent, SettingsSection, SettingsView};
 pub use shortcuts::{SHORTCUT_RECORDER_CONTEXT, ShortcutsPanel, combo_from_keystroke};
 
