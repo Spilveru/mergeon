@@ -9,7 +9,6 @@ publish.workspace = true
 anyhow.workspace = true
 log.workspace = true
 mergeon-git-query.workspace = true
-mergeon-runtime.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

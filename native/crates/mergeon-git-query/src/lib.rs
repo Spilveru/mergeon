@@ -50,7 +50,10 @@ pub use branches::{
     Branch, BranchTracking, BranchesOverview, UpstreamTrack, get_branches,
     parse_branch_tracking_refs, parse_upstream_track,
 };
-pub use commit_log::{Commit, CommitLogOptions, CommitSearchOptions, get_commits, search_commits};
+pub use commit_log::{
+    Commit, CommitLogOptions, CommitSearchOptions, get_commits, get_standard_ref_commits,
+    search_commits,
+};
 pub use commit_template::{
     CommitTemplateRead, CommitTemplateStamp, MAX_COMMIT_TEMPLATE_BYTES, get_commit_template,
     read_commit_template_if_changed,

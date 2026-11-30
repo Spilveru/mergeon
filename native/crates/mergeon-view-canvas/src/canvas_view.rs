@@ -41,8 +41,8 @@ use crate::anim::CanvasAnimator;
 use crate::camera::{Camera, DEFAULT_ZOOM, ZoomTier};
 use crate::colors::resolve_color;
 use crate::layout::{
-    BranchBadge, BranchBadgeKind, CanvasOrientation, CanvasRect, CanvasScene, CommitCardNode,
-    FileSatelliteNode, split_path,
+    BranchBadge, BranchBadgeKind, CanvasManualOffsets, CanvasOrientation, CanvasRect, CanvasScene,
+    CommitCardNode, FileSatelliteNode, compact_dir_prefix, eval_cubic_bezier, split_path,
 };
 
 /// Events emitted by [`CanvasView`] to its host shell.
@@ -94,6 +94,16 @@ impl DiffPresentation {
 
 /// How long the "Live updated" badge stays visible after an in-place live refresh.
 const LIVE_DIFF_BADGE_DURATION: Duration = Duration::from_millis(3500);
+/// Cursor movement threshold in screen pixels before a press turns into a drag.
+const DRAG_THRESHOLD_PX: f32 = 4.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CanvasDragTarget {
+    Pan,
+    Commit(String),
+    WorkingHub,
+    Satellite(String),
+}
 
 #[derive(Debug, Clone)]
 struct DiffSiblingFile {
@@ -132,6 +142,7 @@ pub struct CanvasView {
     last_heartbeat_ms: Option<u64>,
 
     orientation: CanvasOrientation,
+    manual_offsets: CanvasManualOffsets,
     scene: CanvasScene,
     camera: Camera,
     animator: CanvasAnimator,
@@ -141,9 +152,11 @@ pub struct CanvasView {
     has_framed_initial: bool,
     initial_frame_retries: u8,
 
-    dragging: bool,
+    drag_target: Option<CanvasDragTarget>,
+    drag_start_pos: Point<Pixels>,
     drag_last_pos: Point<Pixels>,
     drag_moved: bool,
+    suppress_next_click: bool,
 
     highlighted_branch: Option<BranchHighlight>,
     hovered_branch: Option<BranchHighlight>,
@@ -199,6 +212,7 @@ impl CanvasView {
             load_error: None,
             last_heartbeat_ms: None,
             orientation,
+            manual_offsets: CanvasManualOffsets::default(),
             scene,
             camera: Camera::new(),
             animator: CanvasAnimator::new(false),
@@ -206,9 +220,11 @@ impl CanvasView {
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             has_framed_initial: false,
             initial_frame_retries: 0,
-            dragging: false,
+            drag_target: None,
+            drag_start_pos: Point::default(),
             drag_last_pos: Point::default(),
             drag_moved: false,
+            suppress_next_click: false,
             highlighted_branch: None,
             hovered_branch: None,
             inspector: None,
@@ -375,12 +391,43 @@ impl CanvasView {
     // -----------------------------------------------------------------------
 
     fn rebuild_scene(&mut self) {
-        self.scene = CanvasScene::build(&self.snapshot, self.orientation);
+        self.scene =
+            CanvasScene::build_with_offsets(&self.snapshot, self.orientation, &self.manual_offsets);
         if let Some(highlight) = &mut self.highlighted_branch {
             highlight.lineage = self.scene.lineage_hashes(&highlight.tip_hash);
         }
         if let Some(hovered) = &mut self.hovered_branch {
             hovered.lineage = self.scene.lineage_hashes(&hovered.tip_hash);
+        }
+    }
+
+    fn start_drag(
+        &mut self,
+        target: CanvasDragTarget,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        self.drag_target = Some(target);
+        self.drag_start_pos = position;
+        self.drag_last_pos = position;
+        self.drag_moved = false;
+        self.suppress_next_click = false;
+        cx.notify();
+    }
+
+    fn take_suppressed_click(&mut self) -> bool {
+        let suppressed = self.suppress_next_click;
+        self.suppress_next_click = false;
+        suppressed
+    }
+
+    fn reset_manual_layout(&mut self, cx: &mut Context<Self>) {
+        if !self.manual_offsets.is_empty() {
+            self.manual_offsets.clear();
+            self.rebuild_scene();
+            cx.notify();
         }
     }
 
@@ -428,15 +475,38 @@ impl CanvasView {
 
     fn hero_world_focus(&self) -> (f32, f32) {
         let head = self.scene.head_pos;
+        let hub = &self.scene.working_hub;
+        let hub_c = hub.hub_rect.center();
         match self.orientation {
             CanvasOrientation::Horizontal => {
-                if self.scene.working_hub.is_clean() {
-                    (head.0 + 40.0, head.1 + 48.0)
+                if hub.is_clean() {
+                    ((head.0 + hub_c.0) * 0.5 - 40.0, head.1 + 48.0)
                 } else {
-                    (head.0 + 130.0, head.1 + 36.0)
+                    ((head.0 + hub_c.0) * 0.5 + 30.0, head.1 + 36.0)
                 }
             }
-            CanvasOrientation::Vertical => (head.0 + 120.0, head.1 + 60.0),
+            CanvasOrientation::Vertical => {
+                // Keep the top-most satellite / Working Tree Hub comfortably
+                // below the top HUD bar while keeping HEAD clearly visible.
+                let mut cluster_top = hub.hub_rect.y;
+                for sat in &hub.satellites {
+                    cluster_top = cluster_top.min(sat.rect.y);
+                }
+                let focus_x = if hub.is_clean() {
+                    head.0 + 130.0
+                } else {
+                    head.0 + 210.0
+                };
+                let (_, vh) = self.viewport_size();
+                let desired_top_margin = 92.0;
+                let max_focus_y_for_top = if vh > 160.0 {
+                    cluster_top + vh * 0.5 - desired_top_margin
+                } else {
+                    cluster_top + 280.0
+                };
+                let ideal_y = (head.1 * 0.55 + hub_c.1 * 0.45) + 32.0;
+                (focus_x, ideal_y.min(max_focus_y_for_top))
+            }
         }
     }
 
@@ -498,6 +568,7 @@ impl CanvasView {
 
     fn toggle_orientation(&mut self, cx: &mut Context<Self>) {
         self.orientation = self.orientation.toggle();
+        self.manual_offsets.clear();
         self.rebuild_scene();
         self.center_on_head(cx);
     }
@@ -886,6 +957,10 @@ impl CanvasView {
                 cx.stop_propagation();
                 self.toggle_orientation(cx);
             }
+            "r" if !self.manual_offsets.is_empty() => {
+                cx.stop_propagation();
+                self.reset_manual_layout(cx);
+            }
             "d" if self.diff_drawer.is_some() => {
                 cx.stop_propagation();
                 self.toggle_diff_presentation(cx);
@@ -933,7 +1008,7 @@ impl CanvasView {
         let viewport_cell = Rc::clone(&self.viewport_bounds);
         let highlighted = self.active_branch_highlight().cloned();
         let wire_phase = self.animator.wire_flow_phase(now);
-        let dragging = self.dragging;
+        let dragging = self.drag_target.is_some();
         let view_entity = cx.entity().clone();
 
         // Pre-resolve colors and animation states for the paint closure.
@@ -965,8 +1040,8 @@ impl CanvasView {
                 bounds
             },
             move |bounds, _, window, _| {
-                // Global mouse drag tracking while panning so dragging stays smooth
-                // even if cursor passes quickly over cards or window edges.
+                // Global mouse drag tracking for camera panning and draggable canvas nodes
+                // so dragging stays smooth even if the cursor passes rapidly over cards.
                 if dragging {
                     let entity_move = view_entity.clone();
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
@@ -974,15 +1049,48 @@ impl CanvasView {
                             return;
                         }
                         entity_move.update(cx, |this, cx| {
-                            if !this.dragging {
+                            let Some(target) = this.drag_target.clone() else {
+                                return;
+                            };
+                            let total_dx = f32::from(event.position.x - this.drag_start_pos.x);
+                            let total_dy = f32::from(event.position.y - this.drag_start_pos.y);
+                            if !this.drag_moved && total_dx.hypot(total_dy) < DRAG_THRESHOLD_PX {
                                 return;
                             }
                             let dx = f32::from(event.position.x - this.drag_last_pos.x);
                             let dy = f32::from(event.position.y - this.drag_last_pos.y);
-                            if dx.abs() > 0.5 || dy.abs() > 0.5 {
+                            if dx.abs() > 0.25 || dy.abs() > 0.25 {
                                 this.drag_moved = true;
                                 this.drag_last_pos = event.position;
-                                this.camera.pan_by(dx, dy);
+                                let zoom = this.camera.zoom.max(0.05);
+                                match target {
+                                    CanvasDragTarget::Pan => {
+                                        this.camera.pan_by(dx, dy);
+                                    }
+                                    CanvasDragTarget::Commit(hash) => {
+                                        this.suppress_next_click = true;
+                                        this.manual_offsets.translate_commit(
+                                            &hash,
+                                            dx / zoom,
+                                            dy / zoom,
+                                        );
+                                        this.rebuild_scene();
+                                    }
+                                    CanvasDragTarget::WorkingHub => {
+                                        this.suppress_next_click = true;
+                                        this.manual_offsets.translate_hub(dx / zoom, dy / zoom);
+                                        this.rebuild_scene();
+                                    }
+                                    CanvasDragTarget::Satellite(path) => {
+                                        this.suppress_next_click = true;
+                                        this.manual_offsets.translate_satellite(
+                                            &path,
+                                            dx / zoom,
+                                            dy / zoom,
+                                        );
+                                        this.rebuild_scene();
+                                    }
+                                }
                                 cx.notify();
                             }
                         });
@@ -994,11 +1102,13 @@ impl CanvasView {
                             return;
                         }
                         entity_up.update(cx, |this, cx| {
-                            if this.dragging {
+                            if let Some(target) = this.drag_target.take() {
                                 let was_click = !this.drag_moved;
-                                this.dragging = false;
                                 this.drag_moved = false;
-                                if was_click && this.highlighted_branch.is_some() {
+                                if was_click
+                                    && matches!(target, CanvasDragTarget::Pan)
+                                    && this.highlighted_branch.is_some()
+                                {
                                     this.highlighted_branch = None;
                                 }
                                 cx.notify();
@@ -1084,10 +1194,14 @@ impl CanvasView {
                         }
                     }
 
-                    // 3. Animated Dashed Live Wire: HEAD -> Working Tree Hub
+                    // 3. Animated Dashed Live Cubic Bézier Wire: HEAD -> Working Tree Hub
                     let (wire_start_w, wire_end_w) = scene.working_hub.wire_from_head;
+                    let wire_c1_w = scene.working_hub.wire_ctrl1;
+                    let wire_c2_w = scene.working_hub.wire_ctrl2;
                     let wire_start = to_screen(wire_start_w);
                     let wire_end = to_screen(wire_end_w);
+                    let wire_c1 = to_screen(wire_c1_w);
+                    let wire_c2 = to_screen(wire_c2_w);
                     let hub_dirty = !scene.working_hub.is_clean();
                     let wire_base_color: Hsla = if hub_dirty {
                         palette.primary.into()
@@ -1099,7 +1213,7 @@ impl CanvasView {
                         let mut wire_glow =
                             PathBuilder::stroke(px((5.5 * camera.zoom).clamp(3.0, 8.0)));
                         wire_glow.move_to(wire_start);
-                        wire_glow.line_to(wire_end);
+                        wire_glow.cubic_bezier_to(wire_end, wire_c1, wire_c2);
                         if let Ok(path) = wire_glow.build() {
                             window.paint_path(path, with_alpha(palette.primary, 0.14));
                         }
@@ -1110,17 +1224,25 @@ impl CanvasView {
                     let mut wire = PathBuilder::stroke(px((2.0 * camera.zoom).clamp(1.2, 3.0)))
                         .dash_array(&[px(dash), px(gap)]);
                     wire.move_to(wire_start);
-                    wire.line_to(wire_end);
+                    wire.cubic_bezier_to(wire_end, wire_c1, wire_c2);
                     if let Ok(path) = wire.build() {
                         window.paint_path(path, wire_base_color);
                     }
 
-                    // Active flow energy beads gliding from HEAD toward Working Tree Hub
+                    // Active flow energy beads gliding smoothly along the cubic Bézier curve
                     if let Some(phase) = wire_phase {
                         for k in 0..3 {
                             let t = (phase + k as f32 / 3.0).fract();
-                            let bx = wire_start.x + (wire_end.x - wire_start.x) * t;
-                            let by = wire_start.y + (wire_end.y - wire_start.y) * t;
+                            let bead_w = eval_cubic_bezier(
+                                wire_start_w,
+                                wire_c1_w,
+                                wire_c2_w,
+                                wire_end_w,
+                                t,
+                            );
+                            let bead_p = to_screen(bead_w);
+                            let bx = bead_p.x;
+                            let by = bead_p.y;
                             let bead_r = (3.5 * camera.zoom).clamp(2.0, 5.5);
                             let halo_r = bead_r * 2.4;
                             window.paint_quad(quad(
@@ -1149,19 +1271,23 @@ impl CanvasView {
                     }
 
                     // 4. Hub -> File Satellite delicate curved connectors & glow halos
-                    let hub_out_w = (
-                        scene.working_hub.hub_rect.right(),
-                        scene.working_hub.hub_rect.center().1,
-                    );
-                    let hub_out = to_screen(hub_out_w);
                     for (idx, sat) in scene.working_hub.satellites.iter().enumerate() {
-                        if !sat.rect.expanded(80.0).intersects(&world_viewport) {
+                        if !sat.rect.expanded(120.0).intersects(&world_viewport)
+                            && !scene
+                                .working_hub
+                                .hub_rect
+                                .expanded(120.0)
+                                .intersects(&world_viewport)
+                        {
                             continue;
                         }
+                        let hub_out = to_screen(sat.hub_exit);
                         let anchor = to_screen(sat.anchor);
-                        let dx = (f32::from(anchor.x - hub_out.x)).abs().max(24.0);
-                        let c1 = point(hub_out.x + px(dx * 0.48), hub_out.y);
-                        let c2 = point(anchor.x - px(dx * 0.42), anchor.y);
+                        let raw_dx = f32::from(anchor.x - hub_out.x);
+                        let dir = if raw_dx >= 0.0 { 1.0 } else { -1.0 };
+                        let dx = raw_dx.abs().max(28.0);
+                        let c1 = point(hub_out.x + px(dir * dx * 0.48), hub_out.y);
+                        let c2 = point(anchor.x - px(dir * dx * 0.42), anchor.y);
 
                         let (conn_color, conn_width) = match sat_glows[idx] {
                             Some((kind, intensity)) => {
@@ -1411,7 +1537,12 @@ impl CanvasView {
             Some(InspectorPanel::Commit(hash)) if hash == &commit.full_hash
         );
 
+        let full_hash_drag = commit.full_hash.clone();
         let full_hash_click = commit.full_hash.clone();
+        let is_being_dragged = matches!(
+            &self.drag_target,
+            Some(CanvasDragTarget::Commit(hash)) if hash == &commit.full_hash && self.drag_moved
+        );
         let (sx, sy) = self
             .camera
             .world_to_screen((commit.card_rect.x, commit.card_rect.y));
@@ -1448,19 +1579,34 @@ impl CanvasView {
                         with_alpha(palette.card, 0.94)
                     })
                     .border_1()
-                    .border_color(if selected || commit.is_head {
+                    .border_color(if selected || commit.is_head || is_being_dragged {
                         accent
                     } else {
                         palette.border_base.into()
                     })
                     .when(dimmed, |el| el.opacity(0.24))
-                    .cursor_pointer()
+                    .when(is_being_dragged, |el| el.cursor_grabbing())
+                    .when(!is_being_dragged, |el| el.cursor_grab())
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.start_drag(
+                                CanvasDragTarget::Commit(full_hash_drag.clone()),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
+                        if this.take_suppressed_click() {
+                            return;
+                        }
                         this.select_commit(full_hash_click.clone(), cx);
                     }))
                     .child(
@@ -1560,11 +1706,26 @@ impl CanvasView {
                     })
                     .when(dimmed, |el| el.opacity(0.26))
                     .overflow_hidden()
-                    .cursor_pointer()
+                    .when(is_being_dragged, |el| el.cursor_grabbing())
+                    .when(!is_being_dragged, |el| el.cursor_grab())
                     .flex()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.start_drag(
+                                CanvasDragTarget::Commit(full_hash_drag.clone()),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
+                        if this.take_suppressed_click() {
+                            return;
+                        }
                         this.select_commit(full_hash_click.clone(), cx);
                     }))
                     // Colored left accent spine
@@ -1811,14 +1972,31 @@ impl CanvasView {
                 )
                 .blur_radius(px(16.0)),
             ])
-            .cursor_pointer()
+            .when(
+                matches!(self.drag_target, Some(CanvasDragTarget::WorkingHub)) && self.drag_moved,
+                |el| el.cursor_grabbing(),
+            )
+            .when(
+                !(matches!(self.drag_target, Some(CanvasDragTarget::WorkingHub))
+                    && self.drag_moved),
+                |el| el.cursor_grab(),
+            )
             .flex()
             .flex_col()
             .justify_between()
             .gap(px(6.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.start_drag(CanvasDragTarget::WorkingHub, event.position, window, cx);
+                }),
+            )
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
+                if this.take_suppressed_click() {
+                    return;
+                }
                 if this.snapshot.working_tree.files.len() == 1 {
                     let entry = this.snapshot.working_tree.files[0].clone();
                     this.open_working_file_diff(&entry, entry.staged && !entry.unstaged, cx);
@@ -1947,7 +2125,13 @@ impl CanvasView {
             palette.border_base.into()
         };
 
+        let path_drag = sat.path.clone();
         let path_click = sat.path.clone();
+        let compact_dir = compact_dir_prefix(&sat.dir_prefix, 28);
+        let is_being_dragged = matches!(
+            &self.drag_target,
+            Some(CanvasDragTarget::Satellite(p)) if p == &sat.path && self.drag_moved
+        );
 
         div()
             .id(SharedString::from(format!("canvas-sat-{}", sat.path)))
@@ -1965,19 +2149,38 @@ impl CanvasView {
                 palette.card
             })
             .border_1()
-            .border_color(border_color)
+            .border_color(if is_being_dragged {
+                Hsla::from(palette.primary)
+            } else {
+                border_color
+            })
             .shadow(vec![
                 BoxShadow::new(px(0.0), px(2.0), palette.shadow_raised.into()).blur_radius(px(6.0)),
             ])
-            .cursor_pointer()
+            .when(is_being_dragged, |el| el.cursor_grabbing())
+            .when(!is_being_dragged, |el| el.cursor_grab())
             .flex()
             .flex_col()
             .justify_between()
             .gap(px(5.0))
             .tooltip(mergeon_ui::tooltip(sat.path.clone()))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.start_drag(
+                        CanvasDragTarget::Satellite(path_drag.clone()),
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
+                if this.take_suppressed_click() {
+                    return;
+                }
                 if let Some(entry) = this
                     .snapshot
                     .working_tree
@@ -2017,13 +2220,13 @@ impl CanvasView {
                                             .text_color(palette.text_1)
                                             .child(sat.basename.clone()),
                                     )
-                                    .when(!sat.dir_prefix.is_empty(), |el| {
+                                    .when(!compact_dir.is_empty(), |el| {
                                         el.child(
                                             div()
                                                 .truncate()
                                                 .text_size(text::MICRO)
                                                 .text_color(palette.text_3)
-                                                .child(sat.dir_prefix.clone()),
+                                                .child(compact_dir),
                                         )
                                     }),
                             ),
@@ -2393,6 +2596,21 @@ impl CanvasView {
                         this.center_on_head(cx);
                     })),
             )
+            // Tidy layout reset (appears when any card/hub/satellite has been dragged)
+            .when(!self.manual_offsets.is_empty(), |el| {
+                el.child(
+                    mergeon_ui::button("canvas-tidy-layout")
+                        .ghost()
+                        .xs()
+                        .icon(Lucide::RotateCcw)
+                        .label("Tidy")
+                        .tooltip("Reset moved cards to automatic layout (R)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.reset_manual_layout(cx);
+                        })),
+                )
+            })
             .child(div().w(px(1.0)).h(px(14.0)).bg(palette.border))
             // Zoom - / 100% / +
             .child(
@@ -3643,15 +3861,19 @@ impl Render for CanvasView {
                     .relative()
                     .size_full()
                     .overflow_hidden()
-                    .cursor_grab()
+                    .when(
+                        matches!(self.drag_target, Some(CanvasDragTarget::Pan)) && self.drag_moved,
+                        |el| el.cursor_grabbing(),
+                    )
+                    .when(
+                        !(matches!(self.drag_target, Some(CanvasDragTarget::Pan))
+                            && self.drag_moved),
+                        |el| el.cursor_grab(),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            window.focus(&this.focus_handle, cx);
-                            this.dragging = true;
-                            this.drag_last_pos = event.position;
-                            this.drag_moved = false;
-                            cx.notify();
+                            this.start_drag(CanvasDragTarget::Pan, event.position, window, cx);
                         }),
                     )
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {

@@ -7,7 +7,8 @@ use std::sync::RwLock;
 
 use anyhow::{Result, anyhow, bail};
 use mergeon_git_query::{
-    CommitLogOptions, get_commits, get_status, get_working_tree_stats, is_valid_repository,
+    CommitLogOptions, get_standard_ref_commits, get_status, get_working_tree_stats,
+    is_valid_repository,
 };
 use mergeon_remote_protocol::{ExposureMode, RemoteRepoDescriptor, sha256_hex};
 use serde_json::Value;
@@ -406,7 +407,7 @@ pub fn describe_repository(canonical_path: &Path) -> Result<RemoteRepoDescriptor
         (0, 0)
     };
 
-    let last_commit = get_commits(
+    let last_commit = get_standard_ref_commits(
         canonical_path,
         &CommitLogOptions {
             max_count: Some(1),

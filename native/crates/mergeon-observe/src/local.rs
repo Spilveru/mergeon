@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::anyhow;
 use mergeon_git_query::{
     CommitLogOptions, DiffOptions, DiffPayload, FileChange, get_branches, get_commit_diff,
-    get_commit_files, get_commits, get_diff, get_status, get_working_tree_stats,
+    get_commit_files, get_diff, get_standard_ref_commits, get_status, get_working_tree_stats,
 };
 
 use crate::{
@@ -26,7 +26,7 @@ pub fn read_local_snapshot(repo_path: &Path, commit_limit: u32) -> anyhow::Resul
     let stats = get_working_tree_stats(repo_path, &status.not_added).map_err(|e| anyhow!("{e}"))?;
     let working_tree = build_working_tree_snapshot(&status, &stats);
     let branches = get_branches(repo_path).unwrap_or_default();
-    let commits = get_commits(
+    let commits = get_standard_ref_commits(
         repo_path,
         &CommitLogOptions {
             max_count: Some(commit_limit),

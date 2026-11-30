@@ -19,29 +19,77 @@ use mergeon_observe::{ObserveSnapshot, WorkingFileEntry};
 pub const MAX_VISIBLE_SATELLITES: usize = 14;
 
 /// Commit card dimensions in world units (Standard zoom = 1.0).
-pub const CARD_WIDTH: f32 = 236.0;
-pub const CARD_HEIGHT: f32 = 106.0;
+pub const CARD_WIDTH: f32 = 248.0;
+pub const CARD_HEIGHT: f32 = 114.0;
 
 /// Horizontal orientation spacing.
-pub const H_STEP_X: f32 = 286.0;
-pub const H_LANE_STEP_Y: f32 = 172.0;
+pub const H_STEP_X: f32 = 308.0;
+pub const H_LANE_STEP_Y: f32 = 192.0;
 pub const H_CARD_OFFSET_Y: f32 = 18.0;
 
 /// Vertical orientation spacing.
-pub const V_STEP_Y: f32 = 144.0;
-pub const V_LANE_STEP_X: f32 = 300.0;
+pub const V_STEP_Y: f32 = 162.0;
+pub const V_LANE_STEP_X: f32 = 322.0;
 pub const V_CARD_OFFSET_X: f32 = 22.0;
 
 /// Working Tree Hub dimensions.
-pub const HUB_WIDTH: f32 = 232.0;
-pub const HUB_HEIGHT: f32 = 94.0;
+pub const HUB_WIDTH: f32 = 236.0;
+pub const HUB_HEIGHT: f32 = 96.0;
+/// Minimum world-unit clearance between the commit graph and the Working Tree cluster.
+pub const HUB_CLEARANCE: f32 = 56.0;
 
 /// File satellite card dimensions.
-pub const SATELLITE_WIDTH: f32 = 228.0;
+pub const SATELLITE_WIDTH: f32 = 236.0;
 pub const SATELLITE_HEIGHT: f32 = 54.0;
 pub const SATELLITE_GAP_Y: f32 = 12.0;
-pub const SATELLITE_COL_GAP_X: f32 = 20.0;
+pub const SATELLITE_COL_GAP_X: f32 = 22.0;
 pub const OVERFLOW_HEIGHT: f32 = 34.0;
+
+/// User-driven elastic world-space offsets applied on top of the automatic layout.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CanvasManualOffsets {
+    pub commits: HashMap<String, (f32, f32)>,
+    pub hub: (f32, f32),
+    pub satellites: HashMap<String, (f32, f32)>,
+}
+
+impl CanvasManualOffsets {
+    pub fn is_empty(&self) -> bool {
+        self.commits.is_empty()
+            && self.satellites.is_empty()
+            && self.hub.0.abs() < 0.01
+            && self.hub.1.abs() < 0.01
+    }
+
+    pub fn clear(&mut self) {
+        self.commits.clear();
+        self.hub = (0.0, 0.0);
+        self.satellites.clear();
+    }
+
+    pub fn translate_commit(&mut self, full_hash: &str, dx: f32, dy: f32) {
+        let entry = self
+            .commits
+            .entry(full_hash.to_string())
+            .or_insert((0.0, 0.0));
+        entry.0 += dx;
+        entry.1 += dy;
+    }
+
+    pub fn translate_hub(&mut self, dx: f32, dy: f32) {
+        self.hub.0 += dx;
+        self.hub.1 += dy;
+    }
+
+    pub fn translate_satellite(&mut self, path: &str, dx: f32, dy: f32) {
+        let entry = self
+            .satellites
+            .entry(path.to_string())
+            .or_insert((0.0, 0.0));
+        entry.0 += dx;
+        entry.1 += dy;
+    }
+}
 
 /// Primary growth direction of the commit timeline on the canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -225,7 +273,10 @@ pub struct FileSatelliteNode {
     pub additions: u64,
     pub deletions: u64,
     pub rect: CanvasRect,
+    /// Point on the satellite card where its connector terminates.
     pub anchor: (f32, f32),
+    /// Point on the Working Tree Hub where the connector originates.
+    pub hub_exit: (f32, f32),
 }
 
 /// Layout of the Live Working Tree Hub and its orbiting dirty-file satellites.
@@ -234,6 +285,8 @@ pub struct WorkingHubLayout {
     pub hub_pos: (f32, f32),
     pub hub_rect: CanvasRect,
     pub wire_from_head: ((f32, f32), (f32, f32)),
+    pub wire_ctrl1: (f32, f32),
+    pub wire_ctrl2: (f32, f32),
     pub satellites: Vec<FileSatelliteNode>,
     pub overflow_count: usize,
     pub overflow_rect: Option<CanvasRect>,
@@ -272,6 +325,16 @@ impl Default for CanvasScene {
 impl CanvasScene {
     /// Builds a deterministic, GPUI-free canvas scene from an `ObserveSnapshot`.
     pub fn build(snapshot: &ObserveSnapshot, orientation: CanvasOrientation) -> Self {
+        Self::build_with_offsets(snapshot, orientation, &CanvasManualOffsets::default())
+    }
+
+    /// Builds a deterministic canvas scene and applies any user-dragged elastic
+    /// world-space offsets while recomputing all connected Bézier edges and wires.
+    pub fn build_with_offsets(
+        snapshot: &ObserveSnapshot,
+        orientation: CanvasOrientation,
+        offsets: &CanvasManualOffsets,
+    ) -> Self {
         let rows = normalize_and_graph_commits(&snapshot.commits, &snapshot.current_branch);
         let lane_count = graph_lane_count(&rows);
 
@@ -287,7 +350,7 @@ impl CanvasScene {
                 .unwrap_or_else(|| get_graph_color(lane))
                 .to_string();
 
-            let (node_pos, card_rect) = commit_geometry(index, lane, orientation);
+            let (mut node_pos, mut card_rect) = commit_geometry(index, lane, orientation);
             let parents: Vec<String> = row.parents.split_whitespace().map(str::to_string).collect();
             let is_merge = parents.len() > 1;
             let full_hash = if row.full_hash.is_empty() {
@@ -295,6 +358,14 @@ impl CanvasScene {
             } else {
                 row.full_hash.clone()
             };
+
+            if let Some(&(ox, oy)) = offsets.commits.get(&full_hash) {
+                node_pos.0 += ox;
+                node_pos.1 += oy;
+                card_rect.x += ox;
+                card_rect.y += oy;
+            }
+
             let is_head = is_head_commit(row)
                 || snapshot
                     .head_hash
@@ -389,8 +460,24 @@ impl CanvasScene {
         let head_hash = head_node
             .map(|c| c.full_hash.clone())
             .or_else(|| snapshot.head_hash.clone());
+        let base_head_pos = head_node.map_or((0.0, 0.0), |c| {
+            let (ox, oy) = offsets
+                .commits
+                .get(&c.full_hash)
+                .copied()
+                .unwrap_or((0.0, 0.0));
+            (c.node_pos.0 - ox, c.node_pos.1 - oy)
+        });
 
-        let working_hub = layout_working_hub(head_pos, &snapshot.working_tree, orientation);
+        let base_commit_bounds = compute_commit_bounds(&commits, offsets);
+        let working_hub = layout_working_hub(
+            head_pos,
+            base_head_pos,
+            base_commit_bounds,
+            &snapshot.working_tree,
+            orientation,
+            offsets,
+        );
         let bounds = compute_scene_bounds(&commits, &working_hub);
 
         Self {
@@ -539,39 +626,177 @@ fn edge_control_points(
     }
 }
 
+/// Evaluates a cubic Bézier curve at parameter `t` in `[0.0, 1.0]`.
+pub fn eval_cubic_bezier(
+    p0: (f32, f32),
+    c1: (f32, f32),
+    c2: (f32, f32),
+    p3: (f32, f32),
+    t: f32,
+) -> (f32, f32) {
+    let t = t.clamp(0.0, 1.0);
+    let u = 1.0 - t;
+    let tt = t * t;
+    let uu = u * u;
+    let uuu = uu * u;
+    let ttt = tt * t;
+    let x = uuu * p0.0 + 3.0 * uu * t * c1.0 + 3.0 * u * tt * c2.0 + ttt * p3.0;
+    let y = uuu * p0.1 + 3.0 * uu * t * c1.1 + 3.0 * u * tt * c2.1 + ttt * p3.1;
+    (x, y)
+}
+
+/// Computes the base auto-layout bounding box of all commits (excluding manual
+/// drag offsets so dragging a single commit card never jolts the Working Tree).
+fn compute_commit_bounds(
+    commits: &[CommitCardNode],
+    offsets: &CanvasManualOffsets,
+) -> Option<CanvasRect> {
+    let mut bounds: Option<CanvasRect> = None;
+    for commit in commits {
+        let (ox, oy) = offsets
+            .commits
+            .get(&commit.full_hash)
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        let base_pos = (commit.node_pos.0 - ox, commit.node_pos.1 - oy);
+        let base_card = CanvasRect::new(
+            commit.card_rect.x - ox,
+            commit.card_rect.y - oy,
+            commit.card_rect.width,
+            commit.card_rect.height,
+        );
+        let dot_box = CanvasRect::new(base_pos.0 - 16.0, base_pos.1 - 16.0, 32.0, 32.0);
+        let commit_box = base_card.union(&dot_box);
+        bounds = Some(match bounds {
+            Some(acc) => acc.union(&commit_box),
+            None => commit_box,
+        });
+    }
+    bounds
+}
+
+struct CubicBezierWire {
+    start: (f32, f32),
+    end: (f32, f32),
+    ctrl1: (f32, f32),
+    ctrl2: (f32, f32),
+}
+
+/// Computes the cleanest connection point on `hub_rect` and cubic Bézier control
+/// points connecting `head_pos` to the Working Tree Hub.
+fn compute_head_to_hub_wire(
+    head_pos: (f32, f32),
+    hub_rect: CanvasRect,
+    orientation: CanvasOrientation,
+    hub_has_manual_offset: bool,
+) -> CubicBezierWire {
+    let hub_center = hub_rect.center();
+
+    match orientation {
+        CanvasOrientation::Horizontal if !hub_has_manual_offset || hub_rect.x >= head_pos.0 => {
+            let end = (hub_rect.x, hub_center.1);
+            let dx = (end.0 - head_pos.0).abs().max(40.0);
+            let dy = (end.1 - head_pos.1).abs();
+            let handle = (dx * 0.45).min(180.0);
+            // If HEAD is behind newer commits on the same horizontal lane, arch
+            // gently above the lane so the live wire bridges cleanly over cards.
+            let arch = if !hub_has_manual_offset && dy < 18.0 && dx > H_STEP_X * 0.9 {
+                -56.0
+            } else {
+                0.0
+            };
+            CubicBezierWire {
+                start: head_pos,
+                end,
+                ctrl1: (head_pos.0 + handle, head_pos.1 + arch),
+                ctrl2: (end.0 - handle, end.1 + arch),
+            }
+        }
+        CanvasOrientation::Vertical
+            if !hub_has_manual_offset || hub_rect.bottom() <= head_pos.1 =>
+        {
+            let end_x = head_pos.0.clamp(hub_rect.x + 28.0, hub_rect.right() - 28.0);
+            let end = (end_x, hub_rect.bottom());
+            let dy = (head_pos.1 - end.1).abs().max(36.0);
+            let dx = (end.0 - head_pos.0).abs();
+            // If HEAD sits below newer commits on the vertical spine, sweep
+            // cleanly along the left margin so the wire stays clearly legible.
+            if !hub_has_manual_offset && dy > V_STEP_Y * 1.15 && dx < 42.0 {
+                let swing_x = head_pos.0 - 52.0;
+                CubicBezierWire {
+                    start: head_pos,
+                    end,
+                    ctrl1: (swing_x, head_pos.1 - 32.0),
+                    ctrl2: (swing_x, end.1 + 32.0),
+                }
+            } else {
+                let handle = (dy * 0.45).min(140.0);
+                CubicBezierWire {
+                    start: head_pos,
+                    end,
+                    ctrl1: (head_pos.0, head_pos.1 - handle),
+                    ctrl2: (end.0, end.1 + handle),
+                }
+            }
+        }
+        _ => {
+            // Free-dragged hub on an arbitrary side of HEAD: attach to closest hub edge.
+            let vx = hub_center.0 - head_pos.0;
+            let vy = hub_center.1 - head_pos.1;
+            if vx.abs() >= vy.abs() {
+                let end = if vx >= 0.0 {
+                    (hub_rect.x, hub_center.1)
+                } else {
+                    (hub_rect.right(), hub_center.1)
+                };
+                let dir = if vx >= 0.0 { 1.0 } else { -1.0 };
+                let handle = ((end.0 - head_pos.0).abs() * 0.45).clamp(32.0, 180.0);
+                CubicBezierWire {
+                    start: head_pos,
+                    end,
+                    ctrl1: (head_pos.0 + dir * handle, head_pos.1),
+                    ctrl2: (end.0 - dir * handle, end.1),
+                }
+            } else {
+                let end = if vy >= 0.0 {
+                    (hub_center.0, hub_rect.y)
+                } else {
+                    (hub_center.0, hub_rect.bottom())
+                };
+                let dir = if vy >= 0.0 { 1.0 } else { -1.0 };
+                let handle = ((end.1 - head_pos.1).abs() * 0.45).clamp(32.0, 160.0);
+                CubicBezierWire {
+                    start: head_pos,
+                    end,
+                    ctrl1: (head_pos.0, head_pos.1 + dir * handle),
+                    ctrl2: (end.0, end.1 - dir * handle),
+                }
+            }
+        }
+    }
+}
+
+fn satellite_connector_endpoints(
+    hub_rect: CanvasRect,
+    sat_rect: CanvasRect,
+) -> ((f32, f32), (f32, f32)) {
+    let hub_c = hub_rect.center();
+    let sat_c = sat_rect.center();
+    if sat_c.0 >= hub_c.0 {
+        ((hub_rect.right(), hub_c.1), (sat_rect.x, sat_c.1))
+    } else {
+        ((hub_rect.x, hub_c.1), (sat_rect.right(), sat_c.1))
+    }
+}
+
 fn layout_working_hub(
     head_pos: (f32, f32),
+    base_head_pos: (f32, f32),
+    base_commit_bounds: Option<CanvasRect>,
     working_tree: &mergeon_observe::WorkingTreeSnapshot,
     orientation: CanvasOrientation,
+    offsets: &CanvasManualOffsets,
 ) -> WorkingHubLayout {
-    let (hub_pos, hub_rect, wire_from_head, sat_origin_x, sat_center_y) = match orientation {
-        CanvasOrientation::Horizontal => {
-            let hub_x = head_pos.0 + 216.0;
-            let hub_y = head_pos.1;
-            let rect = CanvasRect::new(hub_x, hub_y - HUB_HEIGHT * 0.5, HUB_WIDTH, HUB_HEIGHT);
-            (
-                (hub_x, hub_y),
-                rect,
-                (head_pos, (rect.x, hub_y)),
-                rect.right() + 58.0,
-                hub_y,
-            )
-        }
-        CanvasOrientation::Vertical => {
-            let hub_x = head_pos.0 - 18.0;
-            let hub_bottom = head_pos.1 - 76.0;
-            let rect = CanvasRect::new(hub_x, hub_bottom - HUB_HEIGHT, HUB_WIDTH, HUB_HEIGHT);
-            let hub_center_y = rect.center().1;
-            (
-                (head_pos.0, hub_bottom),
-                rect,
-                (head_pos, (head_pos.0, rect.bottom())),
-                rect.right() + 56.0,
-                hub_center_y,
-            )
-        }
-    };
-
     let visible_count = working_tree.files.len().min(MAX_VISIBLE_SATELLITES);
     let overflow_count = working_tree
         .files
@@ -585,7 +810,6 @@ fn layout_working_hub(
         visible_count
     };
 
-    let mut satellites = Vec::with_capacity(visible_count);
     let step_y = SATELLITE_HEIGHT + SATELLITE_GAP_Y;
     let total_col_height = if rows_per_col == 0 {
         0.0
@@ -593,25 +817,89 @@ fn layout_working_hub(
         rows_per_col as f32 * SATELLITE_HEIGHT
             + (rows_per_col.saturating_sub(1)) as f32 * SATELLITE_GAP_Y
     };
-    let start_y = sat_center_y - total_col_height * 0.5;
+    let overflow_height_with_gap = if overflow_count > 0 {
+        4.0 + OVERFLOW_HEIGHT
+    } else {
+        0.0
+    };
+    let sat_block_height = total_col_height + overflow_height_with_gap;
 
+    // Position the Working Tree Hub and its file satellites in a dedicated,
+    // strictly collision-free zone outside the commit graph bounding box.
+    let (mut hub_rect, sat_origin_x_base, sat_start_y_base) = match orientation {
+        CanvasOrientation::Horizontal => {
+            // All commits extend left (`x <= commit_bounds.right()`). Place the
+            // Working Tree Hub and satellites strictly to the right of all commits.
+            let safe_hub_x = base_commit_bounds
+                .map_or(base_head_pos.0 + 216.0, |b| b.right() + 76.0)
+                .max(base_head_pos.0 + 216.0);
+            let hub_y = base_head_pos.1;
+            let rect = CanvasRect::new(safe_hub_x, hub_y - HUB_HEIGHT * 0.5, HUB_WIDTH, HUB_HEIGHT);
+            (rect, rect.right() + 58.0, hub_y - sat_block_height * 0.5)
+        }
+        CanvasOrientation::Vertical => {
+            // All commits flow downward (`y >= commit_bounds.y`). Reserve an open
+            // sky strictly above `commit_bounds.y - HUB_CLEARANCE` so neither the
+            // Hub nor any stacked satellite can ever overlap Lane 0 / Lane 1+ cards.
+            let ceiling_y =
+                base_commit_bounds.map_or(base_head_pos.1 - HUB_CLEARANCE, |b| b.y - HUB_CLEARANCE);
+            let cluster_height = HUB_HEIGHT.max(sat_block_height);
+            let cluster_center_y = ceiling_y - cluster_height * 0.5;
+            let hub_x = base_commit_bounds
+                .map_or(base_head_pos.0 - 18.0, |b| b.x.min(base_head_pos.0 - 18.0));
+            let rect = CanvasRect::new(
+                hub_x,
+                cluster_center_y - HUB_HEIGHT * 0.5,
+                HUB_WIDTH,
+                HUB_HEIGHT,
+            );
+            (
+                rect,
+                rect.right() + 56.0,
+                cluster_center_y - sat_block_height * 0.5,
+            )
+        }
+    };
+
+    // Apply manual drag offset to the Working Tree cluster.
+    let (hub_dx, hub_dy) = offsets.hub;
+    hub_rect.x += hub_dx;
+    hub_rect.y += hub_dy;
+
+    let hub_has_manual_offset =
+        hub_dx.abs() >= 0.01 || hub_dy.abs() >= 0.01 || !offsets.commits.is_empty();
+    let wire = compute_head_to_hub_wire(head_pos, hub_rect, orientation, hub_has_manual_offset);
+    let wire_from_head = (wire.start, wire.end);
+    let wire_ctrl1 = wire.ctrl1;
+    let wire_ctrl2 = wire.ctrl2;
+    let hub_pos = wire.end;
+
+    let mut satellites = Vec::with_capacity(visible_count);
     for (idx, file) in working_tree.files.iter().take(visible_count).enumerate() {
         let (col, row) = if cols == 2 {
             (idx / rows_per_col, idx % rows_per_col)
         } else {
             (0, idx)
         };
-        let x = sat_origin_x + col as f32 * (SATELLITE_WIDTH + SATELLITE_COL_GAP_X);
-        let y = start_y + row as f32 * step_y;
+        let (sat_dx, sat_dy) = offsets
+            .satellites
+            .get(&file.path)
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        let x = sat_origin_x_base
+            + col as f32 * (SATELLITE_WIDTH + SATELLITE_COL_GAP_X)
+            + hub_dx
+            + sat_dx;
+        let y = sat_start_y_base + row as f32 * step_y + hub_dy + sat_dy;
         let rect = CanvasRect::new(x, y, SATELLITE_WIDTH, SATELLITE_HEIGHT);
-        let anchor = (rect.x, rect.center().1);
-        satellites.push(build_satellite_node(file, rect, anchor));
+        let (hub_exit, anchor) = satellite_connector_endpoints(hub_rect, rect);
+        satellites.push(build_satellite_node(file, rect, anchor, hub_exit));
     }
 
     let overflow_rect = if overflow_count > 0 {
-        let y = start_y + rows_per_col as f32 * step_y + 4.0;
+        let y = sat_start_y_base + rows_per_col as f32 * step_y + 4.0 + hub_dy;
         Some(CanvasRect::new(
-            sat_origin_x,
+            sat_origin_x_base + hub_dx,
             y,
             SATELLITE_WIDTH,
             OVERFLOW_HEIGHT,
@@ -624,6 +912,8 @@ fn layout_working_hub(
         hub_pos,
         hub_rect,
         wire_from_head,
+        wire_ctrl1,
+        wire_ctrl2,
         satellites,
         overflow_count,
         overflow_rect,
@@ -639,6 +929,7 @@ fn build_satellite_node(
     file: &WorkingFileEntry,
     rect: CanvasRect,
     anchor: (f32, f32),
+    hub_exit: (f32, f32),
 ) -> FileSatelliteNode {
     let (dir_prefix, basename) = split_path(&file.path);
     FileSatelliteNode {
@@ -653,6 +944,7 @@ fn build_satellite_node(
         deletions: file.deletions,
         rect,
         anchor,
+        hub_exit,
     }
 }
 
@@ -660,6 +952,55 @@ pub fn split_path(path: &str) -> (String, String) {
     match path.rfind('/') {
         Some(idx) => (path[..=idx].to_string(), path[idx + 1..].to_string()),
         None => (String::new(), path.to_string()),
+    }
+}
+
+/// Compacts a long directory prefix by preserving the rightmost distinguishing
+/// path segments (`…/mergeon-view-home/src/`) instead of truncating the tail.
+pub fn compact_dir_prefix(dir_prefix: &str, max_chars: usize) -> String {
+    if dir_prefix.chars().count() <= max_chars || max_chars < 4 {
+        return dir_prefix.to_string();
+    }
+    let segments: Vec<&str> = dir_prefix
+        .trim_end_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return dir_prefix.to_string();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    // Reserve 2 chars for `…/` and 1 char for trailing `/`.
+    let mut used = 3usize;
+    for seg in segments.iter().rev() {
+        let seg_len = seg.chars().count();
+        let extra = if kept.is_empty() {
+            seg_len
+        } else {
+            seg_len + 1
+        };
+        if used + extra > max_chars && !kept.is_empty() {
+            break;
+        }
+        kept.push(seg);
+        used += extra;
+    }
+    kept.reverse();
+    let joined = kept.join("/");
+    let candidate = format!("…/{joined}/");
+    if candidate.chars().count() <= max_chars {
+        candidate
+    } else {
+        let tail_len = max_chars.saturating_sub(1);
+        let tail: String = dir_prefix
+            .chars()
+            .rev()
+            .take(tail_len)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("…{tail}")
     }
 }
 
@@ -924,5 +1265,142 @@ mod tests {
         let preview = build_description_preview(&long);
         assert!(preview.ends_with('…'));
         assert!(preview.chars().count() <= 120);
+    }
+
+    fn assert_zero_scene_overlaps(scene: &CanvasScene) {
+        let mut labeled: Vec<(String, CanvasRect)> = Vec::new();
+        for c in &scene.commits {
+            labeled.push((format!("commit:{}", c.hash), c.card_rect));
+        }
+        labeled.push(("working_hub".to_string(), scene.working_hub.hub_rect));
+        for sat in &scene.working_hub.satellites {
+            labeled.push((format!("sat:{}", sat.path), sat.rect));
+        }
+        if let Some(overflow) = scene.working_hub.overflow_rect {
+            labeled.push(("overflow".to_string(), overflow));
+        }
+        for i in 0..labeled.len() {
+            for j in (i + 1)..labeled.len() {
+                assert!(
+                    !labeled[i].1.intersects(&labeled[j].1),
+                    "Overlap in {:?} between {} ({:?}) and {} ({:?})",
+                    scene.orientation,
+                    labeled[i].0,
+                    labeled[i].1,
+                    labeled[j].0,
+                    labeled[j].1,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_overlaps_when_head_is_below_newer_branches_with_many_dirty_files() {
+        // Reproduce the exact scenario from multi-branch repos where HEAD is
+        // several rows down (not index 0) while newer commits sit on lanes 0 & 1.
+        let commits = vec![
+            sample_commit(
+                "b100000",
+                "newer branch top",
+                "",
+                "refs/heads/other",
+                "b000000",
+            ),
+            sample_commit("f200000", "lane 1 top", "", "refs/heads/feat", "f100000"),
+            sample_commit("f100000", "lane 1 mid", "", "", "root000"),
+            sample_commit(
+                "h100000",
+                "HEAD commit midway down",
+                "Detailed body line",
+                "HEAD -> refs/heads/main",
+                "b000000",
+            ),
+            sample_commit("b000000", "shared ancestor", "", "", "root000"),
+            sample_commit("root000", "root", "", "", ""),
+        ];
+
+        for file_count in [0usize, 1, 4, 10, 18] {
+            let files: Vec<WorkingFileEntry> = (0..file_count)
+                .map(|i| {
+                    sample_file(
+                        &format!("native/crates/mergeon-view-home/src/file_{i:02}.rs"),
+                        "M",
+                        15 + i as u64,
+                        3,
+                    )
+                })
+                .collect();
+            let snapshot = ObserveSnapshot {
+                current_branch: "main".into(),
+                head_hash: Some("h100000".into()),
+                commits: commits.clone(),
+                working_tree: WorkingTreeSnapshot {
+                    files,
+                    total_additions: 200,
+                    total_deletions: 40,
+                    staged_count: 1,
+                    unstaged_count: file_count.saturating_sub(1),
+                },
+                ..Default::default()
+            };
+
+            let vertical = CanvasScene::build(&snapshot, CanvasOrientation::Vertical);
+            assert_zero_scene_overlaps(&vertical);
+
+            let horizontal = CanvasScene::build(&snapshot, CanvasOrientation::Horizontal);
+            assert_zero_scene_overlaps(&horizontal);
+        }
+    }
+
+    #[test]
+    fn manual_offsets_move_nodes_and_update_edges_and_wires() {
+        let snapshot = ObserveSnapshot {
+            current_branch: "main".into(),
+            head_hash: Some("c2".into()),
+            commits: vec![
+                sample_commit("c2", "head commit", "", "HEAD -> refs/heads/main", "c1"),
+                sample_commit("c1", "parent commit", "", "", ""),
+            ],
+            working_tree: WorkingTreeSnapshot {
+                files: vec![sample_file("src/a.rs", "M", 10, 2)],
+                total_additions: 10,
+                total_deletions: 2,
+                staged_count: 0,
+                unstaged_count: 1,
+            },
+            ..Default::default()
+        };
+
+        let base = CanvasScene::build(&snapshot, CanvasOrientation::Vertical);
+        let mut offsets = CanvasManualOffsets::default();
+        assert!(offsets.is_empty());
+        offsets.translate_commit("c2", 45.0, -30.0);
+        offsets.translate_hub(80.0, 20.0);
+        offsets.translate_satellite("src/a.rs", -400.0, 15.0);
+        assert!(!offsets.is_empty());
+
+        let moved =
+            CanvasScene::build_with_offsets(&snapshot, CanvasOrientation::Vertical, &offsets);
+        assert!((moved.commits[0].node_pos.0 - (base.commits[0].node_pos.0 + 45.0)).abs() < 0.01);
+        assert!((moved.commits[0].node_pos.1 - (base.commits[0].node_pos.1 - 30.0)).abs() < 0.01);
+        assert!((moved.edges[0].from.0 - moved.commits[0].node_pos.0).abs() < 0.01);
+        assert!((moved.working_hub.wire_from_head.0.0 - moved.head_pos.0).abs() < 0.01);
+        assert!((moved.working_hub.hub_rect.x - (base.working_hub.hub_rect.x + 80.0)).abs() < 0.01);
+        // Satellite dragged to the left of the hub flips its connector to hub's left edge.
+        let sat = &moved.working_hub.satellites[0];
+        assert!((sat.hub_exit.0 - moved.working_hub.hub_rect.x).abs() < 0.01);
+        assert!((sat.anchor.0 - sat.rect.right()).abs() < 0.01);
+    }
+
+    #[test]
+    fn compact_dir_prefix_preserves_distinguishing_trailing_folders() {
+        assert_eq!(compact_dir_prefix("src/", 28), "src/");
+        let src = compact_dir_prefix("native/crates/mergeon-view-home/src/", 28);
+        let tests = compact_dir_prefix("native/crates/mergeon-view-home/tests/", 28);
+        assert!(src.ends_with("/src/"), "got {src}");
+        assert!(tests.ends_with("/tests/"), "got {tests}");
+        assert_ne!(src, tests);
+        assert!(src.chars().count() <= 28);
+        assert!(tests.chars().count() <= 28);
     }
 }

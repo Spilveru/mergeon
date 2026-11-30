@@ -136,13 +136,29 @@ pub(crate) fn parse_commit_log_output(output: &str) -> Result<Vec<Commit>, Strin
     Ok(commits)
 }
 
-fn commit_log(repo_path: &Path, options: &CommitLogOptions) -> Inner<Vec<Commit>> {
+fn commit_log(
+    repo_path: &Path,
+    options: &CommitLogOptions,
+    standard_refs_only: bool,
+) -> Inner<Vec<Commit>> {
     let git = exec::open(repo_path)?;
     let skip = options.skip.unwrap_or(0);
 
-    let mut args = vec![
-        "log".to_string(),
-        "--all".to_string(),
+    let mut args = vec!["log".to_string()];
+    if standard_refs_only {
+        // Solo ramas locales, remotas, tags y HEAD (si existe): excluye refs
+        // sintéticas internas como `refs/t3/*`, `refs/stash`, `refs/notes/*`.
+        args.extend([
+            "--branches".to_string(),
+            "--remotes".to_string(),
+            "--tags".to_string(),
+            "--ignore-missing".to_string(),
+            "HEAD".to_string(),
+        ]);
+    } else {
+        args.push("--all".to_string());
+    }
+    args.extend([
         /*
          * Orden por fecha, con los hijos siempre antes que sus padres. Con
          * `--topo-order` git muestra una línea de historia entera antes de
@@ -161,7 +177,7 @@ fn commit_log(repo_path: &Path, options: &CommitLogOptions) -> Inner<Vec<Commit>
         format!("--max-count={}", max_count(options.max_count)),
         "--date=iso-strict".to_string(),
         pretty_argument(),
-    ];
+    ]);
 
     if skip > 0 {
         args.push(format!("--skip={skip}"));
@@ -173,7 +189,22 @@ fn commit_log(repo_path: &Path, options: &CommitLogOptions) -> Inner<Vec<Commit>
 
 /// Canal `git:getCommits`. Un solo proceso git por llamada.
 pub fn get_commits(repo_path: &Path, options: &CommitLogOptions) -> QueryResult<Vec<Commit>> {
-    read("Failed to get commits", || commit_log(repo_path, options))
+    read("Failed to get commits", || {
+        commit_log(repo_path, options, false)
+    })
+}
+
+/// Igual que [`get_commits`], pero solo recorre ramas (`refs/heads/*`), remotas
+/// (`refs/remotes/*`), etiquetas (`refs/tags/*`) y `HEAD`, omitiendo refs
+/// internas/ocultas de herramientas externas (por ejemplo `refs/t3/*`,
+/// `refs/stash` o `refs/notes/*`).
+pub fn get_standard_ref_commits(
+    repo_path: &Path,
+    options: &CommitLogOptions,
+) -> QueryResult<Vec<Commit>> {
+    read("Failed to get commits", || {
+        commit_log(repo_path, options, true)
+    })
 }
 
 /*
@@ -1002,5 +1033,37 @@ mod tests {
         assert_eq!(json["hash"], "short");
         assert_eq!(json["fullHash"], "full");
         assert_eq!(json["parents"], "");
+    }
+
+    #[test]
+    fn standard_ref_commits_exclude_internal_tool_refs_and_keep_detached_head() {
+        let repo = TestRepo::new();
+        let main_hash = repo.commit_file("a.txt", "1\n", "main commit");
+
+        // Create a detached synthetic commit and pin it only under an internal ref (`refs/t3/...`).
+        repo.git(&["checkout", "--detach", "-q"]);
+        let checkpoint_hash = repo.commit_file("a.txt", "checkpoint\n", "t3 checkpoint internal");
+        repo.git(&[
+            "update-ref",
+            "refs/t3/orchestration-v2/checkpoints/test/ordinal/0",
+            &checkpoint_hash,
+        ]);
+
+        // Return to main: standard refs must hide the internal checkpoint commit.
+        repo.git(&["checkout", "-q", "main"]);
+        let all_commits = get_commits(&repo.path, &CommitLogOptions::default()).unwrap();
+        assert!(all_commits.iter().any(|c| c.full_hash == checkpoint_hash));
+
+        let standard = get_standard_ref_commits(&repo.path, &CommitLogOptions::default()).unwrap();
+        assert_eq!(standard.len(), 1);
+        assert_eq!(standard[0].full_hash, main_hash);
+
+        // On detached HEAD, HEAD itself is still included.
+        repo.git(&["checkout", "--detach", "-q"]);
+        let detached_hash = repo.commit_file("a.txt", "detached\n", "detached work");
+        let with_detached =
+            get_standard_ref_commits(&repo.path, &CommitLogOptions::default()).unwrap();
+        assert!(with_detached.iter().any(|c| c.full_hash == detached_hash));
+        assert!(!with_detached.iter().any(|c| c.full_hash == checkpoint_hash));
     }
 }
