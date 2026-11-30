@@ -45,6 +45,13 @@ pub const SATELLITE_GAP_Y: f32 = 12.0;
 pub const SATELLITE_COL_GAP_X: f32 = 22.0;
 pub const OVERFLOW_HEIGHT: f32 = 34.0;
 
+/// When the working tree has at least this many modified files, switch from
+/// individual satellite cards to a compact scrollable "Changed Files" card.
+pub const SCROLLABLE_FILES_THRESHOLD: usize = 6;
+/// Compact scrollable Changed Files card dimensions (world units at 100% zoom).
+pub const FILE_LIST_CARD_WIDTH: f32 = 304.0;
+pub const FILE_LIST_CARD_HEIGHT: f32 = 276.0;
+
 /// Linked worktree mini-hub card dimensions.
 pub const WORKTREE_BADGE_WIDTH: f32 = 204.0;
 pub const WORKTREE_BADGE_HEIGHT: f32 = 58.0;
@@ -413,13 +420,23 @@ pub struct CommitCardNode {
     pub parents: Vec<String>,
 }
 
-/// Smooth cubic Bézier edge connecting a child commit to one of its parents.
+/// A drawing segment along a card-aware [`BranchEdge`] path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EdgeSegment {
+    LineTo((f32, f32)),
+    CubicTo {
+        to: (f32, f32),
+        ctrl1: (f32, f32),
+        ctrl2: (f32, f32),
+    },
+}
+
+/// Smooth corridor-routed branch edge connecting a child commit to one of its parents.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BranchEdge {
     pub from: (f32, f32),
     pub to: (f32, f32),
-    pub ctrl1: (f32, f32),
-    pub ctrl2: (f32, f32),
+    pub segments: Vec<EdgeSegment>,
     pub lane: usize,
     pub color_spec: String,
     pub from_hash: String,
@@ -428,13 +445,52 @@ pub struct BranchEdge {
 }
 
 impl BranchEdge {
-    /// Conservative axis-aligned bounding box enclosing the Bézier hull.
+    /// Conservative axis-aligned bounding box enclosing every path segment hull.
     pub fn bounds(&self) -> CanvasRect {
-        CanvasRect::from_points(&[self.from, self.to, self.ctrl1, self.ctrl2]).expanded(8.0)
+        let mut pts = Vec::with_capacity(self.segments.len() * 3 + 2);
+        pts.push(self.from);
+        pts.push(self.to);
+        for seg in &self.segments {
+            match *seg {
+                EdgeSegment::LineTo(p) => pts.push(p),
+                EdgeSegment::CubicTo { to, ctrl1, ctrl2 } => {
+                    pts.push(ctrl1);
+                    pts.push(ctrl2);
+                    pts.push(to);
+                }
+            }
+        }
+        CanvasRect::from_points(&pts).expanded(8.0)
+    }
+
+    /// Samples world-space points along every segment (used for geometric tests).
+    pub fn sample_points(&self, steps_per_segment: usize) -> Vec<(f32, f32)> {
+        let steps = steps_per_segment.max(2);
+        let mut out = Vec::new();
+        let mut cur = self.from;
+        for seg in &self.segments {
+            match *seg {
+                EdgeSegment::LineTo(end) => {
+                    for i in 1..=steps {
+                        let t = i as f32 / steps as f32;
+                        out.push((cur.0 + (end.0 - cur.0) * t, cur.1 + (end.1 - cur.1) * t));
+                    }
+                    cur = end;
+                }
+                EdgeSegment::CubicTo { to, ctrl1, ctrl2 } => {
+                    for i in 1..=steps {
+                        let t = i as f32 / steps as f32;
+                        out.push(eval_cubic_bezier(cur, ctrl1, ctrl2, to, t));
+                    }
+                    cur = to;
+                }
+            }
+        }
+        out
     }
 }
 
-/// A dirty working-tree file orbiting the Live Working Tree Hub.
+/// A dirty working-tree file orbiting the Live Working Changes Hub.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileSatelliteNode {
     pub path: String,
@@ -449,11 +505,12 @@ pub struct FileSatelliteNode {
     pub rect: CanvasRect,
     /// Point on the satellite card where its connector terminates.
     pub anchor: (f32, f32),
-    /// Point on the Working Tree Hub where the connector originates.
+    /// Point on the Working Changes Hub where the connector originates.
     pub hub_exit: (f32, f32),
 }
 
-/// Layout of the Live Working Tree Hub and its orbiting dirty-file satellites.
+/// Layout of the Live Working Changes Hub and its orbiting dirty-file satellites
+/// (or compact scrollable Changed Files card when 6+ files are modified).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkingHubLayout {
     pub hub_pos: (f32, f32),
@@ -464,6 +521,10 @@ pub struct WorkingHubLayout {
     pub satellites: Vec<FileSatelliteNode>,
     pub overflow_count: usize,
     pub overflow_rect: Option<CanvasRect>,
+    /// Populated instead of individual satellites when `total_files >= SCROLLABLE_FILES_THRESHOLD`.
+    pub file_list_rect: Option<CanvasRect>,
+    pub file_list_anchor: Option<(f32, f32)>,
+    pub file_list_hub_exit: Option<(f32, f32)>,
     pub total_files: usize,
     pub total_additions: u64,
     pub total_deletions: u64,
@@ -642,8 +703,14 @@ impl CanvasScene {
                 };
                 let parent = &commits[target_idx];
                 let is_merge_edge = parent_idx > 0;
-                let (ctrl1, ctrl2) =
-                    edge_control_points(node.node_pos, parent.node_pos, orientation);
+                let has_manual_offset = offsets.commits.contains_key(&node.full_hash)
+                    || offsets.commits.contains_key(&parent.full_hash);
+                let segments = build_branch_edge_segments(
+                    node.node_pos,
+                    parent.node_pos,
+                    orientation,
+                    has_manual_offset,
+                );
                 let edge_lane = if is_merge_edge {
                     parent.lane
                 } else {
@@ -657,8 +724,7 @@ impl CanvasScene {
                 edges.push(BranchEdge {
                     from: node.node_pos,
                     to: parent.node_pos,
-                    ctrl1,
-                    ctrl2,
+                    segments,
                     lane: edge_lane,
                     color_spec,
                     from_hash: node.full_hash.clone(),
@@ -837,21 +903,96 @@ fn commit_geometry(
     }
 }
 
-fn edge_control_points(
+/// Builds a smooth, card-aware corridor path from a child commit to its parent
+/// so cross-lane curves transition strictly in the open space between commit
+/// cards and never pass behind card corners.
+fn build_branch_edge_segments(
     from: (f32, f32),
     to: (f32, f32),
     orientation: CanvasOrientation,
-) -> ((f32, f32), (f32, f32)) {
+    has_manual_offset: bool,
+) -> Vec<EdgeSegment> {
     match orientation {
-        CanvasOrientation::Horizontal => {
-            let dx = (from.0 - to.0).abs().max(48.0);
-            let handle = (dx * 0.45).min(180.0);
-            ((from.0 - handle, from.1), (to.0 + handle, to.1))
-        }
         CanvasOrientation::Vertical => {
-            let dy = (to.1 - from.1).abs().max(48.0);
-            let handle = (dy * 0.45).min(160.0);
-            ((from.0, from.1 + handle), (to.0, to.1 - handle))
+            let dx = to.0 - from.0;
+            let dy = to.1 - from.1;
+            if dx.abs() < 1.0 {
+                return vec![EdgeSegment::LineTo(to)];
+            }
+            // Route through the open horizontal corridor between commit rows
+            // whenever both cards follow normal vertical ordering.
+            if !has_manual_offset && dy >= CARD_HEIGHT + 24.0 {
+                let (exit_y, enter_y) = if dx > 0.0 {
+                    // Branching OUT to a higher lane: clear `from`'s card bottom
+                    // (`+CARD_HEIGHT/2`) by 12px before turning right.
+                    let exit = from.1 + CARD_HEIGHT * 0.5 + 12.0;
+                    let enter = (exit + 24.0).min(to.1 - CARD_HEIGHT * 0.5 - 12.0);
+                    (exit, enter.max(exit + 8.0))
+                } else {
+                    // Converging IN to a lower lane: stay on `from`'s spine until
+                    // the open corridor directly above `to`'s card top (`-CARD_HEIGHT/2`).
+                    let enter = to.1 - CARD_HEIGHT * 0.5 - 12.0;
+                    let exit = (enter - 24.0).max(from.1 + CARD_HEIGHT * 0.5 + 12.0);
+                    (exit.min(enter - 8.0), enter)
+                };
+                let span = (enter_y - exit_y).max(8.0);
+                let handle = span * 0.78;
+                return vec![
+                    EdgeSegment::LineTo((from.0, exit_y)),
+                    EdgeSegment::CubicTo {
+                        to: (to.0, enter_y),
+                        ctrl1: (from.0, exit_y + handle),
+                        ctrl2: (to.0, enter_y - handle),
+                    },
+                    EdgeSegment::LineTo(to),
+                ];
+            }
+            let handle = (dy.abs().max(48.0) * 0.45).min(160.0);
+            vec![EdgeSegment::CubicTo {
+                to,
+                ctrl1: (from.0, from.1 + handle),
+                ctrl2: (to.0, to.1 - handle),
+            }]
+        }
+        CanvasOrientation::Horizontal => {
+            let dx = from.0 - to.0;
+            let dy = to.1 - from.1;
+            if dy.abs() < 1.0 {
+                return vec![EdgeSegment::LineTo(to)];
+            }
+            // Route through the open vertical corridor between commit columns.
+            if !has_manual_offset && dx >= CARD_WIDTH + 28.0 {
+                let (exit_x, enter_x) = if dy > 0.0 {
+                    // Branching DOWN to a lower lane: clear `from`'s card left
+                    // edge (`-CARD_WIDTH/2`) by 14px before curving downward.
+                    let exit = from.0 - CARD_WIDTH * 0.5 - 14.0;
+                    let enter = (exit - 32.0).max(to.0 + CARD_WIDTH * 0.5 + 14.0);
+                    (exit, enter.min(exit - 10.0))
+                } else {
+                    // Converging UP to an upper lane: run straight along `from`'s
+                    // lane until the open corridor just right of `to`'s card.
+                    let enter = to.0 + CARD_WIDTH * 0.5 + 14.0;
+                    let exit = (enter + 32.0).min(from.0 - CARD_WIDTH * 0.5 - 14.0);
+                    (exit.max(enter + 10.0), enter)
+                };
+                let span = (exit_x - enter_x).max(10.0);
+                let handle = span * 0.78;
+                return vec![
+                    EdgeSegment::LineTo((exit_x, from.1)),
+                    EdgeSegment::CubicTo {
+                        to: (enter_x, to.1),
+                        ctrl1: (exit_x - handle, from.1),
+                        ctrl2: (enter_x + handle, to.1),
+                    },
+                    EdgeSegment::LineTo(to),
+                ];
+            }
+            let handle = (dx.abs().max(48.0) * 0.45).min(180.0);
+            vec![EdgeSegment::CubicTo {
+                to,
+                ctrl1: (from.0 - handle, from.1),
+                ctrl2: (to.0 + handle, to.1),
+            }]
         }
     }
 }
@@ -1028,12 +1169,14 @@ fn layout_working_hub(
     collapse_satellites: bool,
     offsets: &CanvasManualOffsets,
 ) -> WorkingHubLayout {
-    let visible_count = if collapse_satellites {
+    let use_scrollable_list =
+        !collapse_satellites && working_tree.files.len() >= SCROLLABLE_FILES_THRESHOLD;
+    let visible_count = if collapse_satellites || use_scrollable_list {
         0
     } else {
         working_tree.files.len().min(MAX_VISIBLE_SATELLITES)
     };
-    let overflow_count = if collapse_satellites {
+    let overflow_count = if collapse_satellites || use_scrollable_list {
         0
     } else {
         working_tree
@@ -1061,14 +1204,18 @@ fn layout_working_hub(
     } else {
         0.0
     };
-    let sat_block_height = total_col_height + overflow_height_with_gap;
+    let sat_block_height = if use_scrollable_list {
+        FILE_LIST_CARD_HEIGHT
+    } else {
+        total_col_height + overflow_height_with_gap
+    };
 
-    // Position the Working Tree Hub and its file satellites in a dedicated,
-    // strictly collision-free zone outside the commit graph bounding box.
+    // Position the Working Changes Hub and its file satellites (or scrollable
+    // Changed Files card) in a strictly collision-free zone outside all commits.
     let (mut hub_rect, sat_origin_x_base, sat_start_y_base) = match orientation {
         CanvasOrientation::Horizontal => {
             // All commits extend left (`x <= commit_bounds.right()`). Place the
-            // Working Tree Hub and satellites strictly to the right of all commits.
+            // Working Changes Hub and files strictly to the right of all commits.
             let safe_hub_x = base_commit_bounds
                 .map_or(base_head_pos.0 + 216.0, |b| b.right() + 76.0)
                 .max(base_head_pos.0 + 216.0);
@@ -1079,7 +1226,7 @@ fn layout_working_hub(
         CanvasOrientation::Vertical => {
             // All commits flow downward (`y >= commit_bounds.y`). Reserve an open
             // sky strictly above `commit_bounds.y - HUB_CLEARANCE` so neither the
-            // Hub nor any stacked satellite can ever overlap Lane 0 / Lane 1+ cards.
+            // Hub nor any file cards can ever overlap Lane 0 / Lane 1+ cards.
             let ceiling_y =
                 base_commit_bounds.map_or(base_head_pos.1 - HUB_CLEARANCE, |b| b.y - HUB_CLEARANCE);
             let cluster_height = HUB_HEIGHT.max(sat_block_height);
@@ -1100,7 +1247,7 @@ fn layout_working_hub(
         }
     };
 
-    // Apply manual drag offset to the Working Tree cluster.
+    // Apply manual drag offset to the Working Changes cluster.
     let (hub_dx, hub_dy) = offsets.hub;
     hub_rect.x += hub_dx;
     hub_rect.y += hub_dy;
@@ -1147,6 +1294,19 @@ fn layout_working_hub(
         None
     };
 
+    let (file_list_rect, file_list_hub_exit, file_list_anchor) = if use_scrollable_list {
+        let rect = CanvasRect::new(
+            sat_origin_x_base + hub_dx,
+            sat_start_y_base + hub_dy,
+            FILE_LIST_CARD_WIDTH,
+            FILE_LIST_CARD_HEIGHT,
+        );
+        let (exit, anchor) = satellite_connector_endpoints(hub_rect, rect);
+        (Some(rect), Some(exit), Some(anchor))
+    } else {
+        (None, None, None)
+    };
+
     WorkingHubLayout {
         hub_pos,
         hub_rect,
@@ -1156,6 +1316,9 @@ fn layout_working_hub(
         satellites,
         overflow_count,
         overflow_rect,
+        file_list_rect,
+        file_list_anchor,
+        file_list_hub_exit,
         total_files: working_tree.files.len(),
         total_additions: working_tree.total_additions,
         total_deletions: working_tree.total_deletions,
@@ -1666,13 +1829,16 @@ fn layout_linked_worktrees(
         }
         CanvasOrientation::Horizontal => {
             // Place linked worktrees cleanly in the right-hand open column below
-            // the Working Tree Hub and any expanded file satellites.
+            // the Working Changes Hub and any expanded file cards.
             let mut cluster_bottom = working_hub.hub_rect.bottom();
             for sat in &working_hub.satellites {
                 cluster_bottom = cluster_bottom.max(sat.rect.bottom());
             }
             if let Some(overflow) = working_hub.overflow_rect {
                 cluster_bottom = cluster_bottom.max(overflow.bottom());
+            }
+            if let Some(file_list) = working_hub.file_list_rect {
+                cluster_bottom = cluster_bottom.max(file_list.bottom());
             }
             let badge_x = working_hub.hub_rect.x;
             let mut next_y = cluster_bottom + 28.0;
@@ -1717,6 +1883,9 @@ fn compute_scene_bounds(
     if let Some(overflow) = &hub.overflow_rect {
         bounds = bounds.union(overflow);
     }
+    if let Some(file_list) = &hub.file_list_rect {
+        bounds = bounds.union(file_list);
+    }
     for wt in worktree_badges {
         bounds = bounds.union(&wt.rect);
     }
@@ -1730,6 +1899,19 @@ fn compute_scene_bounds(
         bounds = bounds.union(&dot_box).union(&commit.card_rect);
     }
     bounds.expanded(80.0)
+}
+
+/// Chooses the clearest `(primary_title, secondary_subtitle)` for a linked git
+/// worktree mini-hub. When the directory name looks like an auto-generated ID
+/// (e.g. `t3-1889672b-d079b1659f5b5fa8`), promote the branch name as primary title.
+pub fn worktree_display_labels(name: &str, branch: Option<&str>) -> (String, String) {
+    let looks_autogenerated = (name.starts_with("t3-") && name.len() >= 14)
+        || (name.len() >= 20 && name.bytes().filter(|b| b.is_ascii_hexdigit()).count() >= 14);
+    match branch.filter(|b| !b.is_empty()) {
+        Some(branch_name) if looks_autogenerated => (branch_name.to_string(), name.to_string()),
+        Some(branch_name) => (name.to_string(), branch_name.to_string()),
+        None => (name.to_string(), "detached".to_string()),
+    }
 }
 
 /// Builds a concise ~2-line preview from a commit's trimmed body.
@@ -1901,13 +2083,30 @@ mod tests {
     }
 
     #[test]
-    fn satellites_cap_at_fourteen_with_overflow_count() {
-        let files: Vec<WorkingFileEntry> = (0..20)
+    fn six_or_more_dirty_files_switch_to_scrollable_file_list_card() {
+        let five_files: Vec<WorkingFileEntry> = (0..5)
             .map(|i| sample_file(&format!("src/file_{i:02}.rs"), "M", 10 + i as u64, 2))
             .collect();
-        let snapshot = ObserveSnapshot {
+        let snap5 = ObserveSnapshot {
             working_tree: WorkingTreeSnapshot {
-                files,
+                files: five_files,
+                total_additions: 60,
+                total_deletions: 10,
+                staged_count: 0,
+                unstaged_count: 5,
+            },
+            ..Default::default()
+        };
+        let scene5 = CanvasScene::build(&snap5, CanvasOrientation::Vertical);
+        assert_eq!(scene5.working_hub.satellites.len(), 5);
+        assert!(scene5.working_hub.file_list_rect.is_none());
+
+        let twenty_files: Vec<WorkingFileEntry> = (0..20)
+            .map(|i| sample_file(&format!("src/file_{i:02}.rs"), "M", 10 + i as u64, 2))
+            .collect();
+        let snap20 = ObserveSnapshot {
+            working_tree: WorkingTreeSnapshot {
+                files: twenty_files,
                 total_additions: 390,
                 total_deletions: 40,
                 staged_count: 0,
@@ -1915,11 +2114,11 @@ mod tests {
             },
             ..Default::default()
         };
-
-        let scene = CanvasScene::build(&snapshot, CanvasOrientation::Horizontal);
-        assert_eq!(scene.working_hub.satellites.len(), MAX_VISIBLE_SATELLITES);
-        assert_eq!(scene.working_hub.overflow_count, 6);
-        assert!(scene.working_hub.overflow_rect.is_some());
+        let scene20 = CanvasScene::build(&snap20, CanvasOrientation::Horizontal);
+        assert!(scene20.working_hub.satellites.is_empty());
+        assert_eq!(scene20.working_hub.overflow_count, 0);
+        assert!(scene20.working_hub.file_list_rect.is_some());
+        assert_eq!(scene20.working_hub.total_files, 20);
     }
 
     #[test]
@@ -1987,6 +2186,9 @@ mod tests {
         }
         if let Some(overflow) = scene.working_hub.overflow_rect {
             labeled.push(("overflow".to_string(), overflow));
+        }
+        if let Some(file_list) = scene.working_hub.file_list_rect {
+            labeled.push(("file_list".to_string(), file_list));
         }
         for wt in &scene.worktree_badges {
             labeled.push((format!("wt:{}", wt.name), wt.rect));
@@ -2282,5 +2484,73 @@ mod tests {
             assert_eq!(scene.worktree_badges[0].name, "mergeon-agent-wt");
             assert_zero_scene_overlaps(&scene);
         }
+    }
+
+    #[test]
+    fn corridor_routed_branch_and_merge_edges_never_pass_behind_commit_cards() {
+        let snapshot = ObserveSnapshot {
+            current_branch: "development".into(),
+            head_hash: Some("m1".into()),
+            commits: vec![
+                sample_commit(
+                    "m1",
+                    "Merge branch 'feature/revision'",
+                    "",
+                    "HEAD -> refs/heads/development",
+                    "d1 f2",
+                ),
+                sample_commit(
+                    "f2",
+                    "feature commit 2",
+                    "",
+                    "refs/heads/feature/revision",
+                    "f1",
+                ),
+                sample_commit("d1", "dev commit 1", "", "", "base"),
+                sample_commit("f1", "feature commit 1", "", "", "base"),
+                sample_commit("base", "common base", "", "", ""),
+            ],
+            ..Default::default()
+        };
+
+        for orientation in [CanvasOrientation::Vertical, CanvasOrientation::Horizontal] {
+            let scene = CanvasScene::build(&snapshot, orientation);
+            assert!(!scene.edges.is_empty());
+            for edge in &scene.edges {
+                let samples = edge.sample_points(24);
+                assert!(!samples.is_empty());
+                for (px, py) in samples {
+                    for commit in &scene.commits {
+                        assert!(
+                            !commit.card_rect.contains_point(px, py),
+                            "Edge {} -> {} in {:?} passed behind card {} at ({px:.1}, {py:.1}) inside {:?}",
+                            edge.from_hash,
+                            edge.to_hash,
+                            orientation,
+                            commit.hash,
+                            commit.card_rect
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn worktree_display_labels_promote_branch_for_autogenerated_folders() {
+        assert_eq!(
+            worktree_display_labels(
+                "t3-1889672b-d079b1659f5b5fa8",
+                Some("t3/repo-workspace-groups")
+            ),
+            (
+                "t3/repo-workspace-groups".to_string(),
+                "t3-1889672b-d079b1659f5b5fa8".to_string()
+            )
+        );
+        assert_eq!(
+            worktree_display_labels("demo-agent-wt", Some("feature/wt-agent")),
+            ("demo-agent-wt".to_string(), "feature/wt-agent".to_string())
+        );
     }
 }

@@ -42,8 +42,9 @@ use crate::camera::{Camera, DEFAULT_ZOOM, ZoomTier};
 use crate::colors::resolve_color;
 use crate::layout::{
     BranchBadge, BranchBadgeKind, CanvasDepth, CanvasFilter, CanvasManualOffsets,
-    CanvasOrientation, CanvasRect, CanvasScene, CanvasScope, CommitCardNode, FileSatelliteNode,
-    WorktreeBadgeNode, compact_dir_prefix, eval_cubic_bezier, split_path,
+    CanvasOrientation, CanvasRect, CanvasScene, CanvasScope, CommitCardNode, EdgeSegment,
+    FileSatelliteNode, WorktreeBadgeNode, compact_dir_prefix, eval_cubic_bezier, split_path,
+    worktree_display_labels,
 };
 
 /// Events emitted by [`CanvasView`] to its host shell.
@@ -253,6 +254,7 @@ impl CanvasView {
             _commit_files_task: None,
             _diff_task: None,
         };
+        window.focus(&view.focus_handle, cx);
         view.refresh(cx);
         view
     }
@@ -542,13 +544,35 @@ impl CanvasView {
         let head = self.scene.head_pos;
         let hub = &self.scene.working_hub;
         let hub_c = hub.hub_rect.center();
+        let (vw, vh) = self.viewport_size();
+        let mut cluster_right = hub.hub_rect.right();
+        for sat in &hub.satellites {
+            cluster_right = cluster_right.max(sat.rect.right());
+        }
+        if let Some(file_list) = hub.file_list_rect {
+            cluster_right = cluster_right.max(file_list.right());
+        }
         match self.orientation {
             CanvasOrientation::Horizontal => {
-                if hub.is_clean() {
-                    ((head.0 + hub_c.0) * 0.5 - 40.0, head.1 + 48.0)
+                let base_x = if hub.is_clean() {
+                    (head.0 + hub_c.0) * 0.5 - 40.0
                 } else {
-                    ((head.0 + hub_c.0) * 0.5 + 30.0, head.1 + 36.0)
-                }
+                    (head.0 + hub_c.0) * 0.5 + 30.0
+                };
+                // Ensure orbiting satellites or the scrollable Changed Files card
+                // sit comfortably inside the right edge of the viewport.
+                let min_x_for_right = if vw > 320.0 {
+                    cluster_right - vw * 0.5 + 36.0
+                } else {
+                    base_x
+                };
+                let focus_x = base_x.max(min_x_for_right);
+                let focus_y = if hub.is_clean() {
+                    head.1 + 48.0
+                } else {
+                    head.1 + 36.0
+                };
+                (focus_x, focus_y)
             }
             CanvasOrientation::Vertical => {
                 // Keep the top-most satellite / Working Tree Hub comfortably
@@ -557,12 +581,20 @@ impl CanvasView {
                 for sat in &hub.satellites {
                     cluster_top = cluster_top.min(sat.rect.y);
                 }
-                let focus_x = if hub.is_clean() {
+                if let Some(file_list) = hub.file_list_rect {
+                    cluster_top = cluster_top.min(file_list.y);
+                }
+                let base_x = if hub.is_clean() {
                     head.0 + 130.0
                 } else {
                     head.0 + 210.0
                 };
-                let (_, vh) = self.viewport_size();
+                let min_x_for_right = if vw > 320.0 {
+                    cluster_right - vw * 0.5 + 36.0
+                } else {
+                    base_x
+                };
+                let focus_x = base_x.max(min_x_for_right);
                 let desired_top_margin = 92.0;
                 let max_focus_y_for_top = if vh > 160.0 {
                     cluster_top + vh * 0.5 - desired_top_margin
@@ -730,11 +762,11 @@ impl CanvasView {
             (entry.additions, entry.deletions)
         };
         let subtitle = if entry.untracked {
-            "Working Tree · Untracked".to_string()
+            "Working Changes · Untracked".to_string()
         } else if staged {
-            "Working Tree · Staged".to_string()
+            "Working Changes · Staged".to_string()
         } else {
-            "Working Tree · Unstaged".to_string()
+            "Working Changes · Unstaged".to_string()
         };
         self.open_diff_drawer(
             DiffDrawerState {
@@ -1252,7 +1284,7 @@ impl CanvasView {
                         y += grid_step;
                     }
 
-                    // 2. Smooth Cubic Bézier Branch Edges (viewport-culled)
+                    // 2. Card-Aware Corridor-Routed Branch Edges (viewport-culled)
                     let base_stroke = (2.2 * camera.zoom).clamp(1.25, 3.6);
                     for (idx, edge) in scene.edges.iter().enumerate() {
                         if !edge.bounds().intersects(&world_viewport) {
@@ -1265,23 +1297,33 @@ impl CanvasView {
                         let color = with_alpha(edge_colors[idx], alpha);
 
                         let p_from = to_screen(edge.from);
-                        let p_to = to_screen(edge.to);
-                        let p_c1 = to_screen(edge.ctrl1);
-                        let p_c2 = to_screen(edge.ctrl2);
+                        let trace_edge = |builder: &mut PathBuilder| {
+                            builder.move_to(p_from);
+                            for seg in &edge.segments {
+                                match *seg {
+                                    EdgeSegment::LineTo(p) => builder.line_to(to_screen(p)),
+                                    EdgeSegment::CubicTo { to, ctrl1, ctrl2 } => {
+                                        builder.cubic_bezier_to(
+                                            to_screen(to),
+                                            to_screen(ctrl1),
+                                            to_screen(ctrl2),
+                                        );
+                                    }
+                                }
+                            }
+                        };
 
                         // Subtle ambient glow under active/HEAD lane edges
                         if in_focus && (edge.lane == 0 || highlighted.is_some()) {
                             let mut glow = PathBuilder::stroke(px(base_stroke * 2.6));
-                            glow.move_to(p_from);
-                            glow.cubic_bezier_to(p_to, p_c1, p_c2);
+                            trace_edge(&mut glow);
                             if let Ok(path) = glow.build() {
                                 window.paint_path(path, with_alpha(edge_colors[idx], 0.14));
                             }
                         }
 
                         let mut stroke = PathBuilder::stroke(px(base_stroke));
-                        stroke.move_to(p_from);
-                        stroke.cubic_bezier_to(p_to, p_c1, p_c2);
+                        trace_edge(&mut stroke);
                         if let Ok(path) = stroke.build() {
                             window.paint_path(path, color);
                         }
@@ -1421,6 +1463,33 @@ impl CanvasView {
                                 with_alpha(glow_col, 0.42 * intensity),
                                 BorderStyle::Solid,
                             ));
+                        }
+                    }
+
+                    // 4a. Hub -> Scrollable Changed Files card connector (when 6+ files)
+                    if let (Some(list_rect), Some(hub_exit_w), Some(anchor_w)) = (
+                        scene.working_hub.file_list_rect,
+                        scene.working_hub.file_list_hub_exit,
+                        scene.working_hub.file_list_anchor,
+                    ) && (list_rect.expanded(120.0).intersects(&world_viewport)
+                        || scene
+                            .working_hub
+                            .hub_rect
+                            .expanded(120.0)
+                            .intersects(&world_viewport))
+                    {
+                        let hub_out = to_screen(hub_exit_w);
+                        let anchor = to_screen(anchor_w);
+                        let raw_dx = f32::from(anchor.x - hub_out.x);
+                        let dir = if raw_dx >= 0.0 { 1.0 } else { -1.0 };
+                        let dx = raw_dx.abs().max(28.0);
+                        let c1 = point(hub_out.x + px(dir * dx * 0.48), hub_out.y);
+                        let c2 = point(anchor.x - px(dir * dx * 0.42), anchor.y);
+                        let mut path = PathBuilder::stroke(px((1.6 * camera.zoom).clamp(1.0, 2.4)));
+                        path.move_to(hub_out);
+                        path.cubic_bezier_to(anchor, c1, c2);
+                        if let Ok(built) = path.build() {
+                            window.paint_path(built, with_alpha(palette.primary, 0.55));
                         }
                     }
 
@@ -1622,6 +1691,13 @@ impl CanvasView {
             }
         }
 
+        // Scrollable Changed Files card (automatically used when 6+ files are modified)
+        if let Some(rect) = self.scene.working_hub.file_list_rect
+            && rect.expanded(80.0).intersects(&viewport)
+        {
+            elements.push(self.render_working_file_list_card(rect, now, cx));
+        }
+
         // Overflow pill (+N more files)
         if self.scene.working_hub.overflow_count > 0
             && let Some(rect) = self.scene.working_hub.overflow_rect
@@ -1645,6 +1721,187 @@ impl CanvasView {
         elements
     }
 
+    fn render_working_file_list_card(
+        &self,
+        rect: CanvasRect,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = *cx.palette();
+        let (sx, sy) = self.camera.world_to_screen((rect.x, rect.y));
+        let w = (rect.width * self.camera.zoom).clamp(240.0, 380.0);
+        let h = (rect.height * self.camera.zoom).clamp(200.0, 360.0);
+        let files = &self.snapshot.working_tree.files;
+
+        let rows: Vec<AnyElement> = files
+            .iter()
+            .map(|entry| {
+                let entry_clone = entry.clone();
+                let (dir_raw, basename) = split_path(&entry.path);
+                let compact_dir = compact_dir_prefix(&dir_raw, 28);
+                let glow = self.animator.file_glow(&entry.path, now);
+                let is_open = self.diff_drawer.as_ref().is_some_and(|d| {
+                    matches!(&d.target, ObserveDiffTarget::WorkingTree { path, .. } if path == &entry.path)
+                });
+                let row_bg: Hsla = if is_open {
+                    palette.primary_soft.into()
+                } else if let Some((kind, intensity)) = glow {
+                    with_alpha(delta_kind_color(kind, &palette), 0.14 * intensity)
+                } else {
+                    transparent_black()
+                };
+
+                div()
+                    .id(SharedString::from(format!("canvas-fl-row-{}", entry.path)))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(Radius::Md.px(cx))
+                    .bg(row_bg)
+                    .hover(|s| s.bg(palette.bg_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .tooltip(mergeon_ui::tooltip(entry.path.clone()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let staged = entry_clone.staged && !entry_clone.unstaged;
+                        this.open_working_file_diff(&entry_clone, staged, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .child(mergeon_ui::status_badge(&entry.status))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(text::CAPTION)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text_1)
+                                            .child(basename),
+                                    )
+                                    .when(!compact_dir.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .truncate()
+                                                .text_size(text::MICRO)
+                                                .text_color(palette.text_3)
+                                                .child(compact_dir),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(text::MICRO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(entry.additions > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(palette.diff_add_sign)
+                                        .child(format!("+{}", entry.additions)),
+                                )
+                            })
+                            .when(entry.deletions > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(palette.diff_del_sign)
+                                        .child(format!("-{}", entry.deletions)),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("canvas-working-file-list")
+            .absolute()
+            .left(px(sx))
+            .top(px(sy))
+            .w(px(w))
+            .h(px(h))
+            .rounded(Radius::Xl.px(cx))
+            .bg(palette.card)
+            .border_1()
+            .border_color(palette.border_base)
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(4.0), palette.shadow_raised.into())
+                    .blur_radius(px(14.0)),
+            ])
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            // Header
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .border_b_1()
+                    .border_color(palette.border_hair)
+                    .bg(palette.bg_inset)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                mergeon_ui::icon(Lucide::FileDiff)
+                                    .size(px(12.0))
+                                    .tone(IconTone::Active),
+                            )
+                            .child(
+                                div()
+                                    .text_size(text::CAPTION)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_1)
+                                    .child(format!("Changed Files ({})", files.len())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(text::MICRO)
+                            .text_color(palette.text_3)
+                            .child("Scroll · Click diff"),
+                    ),
+            )
+            // Scrollable file list body
+            .child(
+                div()
+                    .id("canvas-working-file-list-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(5.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
     fn render_worktree_badge_card(
         &self,
         wt: &WorktreeBadgeNode,
@@ -1662,6 +1919,8 @@ impl CanvasView {
         };
         let commit_hash = wt.head_hash.clone();
         let branch_label = wt.branch.clone().unwrap_or_else(|| "detached".to_string());
+        let (primary_title, secondary_label) =
+            worktree_display_labels(&wt.name, wt.branch.as_deref());
 
         div()
             .id(SharedString::from(format!("canvas-wt-{}", wt.path)))
@@ -1718,7 +1977,7 @@ impl CanvasView {
                                     .text_size(text::CAPTION)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.text_1)
-                                    .child(wt.name.clone()),
+                                    .child(primary_title),
                             ),
                     )
                     .child(
@@ -1767,7 +2026,7 @@ impl CanvasView {
                                     .size(px(10.0))
                                     .tone(IconTone::Muted),
                             )
-                            .child(div().truncate().child(branch_label)),
+                            .child(div().truncate().child(secondary_label)),
                     )
                     .when(!is_clean && (wt.additions > 0 || wt.deletions > 0), |el| {
                         el.child(
@@ -2302,7 +2561,7 @@ impl CanvasView {
                                     .text_size(text::UI)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.text_1)
-                                    .child("Working Tree"),
+                                    .child("Working Changes"),
                             ),
                     )
                     .child(if is_clean {
@@ -2335,9 +2594,9 @@ impl CanvasView {
                                         Lucide::ChevronDown
                                     })
                                     .tooltip(if self.filter.collapse_satellites {
-                                        "Show file satellites"
+                                        "Show changed files"
                                     } else {
-                                        "Collapse file satellites"
+                                        "Collapse changed files"
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
@@ -3183,7 +3442,7 @@ impl CanvasView {
                         ))
                         .child(toggle_row(
                             "canvas-toggle-collapse-sats",
-                            "Collapse file satellites".to_string(),
+                            "Collapse changed files".to_string(),
                             self.filter.collapse_satellites,
                             Self::toggle_collapse_satellites,
                             cx,
@@ -3769,7 +4028,7 @@ impl CanvasView {
                             .text_size(text::UI)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.text_1)
-                            .child(format!("Working Tree Files ({})", files.len())),
+                            .child(format!("Working Changes ({})", files.len())),
                     )
                     .child(
                         mergeon_ui::button("wf-inspector-close")
@@ -4822,11 +5081,16 @@ mod tests {
     }
 
     fn mount_canvas(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<CanvasView>) {
+        mount_canvas_with_snapshot(sample_rich_snapshot(), cx)
+    }
+
+    fn mount_canvas_with_snapshot(
+        snapshot: ObserveSnapshot,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<CanvasView>) {
         cx.executor().allow_parking();
         cx.update(mergeon_ui::init);
-        let source = Arc::new(StaticObserveSource {
-            snapshot: sample_rich_snapshot(),
-        });
+        let source = Arc::new(StaticObserveSource { snapshot });
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.0), px(0.0)),
@@ -5128,5 +5392,84 @@ mod tests {
         assert!(view.read_with(cx, |v, _| v.filter.collapse_satellites));
         assert!(view.read_with(cx, |v, _| v.scene.working_hub.satellites.is_empty()));
         assert!(view.read_with(cx, |v, _| v.inspector.is_none()));
+    }
+
+    #[gpui_kit::test]
+    async fn twenty_dirty_files_render_scrollable_list_card_and_collapse_cleanly(
+        cx: &mut TestAppContext,
+    ) {
+        let mut snap = sample_rich_snapshot();
+        snap.working_tree.files = (0..20)
+            .map(|i| {
+                test_file(
+                    &format!("src/module_{i:02}/service_{i:02}.rs"),
+                    12 + i as u64,
+                    3,
+                )
+            })
+            .collect();
+        snap.working_tree.unstaged_count = 20;
+        snap.working_tree.total_additions =
+            snap.working_tree.files.iter().map(|f| f.additions).sum();
+        snap.working_tree.total_deletions =
+            snap.working_tree.files.iter().map(|f| f.deletions).sum();
+
+        let (window, view) = mount_canvas_with_snapshot(snap, cx);
+
+        // 20 files -> compact scrollable card, zero individual satellites.
+        let list_rect = view.read_with(cx, |v, _| {
+            assert!(
+                v.scene.working_hub.satellites.is_empty(),
+                "6+ dirty files should switch to scrollable list card instead of satellites"
+            );
+            v.scene
+                .working_hub
+                .file_list_rect
+                .expect("expected scrollable file_list_rect for 20 dirty files")
+        });
+
+        // Clicking a row inside the scrollable card opens Diff Spotlight.
+        let first_row_pos = view.read_with(cx, |v, _| {
+            let bounds = v.viewport_bounds.get();
+            let (sx, sy) = v
+                .camera
+                .world_to_screen((list_rect.x + list_rect.width * 0.5, list_rect.y + 52.0));
+            point(bounds.origin.x + px(sx), bounds.origin.y + px(sy))
+        });
+        cx.update_window(window, |_, window, cx| {
+            let _ = window.dispatch_event(mouse_down(first_row_pos), cx);
+            let _ = window.dispatch_event(mouse_up(first_row_pos), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |v, _| v.diff_drawer.is_some()),
+            "clicking a file row in the scrollable Changed Files card must open Diff Spotlight"
+        );
+
+        // Close Diff Spotlight modal first so the canvas hub behind it is interactive again.
+        cx.update_window(window, |_, window, cx| {
+            window.click("drawer-close", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |v, _| v.diff_drawer.is_none()),
+            "closing Diff Spotlight must dismiss the modal overlay"
+        );
+
+        // Clicking the collapse pill on Working Changes Hub hides the scrollable card cleanly.
+        cx.update_window(window, |_, window, cx| {
+            window.click("canvas-hub-collapse-satellites", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |v, _| v.scene.working_hub.file_list_rect.is_none()),
+            "collapsing changed files must hide the scrollable list card"
+        );
     }
 }
