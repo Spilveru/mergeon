@@ -90,19 +90,30 @@ Watch repositories hosted on a remote Linux machine or VPS directly from Mergeon
 
 ```bash
 # 1. Install the prebuilt Linux x86_64 daemon (from GitHub Releases)
-curl -LO https://github.com/Spilveru/mergeon/releases/latest/download/mergeon-watch-<version>-linux-x86_64.tar.gz
-tar -xzf mergeon-watch-<version>-linux-x86_64.tar.gz -C ~/.local/bin
+VERSION=0.17.0
+BASE=https://github.com/Spilveru/mergeon/releases/download/v$VERSION
+curl -LO "$BASE/mergeon-watch-$VERSION-linux-x86_64.tar.gz"
+curl -LO "$BASE/mergeon-watch-$VERSION-linux-x86_64.tar.gz.sha256"
+sha256sum -c "mergeon-watch-$VERSION-linux-x86_64.tar.gz.sha256"
+mkdir -p ~/.local/bin
+tar -xzf "mergeon-watch-$VERSION-linux-x86_64.tar.gz" -C ~/.local/bin
 # Or build from source:
 # cd native && cargo build --release -p mergeon-remote-host --bin mergeon-watch
 
-# 2. Install & start as a systemd user service bound to your Tailscale IP
-mergeon-watch install-service --root ~/projects --port 7420
+# 2. Install & start a systemd --user service that watches every git repo under ~/projects
+#    (binds to the machine's Tailscale IP, port 7420 by default)
+~/.local/bin/mergeon-watch service install --mode roots --root ~/projects
 
-# 3. Generate a one-time pairing code & connect from Mergeon Desktop → Home → Remote Watch
-mergeon-watch pair
+# 3. Print a one-time pairing link (mergeon://pair?host=…, valid for 10 minutes)
+~/.local/bin/mergeon-watch pair
 ```
 
-Manage paired devices anytime with `mergeon-watch status`, `mergeon-watch sessions`, and `mergeon-watch revoke <session-id>`.
+Then, in Mergeon Desktop, open **Home → Pair machine…** and paste the link; the server's repositories appear under **Remote** in the Home sidebar.
+
+- **Exposure modes (`--mode`):** `mergeon` (default — repositories registered in Mergeon on that machine), `roots` (git repos discovered under one or more `--root <dir>`, up to `--max-depth`, default 3), or `all` (browse the host filesystem).
+- **Desktop as host:** another Mergeon Desktop can share its repositories without the daemon via **Settings → Remote Watch → Enable local read-only watch host**.
+- **Manage the daemon:** `mergeon-watch service status`, `mergeon-watch sessions`, `mergeon-watch revoke <session-id>`, `mergeon-watch service uninstall`, and `mergeon-watch --help`.
+- **Security:** the desktop only connects to Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`) or loopback hosts; pairing links are single-use and short-lived, the host stores only hashes of codes and tokens, and desktop credentials are kept encrypted via the OS keyring.
 
 ## Building from Source
 
