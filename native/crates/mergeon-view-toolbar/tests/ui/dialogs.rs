@@ -1206,7 +1206,8 @@ async fn push_remembers_push_tags_and_resets_force_push(cx: &mut TestAppContext)
             .read_with(cx, |model, _| model.action_defaults().push.push_tags)
     );
 
-    // Confirmar con ambos marcados solo recuerda `push_tags`, nunca `force`.
+    // Confirmar con ambos marcados pide confirmación destructiva por force push
+    // y solo recuerda `push_tags`, nunca `force`.
     app.in_window(cx, |window, cx| {
         open_push_dialog(window, cx);
     });
@@ -1214,12 +1215,18 @@ async fn push_remembers_push_tags_and_resets_force_push(cx: &mut TestAppContext)
     app.click(cx, "push-force");
     assert_eq!(checked(&app, cx, "push-tags"), Some(true));
     assert_eq!(checked(&app, cx, "push-force"), Some(true));
+    app.host.answer_confirm(true);
     app.click(cx, "push-submit");
 
     let head = repo.head();
     app.wait_until(cx, "the push to reach origin", || {
         repo.origin_ref("main").as_deref() == Some(head.as_str())
     });
+    assert_eq!(app.host.confirms().len(), 1);
+    assert_eq!(
+        app.host.confirms()[0].variant.as_deref(),
+        Some("destructive")
+    );
     assert!(
         app.model
             .read_with(cx, |model, _| model.action_defaults().push.push_tags)

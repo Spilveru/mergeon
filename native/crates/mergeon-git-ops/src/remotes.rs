@@ -75,7 +75,7 @@ pub fn remove_remote_operation(repo_path: &Path, name: &str) -> MutationResult {
     run_command(
         repo_path,
         Operation::RemoveRemote,
-        &["remote", "remove", remote.as_str()],
+        &["remote", "remove", "--", remote.as_str()],
         format!("Remote '{remote}' removed."),
         remote_extra(&remote),
         remote_extra(&remote),
@@ -98,7 +98,7 @@ pub fn rename_remote_operation(repo_path: &Path, name: &str, new_name: &str) -> 
     run_command(
         repo_path,
         Operation::RenameRemote,
-        &["remote", "rename", remote.as_str(), new_name.as_str()],
+        &["remote", "rename", "--", remote.as_str(), new_name.as_str()],
         format!("Remote '{remote}' renamed to '{new_name}'."),
         remote_extra(&new_name),
         remote_extra(&remote),
@@ -121,7 +121,7 @@ pub fn set_remote_url_operation(repo_path: &Path, name: &str, url: &str) -> Muta
     run_command(
         repo_path,
         Operation::SetRemoteUrl,
-        &["remote", "set-url", remote.as_str(), url.as_str()],
+        &["remote", "set-url", "--", remote.as_str(), url.as_str()],
         format!("Updated the URL of remote '{remote}'."),
         remote_extra(&remote),
         remote_extra(&remote),

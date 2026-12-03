@@ -355,6 +355,8 @@ impl AppModel {
                     self.shell.visited_repository_ids.remove(id);
                     if self.repositories.remove_repository(id.as_str()).is_some() {
                         self.release_http_credentials(&path, cx);
+                        self.remove_undo_history(&path, cx);
+                        self.clear_repository_sync_state(id.as_str());
                         if !self
                             .repositories
                             .recent_repositories

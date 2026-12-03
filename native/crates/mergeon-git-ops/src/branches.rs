@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::exec::{OperationOutcome, authenticated_git, git, raw};
+use crate::exec::{OperationOutcome, authenticated_git, git, raw, reject_option_like_arg};
 use crate::messages::{
     capitalize, is_already_up_to_date, js_trim, normalize_branch_name, normalize_success_message,
 };
@@ -15,10 +15,8 @@ use crate::types::{Code, MutationResult, Operation, Outcome};
 /// `checkoutOperation`: cambia a una rama, o a un commit con HEAD desanclado.
 pub fn checkout_operation(repo_path: &Path, reference: &str) -> MutationResult {
     let run = || -> OperationOutcome<MutationResult> {
-        raw(
-            &git(repo_path),
-            &["checkout", "--end-of-options", reference],
-        )?;
+        reject_option_like_arg(reference, "reference")?;
+        raw(&git(repo_path), &["checkout", reference])?;
         let status = safe_get_status(repo_path);
         let current = normalize_branch_name(status.current.as_deref());
 
@@ -66,6 +64,8 @@ pub fn checkout_remote_branch_operation(repo_path: &Path, remote_branch: &str) -
         .unwrap_or_default();
 
     let run = || -> OperationOutcome<MutationResult> {
+        reject_option_like_arg(local_branch_name, "branch name")?;
+        reject_option_like_arg(remote_branch, "remote branch")?;
         raw(
             &git(repo_path),
             &[
@@ -132,11 +132,25 @@ pub fn create_branch_operation(
         let git = git(repo_path);
         let target = target_branch.as_str();
         match (checkout_after_create, base_reference.is_empty()) {
-            (true, false) => raw(&git, &["checkout", "-b", target, base_reference])?,
-            (true, true) => raw(&git, &["checkout", "-b", target])?,
-            (false, false) => raw(&git, &["branch", "-v", target, base_reference])?,
-            (false, true) => raw(&git, &["branch", "-v", target])?,
-        };
+            (true, false) => {
+                reject_option_like_arg(target, "branch name")?;
+                reject_option_like_arg(base_reference, "base reference")?;
+                raw(&git, &["checkout", "-b", target, base_reference])?;
+            }
+            (true, true) => {
+                reject_option_like_arg(target, "branch name")?;
+                raw(&git, &["checkout", "-b", target])?;
+            }
+            (false, false) => {
+                raw(
+                    &git,
+                    &["branch", "-v", "--end-of-options", target, base_reference],
+                )?;
+            }
+            (false, true) => {
+                raw(&git, &["branch", "-v", "--end-of-options", target])?;
+            }
+        }
         Ok(())
     };
 
@@ -208,16 +222,18 @@ pub fn delete_remote_branch_with_auth_operation(
         ..Default::default()
     };
 
-    // Mismos argumentos que arma `git.push(remoto, rama, { '--delete': null })`.
+    // Mismos argumentos que arma `git.push(remoto, rama, { '--delete': null })`,
+    // con `--end-of-options` antes de los argumentos posicionales.
     let pushed = raw(
         &authenticated_git(repo_path, auth_token),
         &[
             "push",
-            remote.as_str(),
-            branch.as_str(),
             "--delete",
             "--verbose",
             "--porcelain",
+            "--end-of-options",
+            remote.as_str(),
+            branch.as_str(),
         ],
     );
 
@@ -283,7 +299,16 @@ pub fn rename_branch_operation(
         let current_branch = normalize_branch_name(status.current.as_deref());
 
         if current_branch.as_deref() == Some(source_branch.as_str()) {
-            raw(&git, &["branch", "-v", "-m", target_branch.as_str()])?;
+            raw(
+                &git,
+                &[
+                    "branch",
+                    "-v",
+                    "-m",
+                    "--end-of-options",
+                    target_branch.as_str(),
+                ],
+            )?;
         } else {
             raw(
                 &git,
@@ -291,6 +316,7 @@ pub fn rename_branch_operation(
                     "branch",
                     "-v",
                     "-m",
+                    "--end-of-options",
                     source_branch.as_str(),
                     target_branch.as_str(),
                 ],
@@ -349,7 +375,16 @@ pub fn delete_branch_operation(repo_path: &Path, branch_name: &str) -> MutationR
             ));
         }
 
-        raw(&git, &["branch", "-v", "-d", target_branch.as_str()])?;
+        raw(
+            &git,
+            &[
+                "branch",
+                "-v",
+                "-d",
+                "--end-of-options",
+                target_branch.as_str(),
+            ],
+        )?;
 
         Ok(MutationPayload::completed(
             Operation::DeleteBranch,
@@ -406,7 +441,10 @@ pub fn fast_forward_branch_operation(
             ));
         }
 
-        let raw_output = raw(&git, &["merge", "--ff-only", upstream.as_str()])?;
+        let raw_output = raw(
+            &git,
+            &["merge", "--ff-only", "--end-of-options", upstream.as_str()],
+        )?;
 
         Ok(if is_already_up_to_date(&raw_output) {
             MutationPayload::new(

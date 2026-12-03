@@ -135,7 +135,10 @@ fn credentials_from_store(host: &PairedRemoteHost) -> PairedHostCredentials {
     }
 }
 
-fn store_from_credentials(creds: &PairedHostCredentials) -> PairedRemoteHost {
+fn store_from_credentials(
+    creds: &PairedHostCredentials,
+    pinned_repos: Vec<String>,
+) -> PairedRemoteHost {
     PairedRemoteHost {
         host_id: creds.host_id.clone(),
         label: creds.label.clone(),
@@ -145,7 +148,7 @@ fn store_from_credentials(creds: &PairedHostCredentials) -> PairedRemoteHost {
         client_key_pkcs8_b64: creds.client_key_pkcs8_b64.clone(),
         session_expires_at: creds.session_expires_at.to_string(),
         allows_browse: creds.allows_browse,
-        pinned_repos: Vec::new(),
+        pinned_repos,
     }
 }
 
@@ -471,26 +474,51 @@ impl AppModel {
         uri_str: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<PairedRemoteHost>> {
-        let backend = self.backend.clone();
         let client_label = default_machine_label();
 
         flow(cx, async move |this, cx| {
             let trimmed = uri_str.trim().to_string();
-            let paired = cx
+            let creds_result = cx
                 .background_executor()
-                .spawn(async move {
-                    let creds = pair_with_uri(&trimmed, &client_label)?;
-                    let stored = store_from_credentials(&creds);
-                    match backend.storage().upsert_paired_remote_host(&stored) {
-                        Ok(saved) => Ok::<_, anyhow::Error>((saved, true)),
-                        Err(mergeon_store::StoreError::KeyringUnavailable) => Ok((stored, false)),
-                        Err(err) => Err(anyhow!("{err}")),
-                    }
-                })
+                .spawn(async move { pair_with_uri(&trimmed, &client_label) })
                 .await;
 
-            match paired {
-                Ok((host, persisted)) => {
+            match creds_result {
+                Ok(creds) => {
+                    let stored = this.read_with(cx, |this, _| {
+                        let existing_pinned = this
+                            .remote_watch
+                            .paired_hosts
+                            .iter()
+                            .find(|h| h.host_id == creds.host_id)
+                            .map(|h| h.pinned_repos.clone())
+                            .unwrap_or_default();
+                        store_from_credentials(&creds, existing_pinned)
+                    });
+                    let to_save = stored.clone();
+                    let save_result = this
+                        .update(cx, |this, cx| {
+                            this.storage(cx, move |store| {
+                                match store.upsert_paired_remote_host(&to_save) {
+                                    Ok(saved) => Ok::<_, anyhow::Error>((saved, true)),
+                                    Err(mergeon_store::StoreError::KeyringUnavailable) => {
+                                        Ok((to_save, false))
+                                    }
+                                    Err(err) => Err(anyhow!("{err}")),
+                                }
+                            })
+                        })
+                        .await;
+                    let (host, persisted) = match save_result {
+                        Ok(result) => result,
+                        Err(err) => {
+                            let msg = err.to_string();
+                            this.update(cx, |this, cx| {
+                                this.notify_error(&format!("Pairing failed: {msg}"), cx);
+                            });
+                            return Err(err);
+                        }
+                    };
                     let host_id = host.host_id.clone();
                     let label = host.label.clone();
                     this.update(cx, |this, cx| {
@@ -532,7 +560,6 @@ impl AppModel {
 
     pub fn remove_paired_remote_host(&mut self, host_id: &str, cx: &mut Context<Self>) -> Task<()> {
         let host_id = host_id.to_string();
-        let backend = self.backend.clone();
 
         // Close any open remote tabs belonging to this host.
         self.remote_watch
@@ -553,11 +580,9 @@ impl AppModel {
         self.remote_watch.catalogs.remove(&host_id);
         cx.notify();
 
+        let remove = self.storage(cx, move |store| store.remove_paired_remote_host(&host_id));
         flow(cx, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { backend.storage().remove_paired_remote_host(&host_id) })
-                .await;
+            let res = remove.await;
             if let Err(err) = res {
                 this.update(cx, |this, cx| {
                     this.notify_error(&format!("Failed to remove paired machine: {err}"), cx);
@@ -576,46 +601,54 @@ impl AppModel {
             .insert(host_id.clone(), RemoteCatalogState::Loading);
         cx.notify();
 
-        let backend = self.backend.clone();
         flow(cx, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let list = client.list_repos()?;
-                    // Persist renewed access token if refreshed transparently.
                     let updated_creds = client.credentials();
-                    let _ = backend
-                        .storage()
-                        .upsert_paired_remote_host(&store_from_credentials(&updated_creds));
                     Ok::<_, anyhow::Error>((list, updated_creds))
                 })
                 .await;
 
-            this.update(cx, |this, cx| match result {
-                Ok((list, updated_creds)) => {
-                    if let Some(stored) = this
-                        .remote_watch
-                        .paired_hosts
-                        .iter_mut()
-                        .find(|h| h.host_id == host_id)
-                    {
+            // Comprobar en el hilo principal que el host sigue emparejado antes
+            // de actualizar `paired_hosts`, insertar en `catalogs` o persistir
+            // en disco (evita resucitar un host eliminado durante el refresh y
+            // preserva `pinned_repos`).
+            let persist_task = this.update(cx, |this, cx| {
+                let stored = this
+                    .remote_watch
+                    .paired_hosts
+                    .iter_mut()
+                    .find(|h| h.host_id == host_id)?;
+                match result {
+                    Ok((list, updated_creds)) => {
                         stored.access_token = updated_creds.access_token;
                         stored.session_expires_at = updated_creds.session_expires_at.to_string();
                         stored.allows_browse = list.allows_browse;
                         stored.label = list.host_label.clone();
+                        let updated_host = stored.clone();
+                        this.remote_watch
+                            .catalogs
+                            .insert(host_id, RemoteCatalogState::Ready(list));
+                        cx.notify();
+                        Some(this.storage(cx, move |store| {
+                            let _ = store.upsert_paired_remote_host(&updated_host);
+                        }))
                     }
-                    this.remote_watch
-                        .catalogs
-                        .insert(host_id, RemoteCatalogState::Ready(list));
-                    cx.notify();
-                }
-                Err(err) => {
-                    this.remote_watch
-                        .catalogs
-                        .insert(host_id, RemoteCatalogState::Error(err.to_string()));
-                    cx.notify();
+                    Err(err) => {
+                        this.remote_watch
+                            .catalogs
+                            .insert(host_id, RemoteCatalogState::Error(err.to_string()));
+                        cx.notify();
+                        None
+                    }
                 }
             });
+
+            if let Some(persist) = persist_task {
+                persist.await;
+            }
         })
     }
 

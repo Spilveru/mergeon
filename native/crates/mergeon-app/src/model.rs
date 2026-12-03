@@ -369,6 +369,12 @@ impl AppModel {
             .active_repository()
             .map(|repo| repo.id.clone());
 
+        self.clear_all_undo_history(cx);
+        self.clear_all_http_credentials(cx);
+        self.stop_remote_watch_host(cx);
+        self.remote_watch = Default::default();
+        self.clear_progress_toasts(cx);
+
         self.repositories = Repositories::new();
         self.operations_log = OperationsLog::new();
         self.git = GitClientState::default();

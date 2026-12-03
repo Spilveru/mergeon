@@ -1,7 +1,7 @@
 //! [`Backend`]: el cableado que en la app Electron hace `electron/main.js` al
 //! registrar los handlers IPC.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use mergeon_github::{GitHubClient, GitHubConfig};
@@ -182,10 +182,21 @@ impl std::fmt::Debug for Backend {
     }
 }
 
-/// `import 'dotenv/config'` de `main.js`: además del entorno del proceso se
-/// lee el `.env` del directorio de trabajo, si existe.
+/// En compilaciones de desarrollo (`debug_assertions`) se lee además el `.env`
+/// del directorio de trabajo (`import 'dotenv/config'` de `main.js`). En
+/// compilaciones release solo se usa el entorno del proceso para evitar cargar
+/// archivos `.env` no confiables desde el directorio actual.
 fn github_from_env() -> GitHubClient {
-    GitHubClient::new(GitHubConfig::from_env_with_dotenv(Path::new(".env")))
+    #[cfg(debug_assertions)]
+    {
+        GitHubClient::new(GitHubConfig::from_env_with_dotenv(std::path::Path::new(
+            ".env",
+        )))
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        GitHubClient::new(GitHubConfig::from_env())
+    }
 }
 
 impl Backend {

@@ -4,7 +4,7 @@
 use mergeon_gitcmd::{OperationType, detect_operation_state, get_structured_status};
 use std::path::Path;
 
-use crate::exec::{OperationOutcome, exec_checked, git, raw};
+use crate::exec::{OperationOutcome, exec_checked, git, raw, reject_option_like_arg};
 use crate::messages::{
     capitalize, clean_message, has_conflict_output, is_already_up_to_date, is_continue_blocked,
     normalize_branch_name, normalize_success_message,
@@ -33,6 +33,7 @@ fn merge_inner(
         .filter(|branch| !branch.is_empty())
     {
         Some(branch) => {
+            reject_option_like_arg(branch, "branch name")?;
             raw(&git, &["checkout", branch])?;
             *target_branch = Some(branch.to_string());
         }
@@ -57,6 +58,7 @@ fn merge_inner(
         merge_args.push("-m");
         merge_args.push(message);
     }
+    merge_args.push("--end-of-options");
     merge_args.push(branch_name);
 
     let raw_output = raw(&git, &merge_args)?;
@@ -137,6 +139,7 @@ fn run_on_current_branch(
         if let Some(target) = target_branch.filter(|target| !target.is_empty())
             && current_branch.as_deref() != Some(target)
         {
+            reject_option_like_arg(target, "branch name")?;
             raw(&git, &["checkout", target])?;
             current_branch = Some(target.to_string());
         }
@@ -176,6 +179,7 @@ pub fn rebase_operation(
     if options.interactive {
         rebase_args.push("-i");
     }
+    rebase_args.push("--end-of-options");
     rebase_args.push(branch_name);
 
     run_on_current_branch(
@@ -295,6 +299,7 @@ fn run_commit_sequence(
         if no_commit {
             arguments.push("--no-commit");
         }
+        arguments.push("--end-of-options");
         arguments.extend(commits.iter().map(String::as_str));
         let output = raw(&git, &arguments)?;
         if no_commit {
@@ -360,7 +365,13 @@ fn run_commit_sequence(
 /// Mensaje del commit único de "Revert N commits" (`--no-commit`): un
 /// asunto que dice cuántos y, en el cuerpo, cada commit revertido.
 fn squashed_revert_message(git: &mergeon_gitcmd::Git, commits: &[String]) -> String {
-    let mut arguments = vec!["log", "-z", "--no-walk=unsorted", "--format=%H%x1f%s"];
+    let mut arguments = vec![
+        "log",
+        "-z",
+        "--no-walk=unsorted",
+        "--format=%H%x1f%s",
+        "--end-of-options",
+    ];
     arguments.extend(commits.iter().map(String::as_str));
     let subjects = raw(git, &arguments).unwrap_or_default();
     let mut body = String::new();

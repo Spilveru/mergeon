@@ -305,7 +305,8 @@ pub(crate) struct ShellState {
     pub restoring_workspace: bool,
     pub status_refresh_timer: Option<Task<()>>,
     pub queued_status_refresh_reason: Option<StatusSyncReason>,
-    pub busy_sequence_action: Option<String>,
+    /// Acción de secuencia en curso asociada a su `repo_id` (`(repo_id, action)`).
+    pub busy_sequence_action: Option<(String, String)>,
 
     // Foco de la ventana y auto-fetch
     pub window_focused: bool,
@@ -417,6 +418,11 @@ impl AppModel {
     /// repositorio activo.
     pub fn busy_toolbar_operation(&self) -> Option<&'static str> {
         let repo_id = &self.active_repository()?.id;
+        self.busy_toolbar_operation_for(repo_id)
+    }
+
+    /// Operación de la barra en curso para un `repo_id` concreto.
+    pub fn busy_toolbar_operation_for(&self, repo_id: &str) -> Option<&'static str> {
         TOOLBAR_OPERATIONS.into_iter().find(|operation| {
             self.is_single_flight_running(&Self::get_repo_operation_key(repo_id, operation))
         })
@@ -429,9 +435,15 @@ impl AppModel {
             .unwrap_or_default()
     }
 
-    /// `busySequenceAction`: la acción (`continue`, `abort`, `skip`) en curso.
+    /// `busySequenceAction`: la acción (`continue`, `abort`, `skip`) en curso
+    /// para el repositorio activo.
     pub fn busy_sequence_action(&self) -> Option<&str> {
-        self.shell.busy_sequence_action.as_deref()
+        let active_id = &self.active_repository()?.id;
+        self.shell
+            .busy_sequence_action
+            .as_ref()
+            .filter(|(repo_id, _)| repo_id == active_id)
+            .map(|(_, action)| action.as_str())
     }
 
     /// `activeRepoCurrentBranch`.
@@ -461,21 +473,36 @@ impl AppModel {
     /// `defaultRemoteName`: el remoto del upstream de la rama actual o, si no
     /// tiene, el primero configurado (`origin` si no hay ninguno).
     pub fn default_remote_name(&self) -> String {
-        let upstream = self
-            .active_branch_entry()
+        self.active_repository()
+            .map(|repository| self.default_remote_name_for(&repository.id))
+            .unwrap_or_else(|| "origin".to_string())
+    }
+
+    /// Remoto por defecto de `repo_id`: el remoto del upstream de su rama actual,
+    /// si existe, si no el primer remoto configurado, o `"origin"` como último
+    /// fallback.
+    pub fn default_remote_name_for(&self, repo_id: &str) -> String {
+        let Some(repository) = self.repositories.repository(repo_id) else {
+            return "origin".to_string();
+        };
+        let current = repository
+            .current_branch
+            .as_deref()
+            .filter(|branch| !branch.is_empty())
+            .unwrap_or("HEAD");
+        let upstream = repository
+            .branches
+            .iter()
+            .find(|branch| !branch.is_remote && branch.name == current)
             .and_then(|branch| branch.upstream.as_deref())
             .unwrap_or_default();
-        let remote_names = self
-            .repositories
-            .active_repository_remotes()
-            .iter()
-            .map(|remote| remote.name.as_str());
+        let remote_names = repository.remotes.iter().map(|remote| remote.name.as_str());
         if let Some((remote, _)) = split_remote_ref(upstream, remote_names) {
             return remote.to_string();
         }
 
-        self.repositories
-            .active_repository_remotes()
+        repository
+            .remotes
             .first()
             .map(|remote| remote.name.clone())
             .filter(|name| !name.is_empty())
@@ -1672,7 +1699,7 @@ impl AppModel {
                     &operation,
                     cx,
                     move |this, cx| {
-                        this.shell.busy_sequence_action = Some(action.clone());
+                        this.shell.busy_sequence_action = Some((repo_id.clone(), action.clone()));
                         cx.notify();
                         flow(cx, async move |this, cx| {
                             let result = this
@@ -1703,7 +1730,14 @@ impl AppModel {
                             }
 
                             this.update(cx, |this, cx| {
-                                this.shell.busy_sequence_action = None;
+                                if this
+                                    .shell
+                                    .busy_sequence_action
+                                    .as_ref()
+                                    .is_some_and(|(busy_repo, _)| busy_repo == &repo_id)
+                                {
+                                    this.shell.busy_sequence_action = None;
+                                }
                                 cx.notify();
                             });
                         })

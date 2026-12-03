@@ -105,6 +105,10 @@ fn task_flags(task: &str) -> FlagSpec {
             short: &[('c', true)],
             long: &["exec", "receive-pack"],
         },
+        "rebase" => FlagSpec {
+            short: &[('c', true), ('x', true)],
+            long: &["exec"],
+        },
         _ => FlagSpec {
             short: &[('c', true)],
             long: &[],
@@ -212,6 +216,22 @@ fn violation(task: Option<&str>, name: &str) -> Option<&'static str> {
         return Some(
             "Use of push with option --exec is not permitted without enabling allowUnsafePack",
         );
+    }
+    if task == Some("rebase") {
+        if name.contains("--exec") {
+            return Some("Use of rebase with option --exec is not permitted");
+        }
+        let has_short_x = name
+            .strip_prefix('-')
+            .filter(|rest| !rest.starts_with('-'))
+            .is_some_and(|rest| {
+                rest.chars()
+                    .take_while(|letter| letter.is_ascii_alphanumeric() || *letter == '_')
+                    .any(|letter| letter == 'x')
+            });
+        if has_short_x {
+            return Some("Use of rebase with option -x is not permitted");
+        }
     }
     if name.contains("--template") {
         return Some("Use of --template is not permitted without enabling allowUnsafeTemplateDir");
@@ -335,5 +355,36 @@ mod tests {
         let error = check_arguments(&["pull", "--upload-pack=x"]).unwrap_err();
         assert_eq!(error.message, PACK);
         assert!(check_arguments(&["pull", "--no-rebase", "origin", "main"]).is_ok());
+    }
+
+    #[test]
+    fn blocks_exec_and_short_x_options_on_rebase() {
+        assert!(unsafe_argument(&["rebase", "--exec=touch /tmp/pwned"]).is_some());
+        assert!(unsafe_argument(&["rebase", "--exec", "id"]).is_some());
+        assert!(unsafe_argument(&["rebase", "-i", "--end-of-options", "--exec=id"]).is_some());
+        assert!(unsafe_argument(&["rebase", "-x", "id"]).is_some());
+        assert!(unsafe_argument(&["rebase", "-ix", "id"]).is_some());
+        assert!(unsafe_argument(&["REBASE", "--exec=sh"]).is_some());
+
+        // Safe rebase invocations stay allowed.
+        assert_eq!(
+            unsafe_argument(&["rebase", "--end-of-options", "main"]),
+            None
+        );
+        assert_eq!(
+            unsafe_argument(&[
+                "rebase",
+                "-i",
+                "--autosquash",
+                "--autostash",
+                "--end-of-options",
+                "abc1234^"
+            ]),
+            None
+        );
+        assert_eq!(
+            unsafe_argument(&["rebase", "--end-of-options", "fix--exec-branch"]),
+            None
+        );
     }
 }

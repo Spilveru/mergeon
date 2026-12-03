@@ -114,6 +114,13 @@ fn parse_left_right_count(stdout: &str) -> (usize, usize) {
     )
 }
 
+fn reject_option_revision(revision: &str) -> Inner<()> {
+    if revision.starts_with('-') {
+        return Err(format!("Unknown branch or revision '{revision}'.").into());
+    }
+    Ok(())
+}
+
 /*
  * Canal `git:compareBranches`.
  *
@@ -129,11 +136,17 @@ pub fn compare_branches(
     branch2: &str,
 ) -> QueryResult<BranchComparison> {
     read("Failed to compare branches", || {
+        reject_option_revision(branch1)?;
+        reject_option_revision(branch2)?;
         let git = exec::open(repo_path)?;
         let pretty = pretty_argument();
         let limit = format!("--max-count={COMPARE_COMMIT_LIMIT}");
         let log = |range: String| {
-            exec::raw(&git, &["log", &limit, &pretty, &range]).map(|out| parse_log_entries(&out))
+            exec::raw(
+                &git,
+                &["log", &limit, &pretty, "--end-of-options", &range, "--"],
+            )
+            .map(|out| parse_log_entries(&out))
         };
 
         let (counts, ahead, behind, stat) = std::thread::scope(|scope| {
@@ -144,14 +157,26 @@ pub fn compare_branches(
                         "rev-list",
                         "--left-right",
                         "--count",
+                        "--end-of-options",
                         &format!("{branch1}...{branch2}"),
+                        "--",
                     ],
                 )
             });
             // Commits de branch2 que no están en branch1, y al revés.
             let ahead = scope.spawn(|| log(format!("{branch1}..{branch2}")));
             let behind = scope.spawn(|| log(format!("{branch2}..{branch1}")));
-            let stat = exec::raw(&git, &["diff", "--shortstat", branch1, branch2]);
+            let stat = exec::raw(
+                &git,
+                &[
+                    "diff",
+                    "--shortstat",
+                    "--end-of-options",
+                    branch1,
+                    branch2,
+                    "--",
+                ],
+            );
             (
                 join(counts),
                 join(ahead),
@@ -340,7 +365,7 @@ fn resolve_commit(git: &mergeon_gitcmd::Git, revision: &str) -> Inner<String> {
 
 /// `git merge-base A B`: código 1 sin salida es "sin historia común".
 fn merge_base(git: &mergeon_gitcmd::Git, base: &str, head: &str) -> Inner<Option<String>> {
-    let output = exec::exec(git, &["merge-base", base, head])?;
+    let output = exec::exec(git, &["merge-base", "--end-of-options", base, head])?;
     let sha = js_trim(&output.stdout_text()).to_string();
     match output.exit_code {
         Some(0) if !sha.is_empty() => Ok(Some(sha)),
@@ -455,16 +480,36 @@ fn comparison_files(
     to: &str,
     limit: usize,
 ) -> Inner<ComparisonFiles> {
+    reject_option_revision(from)?;
+    reject_option_revision(to)?;
     let (status, stats) = std::thread::scope(|scope| {
         let status = scope.spawn(|| {
             exec::raw(
                 git,
-                &["diff", "--name-status", "-z", "--find-renames", from, to],
+                &[
+                    "diff",
+                    "--name-status",
+                    "-z",
+                    "--find-renames",
+                    "--end-of-options",
+                    from,
+                    to,
+                    "--",
+                ],
             )
         });
         let stats = exec::raw(
             git,
-            &["diff", "--numstat", "-z", "--find-renames", from, to],
+            &[
+                "diff",
+                "--numstat",
+                "-z",
+                "--find-renames",
+                "--end-of-options",
+                from,
+                to,
+                "--",
+            ],
         );
         (join(status), stats.map_err(Cause::from))
     });
@@ -510,7 +555,11 @@ pub fn compare_revisions(
         let pretty = pretty_argument();
         let limit = format!("--max-count={}", limits.commits);
         let log = |range: String| {
-            exec::raw(&git, &["log", &limit, &pretty, &range]).map(|out| parse_log_entries(&out))
+            exec::raw(
+                &git,
+                &["log", &limit, &pretty, "--end-of-options", &range, "--"],
+            )
+            .map(|out| parse_log_entries(&out))
         };
         let from = revisions.diff_from(mode);
 
@@ -522,7 +571,9 @@ pub fn compare_revisions(
                         "rev-list",
                         "--left-right",
                         "--count",
+                        "--end-of-options",
                         &format!("{base}...{head}"),
+                        "--",
                     ],
                 )
             });
@@ -564,6 +615,8 @@ pub fn get_comparison_diff(
         let Some(from) = revisions.diff_from(mode) else {
             return Err(NO_COMMON_HISTORY.into());
         };
+        reject_option_revision(from)?;
+        reject_option_revision(&revisions.head)?;
         let path = normalize_repo_relative_path(file_path).map_err(|error| error.to_string())?;
         let old_path = old_path
             .map(normalize_repo_relative_path)
@@ -573,7 +626,7 @@ pub fn get_comparison_diff(
 
         let mut args = vec!["diff", "--find-renames"];
         options.push_args(&mut args);
-        args.extend([from, revisions.head.as_str(), "--"]);
+        args.extend(["--end-of-options", from, revisions.head.as_str(), "--"]);
         if let Some(old_path) = old_path.as_deref() {
             args.push(old_path);
         }
@@ -639,6 +692,7 @@ pub fn check_merge_conflicts(
                 "--write-tree",
                 "--name-only",
                 "-z",
+                "--end-of-options",
                 target,
                 source,
             ],
@@ -672,6 +726,8 @@ pub struct RangeStats {
 /// sola lectura acotada: git no lista los archivos, solo cuenta.
 pub fn get_range_stats(repo_path: &Path, from: &str, to: &str) -> QueryResult<RangeStats> {
     read("Failed to count the changes of the range", || {
+        reject_option_revision(from)?;
+        reject_option_revision(to)?;
         let git = exec::open(repo_path)?;
         let stat = exec::raw(
             &git,
@@ -1272,5 +1328,15 @@ mod tests {
         assert!(!is_object_id(
             "merge-tree: nope - not something we can merge"
         ));
+    }
+
+    #[test]
+    fn rejects_option_like_revisions_in_compare_and_merge_conflict_queries() {
+        let repo = diverged_repo();
+
+        assert!(compare_branches(&repo.path, "--no-index", "main").is_err());
+        assert!(compare_branches(&repo.path, "main", "--all").is_err());
+        assert!(get_range_stats(&repo.path, "--no-index", "HEAD").is_err());
+        assert!(check_merge_conflicts(&repo.path, "--allow-unrelated-histories", "main").is_err());
     }
 }

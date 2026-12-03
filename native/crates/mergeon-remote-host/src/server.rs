@@ -17,7 +17,8 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use mergeon_observe::{
-    DEFAULT_OBSERVE_COMMIT_LIMIT, LocalObserveSource, ObserveSource, read_local_snapshot,
+    DEFAULT_OBSERVE_COMMIT_LIMIT, LocalObserveSource, ObserveDiffTarget, ObserveSource,
+    read_local_snapshot,
 };
 use mergeon_remote_protocol::{
     ApiErrorResponse, BrowsePathRequest, BrowsePathResponse, CommitFilesResponse, DiffRequest,
@@ -31,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::auth::{HostAuthStore, VerifiedSession, now_unix_secs};
+use crate::auth::{HostAuthStore, PairRateLimiter, VerifiedSession, now_unix_secs};
 use crate::discovery::RepoCatalog;
 use crate::watchers::RepoWatcherHub;
 
@@ -118,6 +119,7 @@ struct ServerState {
     admin_token: String,
     catalog: RepoCatalog,
     auth: HostAuthStore,
+    pair_rate_limiter: PairRateLimiter,
     watchers: Arc<RepoWatcherHub>,
     allow_non_tailscale_for_tests: bool,
     shutdown_broadcast: broadcast::Sender<()>,
@@ -298,6 +300,7 @@ pub fn start_host(config: HostConfig) -> Result<RemoteHostHandle> {
                     admin_token: admin_token_for_state,
                     catalog,
                     auth,
+                    pair_rate_limiter: PairRateLimiter::new(),
                     watchers,
                     allow_non_tailscale_for_tests: allow_non_tailscale,
                     shutdown_broadcast,
@@ -440,7 +443,7 @@ async fn handle_request(
         (Method::POST, ["", "v1", "admin", "revoke"]) => {
             handle_admin_revoke(state, peer_addr, req).await
         }
-        (Method::POST, ["", "v1", "auth", "pair"]) => handle_pair(state, req).await,
+        (Method::POST, ["", "v1", "auth", "pair"]) => handle_pair(state, peer_addr, req).await,
         (Method::POST, ["", "v1", "auth", "renew"]) => handle_renew(state, req).await,
         (Method::POST, ["", "v1", "auth", "stream-ticket"]) => {
             handle_stream_ticket(state, req).await
@@ -593,9 +596,28 @@ fn handle_health(state: &ServerState) -> Response<ResponseBody> {
     )
 }
 
-async fn handle_pair(state: Arc<ServerState>, req: Request<Incoming>) -> Response<ResponseBody> {
+async fn handle_pair(
+    state: Arc<ServerState>,
+    peer_addr: SocketAddr,
+    req: Request<Incoming>,
+) -> Response<ResponseBody> {
+    let now = now_unix_secs();
+    let peer_ip = peer_addr.ip();
+    if let Err(retry_after) = state.pair_rate_limiter.check(peer_ip, now) {
+        let mut resp = error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "Too many failed pairing attempts. Please try again later.",
+        );
+        if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        return resp;
+    }
+
     let path_and_query = request_path_and_query(&req);
     let Some(dpop_header) = header_str(&req, "DPoP").map(str::to_string) else {
+        state.pair_rate_limiter.record_failure(peer_ip, now);
         return error_response(
             StatusCode::UNAUTHORIZED,
             "MISSING_DPOP",
@@ -603,7 +625,6 @@ async fn handle_pair(state: Arc<ServerState>, req: Request<Incoming>) -> Respons
         );
     };
 
-    let now = now_unix_secs();
     let verified = match verify_dpop_proof(
         &dpop_header,
         "POST",
@@ -615,6 +636,7 @@ async fn handle_pair(state: Arc<ServerState>, req: Request<Incoming>) -> Respons
     ) {
         Ok(v) => v,
         Err(err) => {
+            state.pair_rate_limiter.record_failure(peer_ip, now);
             return error_response(
                 StatusCode::UNAUTHORIZED,
                 "INVALID_DPOP",
@@ -625,7 +647,10 @@ async fn handle_pair(state: Arc<ServerState>, req: Request<Incoming>) -> Respons
 
     let payload: PairExchangeRequest = match read_json_body(req).await {
         Ok(body) => body,
-        Err(resp) => return *resp,
+        Err(resp) => {
+            state.pair_rate_limiter.record_failure(peer_ip, now);
+            return *resp;
+        }
     };
 
     let issued = match state.auth.exchange_pairing_code(
@@ -636,6 +661,7 @@ async fn handle_pair(state: Arc<ServerState>, req: Request<Incoming>) -> Respons
     ) {
         Ok(session) => session,
         Err(err) => {
+            state.pair_rate_limiter.record_failure(peer_ip, now);
             return error_response(
                 StatusCode::UNAUTHORIZED,
                 "INVALID_PAIR_CODE",
@@ -644,6 +670,7 @@ async fn handle_pair(state: Arc<ServerState>, req: Request<Incoming>) -> Respons
         }
     };
 
+    state.pair_rate_limiter.record_success(peer_ip);
     let allows_browse = state.catalog.exposure_mode().allows_browse();
     json_response(
         StatusCode::OK,
@@ -874,6 +901,10 @@ async fn handle_snapshot(
     }
 }
 
+fn is_valid_commit_sha(sha: &str) -> bool {
+    (4..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 async fn handle_commit_files(
     state: Arc<ServerState>,
     req: Request<Incoming>,
@@ -885,7 +916,7 @@ async fn handle_commit_files(
     }
 
     let sha = sha.trim().to_string();
-    if sha.is_empty() || sha.starts_with('-') || sha.len() > 128 {
+    if !is_valid_commit_sha(&sha) {
         return error_response(
             StatusCode::BAD_REQUEST,
             "INVALID_COMMIT_SHA",
@@ -935,10 +966,22 @@ async fn handle_diff(
         );
     };
 
-    let diff_req: DiffRequest = match read_json_body(req).await {
+    let mut diff_req: DiffRequest = match read_json_body(req).await {
         Ok(body) => body,
         Err(resp) => return *resp,
     };
+
+    if let ObserveDiffTarget::CommitFile { commit_hash, .. } = &mut diff_req.target {
+        let trimmed = commit_hash.trim().to_string();
+        if !is_valid_commit_sha(&trimmed) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "INVALID_COMMIT_SHA",
+                "Invalid commit hash",
+            );
+        }
+        *commit_hash = trimmed;
+    }
 
     match tokio::task::spawn_blocking(move || {
         LocalObserveSource::new(repo_path).file_diff(&diff_req.target, &diff_req.options)
@@ -1238,5 +1281,278 @@ pub fn validate_bind_addr(addr: SocketAddr, allow_non_tailscale: bool) -> Result
             "Refusing to bind Remote Watch host to non-Tailscale/non-loopback address {}",
             addr.ip()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::process::Command;
+
+    use mergeon_git_query::DiffOptions;
+    use mergeon_remote_protocol::{ClientIdentityKey, sign_dpop_proof};
+
+    use crate::auth::PAIR_MAX_FAILURES_PER_IP;
+
+    fn init_demo_repo(dir: &std::path::Path) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        let run = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test User")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test User")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git must run");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        run(&["init", "-b", "main"]);
+        std::fs::write(dir.join("hello.txt"), "hello\n").unwrap();
+        run(&["add", "--", "hello.txt"]);
+        run(&["commit", "-m", "initial"]);
+        run(&["rev-parse", "HEAD"])
+    }
+
+    fn test_http_agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into()
+    }
+
+    fn read_json_resp<T: DeserializeOwned>(resp: &mut ureq::http::Response<ureq::Body>) -> T {
+        let bytes = resp.body_mut().read_to_vec().unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn commit_sha_validation_accepts_hex_and_rejects_flags_or_non_hex() {
+        assert!(is_valid_commit_sha("abcd"));
+        assert!(is_valid_commit_sha(
+            "0123456789abcdef0123456789abcdef01234567"
+        ));
+        assert!(is_valid_commit_sha("ABCDEF1234567890"));
+        assert!(!is_valid_commit_sha("abc"));
+        assert!(!is_valid_commit_sha("HEAD"));
+        assert!(!is_valid_commit_sha("--output=/tmp/x"));
+        assert!(!is_valid_commit_sha("-evil"));
+        assert!(!is_valid_commit_sha(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn pair_endpoint_rate_limits_repeated_failures_with_429_and_retry_after() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = start_host(HostConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            advertise_host: "127.0.0.1".to_string(),
+            host_id: "host-rate-limit".to_string(),
+            label: "Rate Limit Test".to_string(),
+            exposure_mode: ExposureMode::RootDirectories {
+                roots: vec![tmp.path().to_string_lossy().to_string()],
+                max_depth: 1,
+            },
+            state_dir: tmp.path().join("state"),
+            mergeon_settings_path: None,
+            allow_non_tailscale_for_tests: false,
+        })
+        .unwrap();
+
+        let agent = test_http_agent();
+        let key = ClientIdentityKey::generate().unwrap();
+        let url = format!("http://{}/v1/auth/pair", host.bound_addr());
+        let bad_payload = serde_json::to_vec(&PairExchangeRequest {
+            code: "ZZZZ-ZZZZ".to_string(),
+            client_label: "Brute".to_string(),
+        })
+        .unwrap();
+
+        for _ in 0..PAIR_MAX_FAILURES_PER_IP {
+            let proof =
+                sign_dpop_proof(&key, "POST", "/v1/auth/pair", None, now_unix_secs()).unwrap();
+            let mut resp = agent
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("DPoP", &proof)
+                .send(bad_payload.as_slice())
+                .unwrap();
+            assert_eq!(resp.status(), 401);
+            let err: ApiErrorResponse = read_json_resp(&mut resp);
+            assert_eq!(err.code, "INVALID_PAIR_CODE");
+        }
+
+        let proof = sign_dpop_proof(&key, "POST", "/v1/auth/pair", None, now_unix_secs()).unwrap();
+        let mut throttled = agent
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("DPoP", &proof)
+            .send(bad_payload.as_slice())
+            .unwrap();
+        assert_eq!(throttled.status(), 429);
+        let retry_after = throttled
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .expect("Retry-After header must be present and numeric");
+        assert!(retry_after >= 1);
+        let err: ApiErrorResponse = read_json_resp(&mut throttled);
+        assert_eq!(err.code, "RATE_LIMITED");
+    }
+
+    #[test]
+    fn diff_and_commit_files_reject_invalid_commit_sha_with_400() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = tmp.path().join("roots");
+        let repo_dir = roots.join("demo");
+        let valid_sha = init_demo_repo(&repo_dir);
+
+        let host = start_host(HostConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            advertise_host: "127.0.0.1".to_string(),
+            host_id: "host-sha-check".to_string(),
+            label: "SHA Check Test".to_string(),
+            exposure_mode: ExposureMode::RootDirectories {
+                roots: vec![roots.to_string_lossy().to_string()],
+                max_depth: 2,
+            },
+            state_dir: tmp.path().join("state"),
+            mergeon_settings_path: None,
+            allow_non_tailscale_for_tests: false,
+        })
+        .unwrap();
+
+        let agent = test_http_agent();
+        let key = ClientIdentityKey::generate().unwrap();
+        let pairing = host.create_pairing_uri(300).unwrap();
+
+        // Pair client
+        let pair_proof =
+            sign_dpop_proof(&key, "POST", "/v1/auth/pair", None, now_unix_secs()).unwrap();
+        let pair_body = serde_json::to_vec(&PairExchangeRequest {
+            code: pairing.code,
+            client_label: "Test Client".to_string(),
+        })
+        .unwrap();
+        let mut pair_http = agent
+            .post(format!("http://{}/v1/auth/pair", host.bound_addr()))
+            .header("Content-Type", "application/json")
+            .header("DPoP", &pair_proof)
+            .send(pair_body.as_slice())
+            .unwrap();
+        assert_eq!(pair_http.status(), 200);
+        let pair_resp: PairExchangeResponse = read_json_resp(&mut pair_http);
+
+        // List repos to get repo_id
+        let repos_proof = sign_dpop_proof(
+            &key,
+            "GET",
+            "/v1/repos",
+            Some(&pair_resp.access_token),
+            now_unix_secs(),
+        )
+        .unwrap();
+        let mut repos_http = agent
+            .get(format!("http://{}/v1/repos", host.bound_addr()))
+            .header("Authorization", format!("DPoP {}", pair_resp.access_token))
+            .header("DPoP", &repos_proof)
+            .call()
+            .unwrap();
+        assert_eq!(repos_http.status(), 200);
+        let repo_list: RepoListResponse = read_json_resp(&mut repos_http);
+        let repo_id = &repo_list.repos[0].id;
+
+        // Invalid commit_hash in POST /v1/repos/{id}/diff
+        let diff_path = format!("/v1/repos/{repo_id}/diff");
+        let pwned_file = tmp.path().join("pwned-by-diff");
+        for bad_sha in [
+            format!("--output={}", pwned_file.display()),
+            "-evil".to_string(),
+            "HEAD".to_string(),
+            "abc".to_string(),
+        ] {
+            let proof = sign_dpop_proof(
+                &key,
+                "POST",
+                &diff_path,
+                Some(&pair_resp.access_token),
+                now_unix_secs(),
+            )
+            .unwrap();
+            let diff_body = serde_json::to_vec(&DiffRequest {
+                target: ObserveDiffTarget::CommitFile {
+                    commit_hash: bad_sha,
+                    path: "hello.txt".to_string(),
+                },
+                options: DiffOptions::default(),
+            })
+            .unwrap();
+            let mut resp = agent
+                .post(format!("http://{}{diff_path}", host.bound_addr()))
+                .header("Content-Type", "application/json")
+                .header("Authorization", format!("DPoP {}", pair_resp.access_token))
+                .header("DPoP", &proof)
+                .send(diff_body.as_slice())
+                .unwrap();
+            assert_eq!(resp.status(), 400);
+            let err: ApiErrorResponse = read_json_resp(&mut resp);
+            assert_eq!(err.code, "INVALID_COMMIT_SHA");
+        }
+        assert!(!pwned_file.exists());
+
+        // Invalid non-hex sha in GET /v1/repos/{id}/commits/{sha}/files
+        for bad_sha in ["HEAD", "-evil", "zzzz"] {
+            let files_path = format!("/v1/repos/{repo_id}/commits/{bad_sha}/files");
+            let proof = sign_dpop_proof(
+                &key,
+                "GET",
+                &files_path,
+                Some(&pair_resp.access_token),
+                now_unix_secs(),
+            )
+            .unwrap();
+            let mut resp = agent
+                .get(format!("http://{}{files_path}", host.bound_addr()))
+                .header("Authorization", format!("DPoP {}", pair_resp.access_token))
+                .header("DPoP", &proof)
+                .call()
+                .unwrap();
+            assert_eq!(resp.status(), 400);
+            let err: ApiErrorResponse = read_json_resp(&mut resp);
+            assert_eq!(err.code, "INVALID_COMMIT_SHA");
+        }
+
+        // Valid hex SHA still succeeds on diff
+        let ok_proof = sign_dpop_proof(
+            &key,
+            "POST",
+            &diff_path,
+            Some(&pair_resp.access_token),
+            now_unix_secs(),
+        )
+        .unwrap();
+        let ok_body = serde_json::to_vec(&DiffRequest {
+            target: ObserveDiffTarget::CommitFile {
+                commit_hash: valid_sha,
+                path: "hello.txt".to_string(),
+            },
+            options: DiffOptions::default(),
+        })
+        .unwrap();
+        let ok_resp = agent
+            .post(format!("http://{}{diff_path}", host.bound_addr()))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("DPoP {}", pair_resp.access_token))
+            .header("DPoP", &ok_proof)
+            .send(ok_body.as_slice())
+            .unwrap();
+        assert_eq!(ok_resp.status(), 200);
     }
 }

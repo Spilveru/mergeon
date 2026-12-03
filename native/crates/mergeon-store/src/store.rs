@@ -246,8 +246,17 @@ fn backup_path_for(path: &Path) -> PathBuf {
 /// contenido. Si la copia falla el arranque sigue igual.
 fn backup_original(path: &Path) -> Option<PathBuf> {
     let backup = backup_path_for(path);
-    match fs::copy(path, &backup) {
-        Ok(_) => Some(backup),
+    let write_result = fs::read(path).and_then(|bytes| {
+        write_new_file(&backup, &bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&backup, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    });
+    match write_result {
+        Ok(()) => Some(backup),
         Err(error) => {
             log::warn!(
                 "No se pudo conservar una copia de {}: {error}",
@@ -737,11 +746,10 @@ impl Store {
             };
             let normalized = self.account_from_storage(account)?;
 
-            if normalized.get("tokenCipher") != account.get("tokenCipher")
-                || normalized.get("sessionTokenCipher") != account.get("sessionTokenCipher")
-                || !text(account, "token").is_empty()
-                || !text(account, "sessionToken").is_empty()
-            {
+            if TOKEN_FIELDS.iter().any(|(plain, ciphered)| {
+                normalized.get(*ciphered) != account.get(*ciphered)
+                    || !text(account, plain).is_empty()
+            }) {
                 migrated = true;
             }
 
@@ -1479,5 +1487,68 @@ mod tests {
             store.upsert_paired_remote_host(&empty),
             Err(StoreError::Schema(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn corrupt_backup_file_is_created_with_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let backup = backup_path_for(&path);
+
+        // Pre-crear el backup con permisos amplios y el original corrupto.
+        fs::write(&backup, "old-backup").unwrap();
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&path, "{not valid json").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let cipher = Arc::new(TestCipher::new());
+        let _store = Store::open(&path, StoreOptions::new(cipher)).unwrap();
+
+        let mode = fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "settings.json.corrupt must have mode 0o600");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{not valid json");
+    }
+
+    #[test]
+    fn read_accounts_migrates_plaintext_refresh_token_to_cipher_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let cipher = Arc::new(TestCipher::new());
+        let encrypted_token = encode_token(cipher.as_ref(), "ghu_access").unwrap();
+        let mut doc = crate::schema::default_config();
+        doc[GITHUB_ACCOUNTS] = json!([
+            {
+                "id": "acct-refresh-1",
+                "username": "octocat",
+                "tokenCipher": encrypted_token,
+                "refreshToken": "ghr_plain_refresh_secret"
+            }
+        ]);
+        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        let store = Store::open(&path, StoreOptions::new(cipher)).unwrap();
+        let accounts = store.get_github_accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].token, "ghu_access");
+        assert_eq!(accounts[0].refresh_token, "ghr_plain_refresh_secret");
+
+        let raw_on_disk = fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw_on_disk.contains("ghr_plain_refresh_secret"),
+            "plaintext refreshToken should have been migrated out of disk"
+        );
+        let parsed: Value = serde_json::from_str(&raw_on_disk).unwrap();
+        let saved_account = &parsed[GITHUB_ACCOUNTS][0];
+        assert!(saved_account.get("refreshToken").is_none());
+        assert!(
+            saved_account
+                .get("refreshTokenCipher")
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty())
+        );
     }
 }

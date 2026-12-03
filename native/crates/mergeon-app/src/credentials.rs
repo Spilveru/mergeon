@@ -110,6 +110,20 @@ impl AppModel {
         Some(origin)
     }
 
+    /// Fallo de autenticación contra `github.com` mientras hay un token de
+    /// cuenta GitHub activa (ese token fue rechazado o revocado).
+    fn is_github_account_auth_failure(&self, result: &OperationResult) -> bool {
+        if result.success || self.git_auth_token().is_none() {
+            return false;
+        }
+        result
+            .message
+            .as_deref()
+            .and_then(auth_failure_origin)
+            .as_deref()
+            == Some(GITHUB_ORIGIN)
+    }
+
     /// El aviso `toast_key` es de una operación que pedirá credenciales si
     /// falla por ellas: su toast de error sobra.
     pub(crate) fn suppresses_credentials_toast(
@@ -154,6 +168,24 @@ impl AppModel {
         .detach();
     }
 
+    /// Olvida todas las credenciales HTTP activas de la sesión (usado al
+    /// reiniciar el estado de sesión).
+    pub(crate) fn clear_all_http_credentials(&mut self, cx: &mut Context<Self>) {
+        let mut origins: BTreeSet<String> = self.credentials.owners.keys().cloned().collect();
+        origins.extend(self.credentials.usernames.keys().cloned());
+        self.credentials = CredentialState::default();
+        if origins.is_empty() {
+            return;
+        }
+        let origins: Vec<String> = origins.into_iter().collect();
+        self.blocking(cx, move |backend| {
+            for origin in &origins {
+                backend.git().forget_http_credentials(origin);
+            }
+        })
+        .detach();
+    }
+
     /// Ejecuta `attempt` (fetch, pull, push o clone de `repo_path`) y, si
     /// falla porque el remoto HTTPS pide usuario y contraseña, los pide y la
     /// repite (hasta [`MAX_CREDENTIAL_PROMPTS`] veces). `owner` es la pestaña
@@ -186,6 +218,20 @@ impl AppModel {
                 let origin = this.read_with(cx, |this, _| this.credentials_prompt_origin(&summary));
 
                 let Some(origin) = origin else {
+                    if !summary.success {
+                        this.update(cx, |this, cx| {
+                            if this.is_github_account_auth_failure(&summary)
+                                && this.mark_active_github_account_requires_reconnect(cx)
+                            {
+                                this.notify(
+                                    NotifyType::Warning,
+                                    "GitHub authentication failed. Reconnect your GitHub account in Settings.",
+                                    NotifyOptions::default(),
+                                    cx,
+                                );
+                            }
+                        });
+                    }
                     if summary.success
                         && let Some((origin, answer)) = remember.take()
                     {
@@ -269,8 +315,12 @@ impl AppModel {
                     .await;
 
                 let Some(answer) = answer.filter(|answer| !answer.username.is_empty()) else {
-                    // Cancelado: aviso claro en lugar del error crudo de git.
+                    // Cancelado: si ya había credenciales almacenadas que fueron
+                    // rechazadas, olvidarlas para no retener la contraseña fallida.
                     break this.update(cx, |this, cx| {
+                        if refused {
+                            this.forget_origin(&origin, cx);
+                        }
                         this.credentials.prompting.remove(&toast_key);
                         this.show_credentials_cancelled(
                             operation,

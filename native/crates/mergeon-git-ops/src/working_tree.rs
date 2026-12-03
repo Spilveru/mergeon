@@ -129,7 +129,7 @@ pub fn stage_operation(repo_path: &Path, file_path: &str) -> MutationResult {
             ));
         }
 
-        raw(&git(repo_path), &["add", file_path])?;
+        raw(&git(repo_path), &["add", "--", file_path])?;
 
         Ok(finalize_mutation_result(
             repo_path,
@@ -342,7 +342,7 @@ pub fn stage_all_operation(repo_path: &Path) -> MutationResult {
             ));
         }
 
-        let mut arguments = vec!["add".to_string()];
+        let mut arguments = vec!["add".to_string(), "--".to_string()];
         arguments.extend(files_to_stage.iter().cloned());
         raw(&git(repo_path), &arguments)?;
 

@@ -648,3 +648,20 @@ fn a_path_that_is_not_a_repository_is_a_structured_failure() {
     );
     assert_eq!(result.status.unwrap().current.as_deref(), Some(""));
 }
+
+#[test]
+fn stages_files_whose_names_start_with_a_dash() {
+    let (_root, repo_path) = create_repository();
+    std::fs::write(repo_path.join("-evil"), "payload\n").unwrap();
+
+    let single = stage_operation(&repo_path, "-evil");
+    assert!(single.success, "{}", single.message);
+    assert_eq!(index_of(&single, "-evil").as_deref(), Some("A"));
+
+    let unstaged = unstage_operation(&repo_path, "-evil");
+    assert!(unstaged.success, "{}", unstaged.message);
+
+    let all = stage_all_operation(&repo_path);
+    assert!(all.success, "{}", all.message);
+    assert_eq!(index_of(&all, "-evil").as_deref(), Some("A"));
+}
