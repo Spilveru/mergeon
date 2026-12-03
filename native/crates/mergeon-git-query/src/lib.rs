@@ -10,6 +10,7 @@
 //! que construía `createReadError(prefix, error)` en la app Electron.
 
 mod blame;
+mod branch_diff;
 mod branches;
 mod collate;
 mod commit_log;
@@ -46,6 +47,9 @@ mod testutil;
 mod user_config_tests;
 
 pub use blame::{BlameLine, BlameResult, MAX_BLAME_FILE_BYTES, blame, blame_at_revision};
+pub use branch_diff::{
+    NetBranchDiff, NetBranchFileChange, get_net_branch_diff, get_net_branch_file_diff,
+};
 pub use branches::{
     Branch, BranchTracking, BranchesOverview, UpstreamTrack, get_branches,
     parse_branch_tracking_refs, parse_upstream_track,

@@ -459,6 +459,12 @@ async fn handle_request(
         (Method::POST, ["", "v1", "repos", repo_id, "diff"]) => {
             handle_diff(state, req, percent_decode(repo_id)).await
         }
+        (Method::POST, ["", "v1", "repos", repo_id, "worktree", "working-tree"]) => {
+            handle_worktree_working_tree(state, req, percent_decode(repo_id)).await
+        }
+        (Method::POST, ["", "v1", "repos", repo_id, "branch-diff"]) => {
+            handle_branch_net_diff(state, req, percent_decode(repo_id)).await
+        }
         (Method::GET, ["", "v1", "repos", repo_id, "events"]) => {
             handle_events(state, req, percent_decode(repo_id)).await
         }
@@ -981,6 +987,16 @@ async fn handle_diff(
             );
         }
         *commit_hash = trimmed;
+    } else if let ObserveDiffTarget::BranchNetFile { base_ref, .. } = &mut diff_req.target {
+        let trimmed = base_ref.trim().to_string();
+        if !is_valid_base_ref(&trimmed) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "INVALID_BASE_REF",
+                "Invalid base branch reference",
+            );
+        }
+        *base_ref = trimmed;
     }
 
     match tokio::task::spawn_blocking(move || {
@@ -993,6 +1009,124 @@ async fn handle_diff(
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "DIFF_FAILED",
+            err.to_string(),
+        ),
+    }
+}
+
+fn is_valid_base_ref(base_ref: &str) -> bool {
+    !base_ref.is_empty()
+        && base_ref.len() <= 128
+        && !base_ref.starts_with('-')
+        && !base_ref
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+}
+
+async fn handle_worktree_working_tree(
+    state: Arc<ServerState>,
+    req: Request<Incoming>,
+    repo_id: String,
+) -> Response<ResponseBody> {
+    if let Err(resp) = authenticate_request(&state, &req, ObserveScope::RepoObserve) {
+        return *resp;
+    }
+
+    let Some(repo_path) = state.catalog.resolve_repo_path(&repo_id) else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "REPO_NOT_FOUND",
+            "Repository not found",
+        );
+    };
+
+    let wt_req: mergeon_remote_protocol::WorktreeWorkingTreeRequest =
+        match read_json_body(req).await {
+            Ok(body) => body,
+            Err(resp) => return *resp,
+        };
+    let worktree = wt_req.worktree.trim().to_string();
+    if worktree.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_WORKTREE",
+            "Worktree path is required",
+        );
+    }
+
+    match tokio::task::spawn_blocking(move || {
+        LocalObserveSource::new(repo_path).worktree_working_tree(&worktree)
+    })
+    .await
+    {
+        Ok(Ok(snapshot)) => json_response(StatusCode::OK, &snapshot),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "WORKTREE_INSPECT_FAILED",
+            err.to_string(),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "WORKTREE_INSPECT_FAILED",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn handle_branch_net_diff(
+    state: Arc<ServerState>,
+    req: Request<Incoming>,
+    repo_id: String,
+) -> Response<ResponseBody> {
+    if let Err(resp) = authenticate_request(&state, &req, ObserveScope::RepoObserve) {
+        return *resp;
+    }
+
+    let Some(repo_path) = state.catalog.resolve_repo_path(&repo_id) else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "REPO_NOT_FOUND",
+            "Repository not found",
+        );
+    };
+
+    let diff_req: mergeon_remote_protocol::BranchNetDiffRequest = match read_json_body(req).await {
+        Ok(body) => body,
+        Err(resp) => return *resp,
+    };
+    let base_ref = match diff_req.base_ref {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if !is_valid_base_ref(&trimmed) {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_BASE_REF",
+                    "Invalid base branch reference",
+                );
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let worktree = diff_req
+        .worktree
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    match tokio::task::spawn_blocking(move || {
+        LocalObserveSource::new(repo_path).branch_net_diff(base_ref.as_deref(), worktree.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(summary)) => json_response(StatusCode::OK, &summary),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "BRANCH_DIFF_FAILED",
+            err.to_string(),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "BRANCH_DIFF_FAILED",
             err.to_string(),
         ),
     }

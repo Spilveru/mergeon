@@ -25,8 +25,9 @@ use gpui_kit::{
 use mergeon_git_query::{DiffOptions, DiffPayload, FileChange};
 use mergeon_model::format::format_size;
 use mergeon_observe::{
-    DEFAULT_OBSERVE_COMMIT_LIMIT, FileDeltaKind, ObserveConnectionState, ObserveDiffTarget,
-    ObserveEvent, ObserveSnapshot, ObserveSource, ObserveSourceKind, WorkingFileEntry,
+    DEFAULT_OBSERVE_COMMIT_LIMIT, FileDeltaKind, NetBranchDiff, NetBranchFileChange,
+    ObserveConnectionState, ObserveDiffTarget, ObserveEvent, ObserveSnapshot, ObserveSource,
+    ObserveSourceKind, ObservedWorktree, WorkingFileEntry, WorkingTreeSnapshot,
     compute_working_tree_deltas,
 };
 use mergeon_ui::style::{MergeonStyled as _, Radius, floating_shadow, text};
@@ -67,11 +68,34 @@ enum InspectorPanel {
     WorkingFiles,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ChangesInspectorTab {
+    #[default]
+    WorkingTree,
+    BranchNet,
+}
+
 #[derive(Debug, Clone)]
 enum CommitFilesState {
     Idle,
     Loading,
     Ready(Vec<FileChange>),
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+enum WorktreeTreeState {
+    Idle,
+    Loading,
+    Ready(WorkingTreeSnapshot),
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+enum BranchDiffState {
+    Idle,
+    Loading,
+    Ready(NetBranchDiff),
     Error(String),
 }
 
@@ -331,6 +355,7 @@ pub struct CanvasView {
     orientation: CanvasOrientation,
     filter: CanvasFilter,
     filter_popover_open: bool,
+    worktree_popover_open: bool,
     manual_offsets: CanvasManualOffsets,
     scene: CanvasScene,
     camera: Camera,
@@ -350,6 +375,13 @@ pub struct CanvasView {
     highlighted_branch: Option<BranchHighlight>,
     hovered_branch: Option<BranchHighlight>,
     inspector: Option<InspectorPanel>,
+    inspector_tab: ChangesInspectorTab,
+    selected_worktree: Option<String>,
+    worktree_tree_for: Option<String>,
+    worktree_tree_state: WorktreeTreeState,
+    selected_base_ref: Option<String>,
+    branch_diff_key: Option<(Option<String>, Option<String>)>,
+    branch_diff_state: BranchDiffState,
     commit_files_for: Option<String>,
     commit_files_state: CommitFilesState,
 
@@ -364,6 +396,8 @@ pub struct CanvasView {
     focus_handle: FocusHandle,
     _snapshot_task: Option<Task<()>>,
     _commit_files_task: Option<Task<()>>,
+    _worktree_tree_task: Option<Task<()>>,
+    _branch_diff_task: Option<Task<()>>,
     _diff_task: Option<Task<()>>,
 }
 
@@ -409,6 +443,7 @@ impl CanvasView {
             orientation,
             filter,
             filter_popover_open: false,
+            worktree_popover_open: false,
             manual_offsets: CanvasManualOffsets::default(),
             scene,
             camera: Camera::new(),
@@ -425,6 +460,13 @@ impl CanvasView {
             highlighted_branch: None,
             hovered_branch: None,
             inspector: None,
+            inspector_tab: ChangesInspectorTab::WorkingTree,
+            selected_worktree: None,
+            worktree_tree_for: None,
+            worktree_tree_state: WorktreeTreeState::Idle,
+            selected_base_ref: None,
+            branch_diff_key: None,
+            branch_diff_state: BranchDiffState::Idle,
             commit_files_for: None,
             commit_files_state: CommitFilesState::Idle,
             diff_drawer: None,
@@ -437,6 +479,8 @@ impl CanvasView {
             focus_handle,
             _snapshot_task: None,
             _commit_files_task: None,
+            _worktree_tree_task: None,
+            _branch_diff_task: None,
             _diff_task: None,
         };
         window.focus(&view.focus_handle, cx);
@@ -475,6 +519,8 @@ impl CanvasView {
         if !changed_paths.is_empty() {
             self.maybe_refresh_open_working_diff(&changed_paths, cx);
         }
+        self.reconcile_selected_worktree();
+        self.refresh_active_inspectors(cx);
 
         cx.notify();
     }
@@ -501,6 +547,7 @@ impl CanvasView {
                 self.rebuild_scene();
                 if !changed_paths.is_empty() {
                     self.maybe_refresh_open_working_diff(&changed_paths, cx);
+                    self.refresh_active_inspectors(cx);
                 }
                 cx.notify();
             }
@@ -544,6 +591,8 @@ impl CanvasView {
                 if !changed_paths.is_empty() {
                     self.maybe_refresh_open_working_diff(&changed_paths, cx);
                 }
+                self.reconcile_selected_worktree();
+                self.refresh_active_inspectors(cx);
                 cx.notify();
             }
             ObserveEvent::Heartbeat { timestamp_ms } => {
@@ -920,10 +969,387 @@ impl CanvasView {
         cx.notify();
     }
 
+    fn selected_worktree_info(&self) -> Option<&ObservedWorktree> {
+        let path = self.selected_worktree.as_deref()?;
+        self.snapshot.worktrees.iter().find(|w| w.path == path)
+    }
+
+    fn worktree_display_name(&self, worktree: Option<&str>) -> Option<String> {
+        let path = worktree?;
+        if let Some(wt) = self.snapshot.worktrees.iter().find(|w| w.path == path) {
+            return Some(worktree_display_labels(&wt.name, wt.branch.as_deref()).0);
+        }
+        std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToString::to_string)
+            .or_else(|| Some(path.to_string()))
+    }
+
+    fn reconcile_selected_worktree(&mut self) {
+        let Some(selected) = self.selected_worktree.as_deref() else {
+            return;
+        };
+        if self.snapshot.worktrees.is_empty() {
+            return;
+        }
+        let still_present = self
+            .snapshot
+            .worktrees
+            .iter()
+            .any(|w| w.path == selected && !w.is_current);
+        if !still_present {
+            self.selected_worktree = None;
+            self.worktree_tree_for = None;
+            self.worktree_tree_state = WorktreeTreeState::Idle;
+            self._worktree_tree_task = None;
+        }
+    }
+
+    fn refresh_active_inspectors(&mut self, cx: &mut Context<Self>) {
+        let inspector_open = matches!(self.inspector, Some(InspectorPanel::WorkingFiles));
+        let drawer_watches_linked_wt = self.diff_drawer.as_ref().is_some_and(|d| {
+            matches!(
+                &d.target,
+                ObserveDiffTarget::WorkingTree {
+                    worktree: Some(_),
+                    ..
+                }
+            )
+        });
+        let drawer_watches_branch_net = self
+            .diff_drawer
+            .as_ref()
+            .is_some_and(|d| matches!(&d.target, ObserveDiffTarget::BranchNetFile { .. }));
+
+        if self.selected_worktree.is_some() && (inspector_open || drawer_watches_linked_wt) {
+            self.load_selected_worktree_tree(true, cx);
+        }
+        if (inspector_open && self.inspector_tab == ChangesInspectorTab::BranchNet)
+            || drawer_watches_branch_net
+        {
+            self.load_branch_net_diff(true, cx);
+        }
+    }
+
+    pub fn select_worktree(&mut self, worktree: Option<String>, cx: &mut Context<Self>) {
+        self.select_worktree_with_tab(worktree, None, cx);
+    }
+
+    fn select_worktree_with_tab(
+        &mut self,
+        worktree: Option<String>,
+        preferred_tab: Option<ChangesInspectorTab>,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = worktree.and_then(|path| {
+            let is_primary = self
+                .snapshot
+                .worktrees
+                .iter()
+                .find(|w| w.path == path)
+                .is_some_and(|w| w.is_current);
+            if is_primary { None } else { Some(path) }
+        });
+        let changed = self.selected_worktree != normalized;
+        self.selected_worktree = normalized;
+        self.worktree_popover_open = false;
+        self.filter_popover_open = false;
+        self.inspector = Some(InspectorPanel::WorkingFiles);
+        if let Some(tab) = preferred_tab {
+            self.inspector_tab = tab;
+        }
+        if changed {
+            // Reset explicit base when switching between worktrees so default base is picked cleanly.
+            self.selected_base_ref = None;
+        }
+        if self.selected_worktree.is_some() {
+            self.load_selected_worktree_tree(changed, cx);
+        }
+        if self.inspector_tab == ChangesInspectorTab::BranchNet {
+            self.load_branch_net_diff(changed, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_branch_diff(&mut self, cx: &mut Context<Self>) {
+        self.worktree_popover_open = false;
+        self.filter_popover_open = false;
+        self.inspector = Some(InspectorPanel::WorkingFiles);
+        self.inspector_tab = ChangesInspectorTab::BranchNet;
+        if self.selected_worktree.is_some() {
+            self.load_selected_worktree_tree(false, cx);
+        }
+        self.load_branch_net_diff(false, cx);
+        cx.notify();
+    }
+
+    pub fn set_worktree_popover_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.worktree_popover_open = open;
+        if open {
+            self.filter_popover_open = false;
+        }
+        cx.notify();
+    }
+
+    pub fn open_working_tree_tab(&mut self, cx: &mut Context<Self>) {
+        self.worktree_popover_open = false;
+        self.filter_popover_open = false;
+        self.inspector = Some(InspectorPanel::WorkingFiles);
+        self.inspector_tab = ChangesInspectorTab::WorkingTree;
+        if self.selected_worktree.is_some() {
+            self.load_selected_worktree_tree(false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_first_branch_diff_file(&mut self, cx: &mut Context<Self>) {
+        let Some((base_ref, first_file, worktree)) = (match &self.branch_diff_state {
+            BranchDiffState::Ready(diff) => diff.files.first().cloned().map(|f| {
+                (
+                    diff.base_ref.clone(),
+                    f,
+                    self.branch_diff_key.as_ref().and_then(|(wt, _)| wt.clone()),
+                )
+            }),
+            _ => None,
+        }) else {
+            return;
+        };
+        self.open_branch_net_file_diff(&base_ref, &first_file, worktree, cx);
+    }
+
+    fn toggle_branch_diff_inspector(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.inspector, Some(InspectorPanel::WorkingFiles))
+            && self.inspector_tab == ChangesInspectorTab::BranchNet
+        {
+            self.inspector = None;
+            cx.notify();
+        } else {
+            self.open_branch_diff(cx);
+        }
+    }
+
+    fn set_inspector_tab(&mut self, tab: ChangesInspectorTab, cx: &mut Context<Self>) {
+        self.inspector_tab = tab;
+        match tab {
+            ChangesInspectorTab::WorkingTree => {
+                if self.selected_worktree.is_some() {
+                    self.load_selected_worktree_tree(false, cx);
+                }
+            }
+            ChangesInspectorTab::BranchNet => {
+                self.load_branch_net_diff(false, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_branch_diff_base(&mut self, base_ref: String, cx: &mut Context<Self>) {
+        self.selected_base_ref = Some(base_ref);
+        self.load_branch_net_diff(true, cx);
+        cx.notify();
+    }
+
+    fn load_selected_worktree_tree(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(wt_path) = self.selected_worktree.clone() else {
+            return;
+        };
+        let same_target = self.worktree_tree_for.as_deref() == Some(wt_path.as_str());
+        if !force
+            && same_target
+            && matches!(
+                self.worktree_tree_state,
+                WorktreeTreeState::Ready(_) | WorktreeTreeState::Loading
+            )
+        {
+            return;
+        }
+        self.worktree_tree_for = Some(wt_path.clone());
+        if !same_target || !matches!(self.worktree_tree_state, WorktreeTreeState::Ready(_)) {
+            self.worktree_tree_state = WorktreeTreeState::Loading;
+        }
+
+        let source = Arc::clone(&self.source);
+        let requested_wt = wt_path.clone();
+        let read = cx.background_spawn(async move { source.worktree_working_tree(&requested_wt) });
+        self._worktree_tree_task = Some(cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.worktree_tree_for.as_deref() != Some(wt_path.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(tree) => {
+                        let open_match = this.diff_drawer.as_ref().and_then(|d| match &d.target {
+                            ObserveDiffTarget::WorkingTree {
+                                path,
+                                staged,
+                                worktree: Some(wt),
+                                ..
+                            } if wt == &wt_path => Some((path.clone(), *staged)),
+                            _ => None,
+                        });
+                        let prev_entry = match &this.worktree_tree_state {
+                            WorktreeTreeState::Ready(prev) => {
+                                open_match.as_ref().and_then(|(p, _)| {
+                                    prev.files.iter().find(|f| &f.path == p).cloned()
+                                })
+                            }
+                            _ => None,
+                        };
+                        let next_entry = open_match
+                            .as_ref()
+                            .and_then(|(p, _)| tree.files.iter().find(|f| &f.path == p).cloned());
+                        let should_refresh_drawer =
+                            open_match.is_some() && prev_entry != next_entry;
+
+                        this.worktree_tree_state = WorktreeTreeState::Ready(tree);
+                        if should_refresh_drawer && let Some((path, staged)) = open_match {
+                            if let Some(entry) = next_entry {
+                                let effective_staged = if entry.staged && entry.unstaged {
+                                    staged
+                                } else {
+                                    entry.staged && !entry.unstaged
+                                };
+                                this.open_working_file_diff_for(
+                                    &entry,
+                                    effective_staged,
+                                    Some(wt_path.clone()),
+                                    cx,
+                                );
+                                if let Some(drawer) = this.diff_drawer.as_mut() {
+                                    drawer.last_live_refresh = Some(Instant::now());
+                                }
+                            } else {
+                                if let Some(drawer) = this.diff_drawer.as_mut() {
+                                    drawer.additions = 0;
+                                    drawer.deletions = 0;
+                                    drawer.both_sides = false;
+                                    drawer.payload = Some(DiffPayload::default());
+                                    drawer.loading = false;
+                                    drawer.last_live_refresh = Some(Instant::now());
+                                }
+                                this.diff_viewer.update(cx, |viewer, cx| {
+                                    viewer.set_diff("", path, cx);
+                                });
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        this.worktree_tree_state = WorktreeTreeState::Error(error.to_string());
+                    }
+                }
+                this._worktree_tree_task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn load_branch_net_diff(&mut self, force: bool, cx: &mut Context<Self>) {
+        let key = (
+            self.selected_worktree.clone(),
+            self.selected_base_ref.clone(),
+        );
+        let same_key = self.branch_diff_key.as_ref() == Some(&key);
+        if !force
+            && same_key
+            && matches!(
+                self.branch_diff_state,
+                BranchDiffState::Ready(_) | BranchDiffState::Loading
+            )
+        {
+            return;
+        }
+        self.branch_diff_key = Some(key.clone());
+        if !same_key || !matches!(self.branch_diff_state, BranchDiffState::Ready(_)) {
+            self.branch_diff_state = BranchDiffState::Loading;
+        }
+
+        let source = Arc::clone(&self.source);
+        let (worktree, base_ref) = key.clone();
+        let read = cx.background_spawn(async move {
+            source.branch_net_diff(base_ref.as_deref(), worktree.as_deref())
+        });
+        self._branch_diff_task = Some(cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.branch_diff_key.as_ref() != Some(&key) {
+                    return;
+                }
+                match result {
+                    Ok(diff) => {
+                        let open_match = this.diff_drawer.as_ref().and_then(|d| match &d.target {
+                            ObserveDiffTarget::BranchNetFile {
+                                base_ref: open_base,
+                                path,
+                                worktree: open_wt,
+                                ..
+                            } if open_wt == &key.0 && open_base == &diff.base_ref => {
+                                Some(path.clone())
+                            }
+                            _ => None,
+                        });
+                        let prev_entry = match &this.branch_diff_state {
+                            BranchDiffState::Ready(prev) => open_match
+                                .as_ref()
+                                .and_then(|p| prev.files.iter().find(|f| &f.path == p).cloned()),
+                            _ => None,
+                        };
+                        let next_entry = open_match
+                            .as_ref()
+                            .and_then(|p| diff.files.iter().find(|f| &f.path == p).cloned());
+                        let should_refresh_drawer =
+                            open_match.is_some() && prev_entry != next_entry;
+                        let base_name = diff.base_ref.clone();
+
+                        this.branch_diff_state = BranchDiffState::Ready(diff);
+                        if should_refresh_drawer && let Some(path) = open_match {
+                            if let Some(entry) = next_entry {
+                                this.open_branch_net_file_diff(
+                                    &base_name,
+                                    &entry,
+                                    key.0.clone(),
+                                    cx,
+                                );
+                                if let Some(drawer) = this.diff_drawer.as_mut() {
+                                    drawer.last_live_refresh = Some(Instant::now());
+                                }
+                            } else {
+                                if let Some(drawer) = this.diff_drawer.as_mut() {
+                                    drawer.additions = 0;
+                                    drawer.deletions = 0;
+                                    drawer.payload = Some(DiffPayload::default());
+                                    drawer.loading = false;
+                                    drawer.last_live_refresh = Some(Instant::now());
+                                }
+                                this.diff_viewer.update(cx, |viewer, cx| {
+                                    viewer.set_diff("", path, cx);
+                                });
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        this.branch_diff_state = BranchDiffState::Error(error.to_string());
+                    }
+                }
+                this._branch_diff_task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn open_working_files_inspector(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.inspector, Some(InspectorPanel::WorkingFiles)) {
+        if matches!(self.inspector, Some(InspectorPanel::WorkingFiles))
+            && self.selected_worktree.is_none()
+            && self.inspector_tab == ChangesInspectorTab::WorkingTree
+        {
             self.inspector = None;
         } else {
+            self.selected_worktree = None;
+            self.inspector_tab = ChangesInspectorTab::WorkingTree;
             self.inspector = Some(InspectorPanel::WorkingFiles);
         }
         cx.notify();
@@ -935,10 +1361,22 @@ impl CanvasView {
         staged: bool,
         cx: &mut Context<Self>,
     ) {
+        self.open_working_file_diff_for(entry, staged, None, cx);
+    }
+
+    fn open_working_file_diff_for(
+        &mut self,
+        entry: &WorkingFileEntry,
+        staged: bool,
+        worktree: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let wt_label = self.worktree_display_name(worktree.as_deref());
         let target = ObserveDiffTarget::WorkingTree {
             path: entry.path.clone(),
             staged,
             untracked: entry.untracked,
+            worktree,
         };
         let (additions, deletions) = if entry.staged && entry.unstaged {
             if staged {
@@ -949,12 +1387,16 @@ impl CanvasView {
         } else {
             (entry.additions, entry.deletions)
         };
-        let subtitle = if entry.untracked {
-            "Working Changes · Untracked".to_string()
+        let side_label = if entry.untracked {
+            "Untracked"
         } else if staged {
-            "Working Changes · Staged".to_string()
+            "Staged"
         } else {
-            "Working Changes · Unstaged".to_string()
+            "Unstaged"
+        };
+        let subtitle = match wt_label {
+            Some(wt_name) => format!("Worktree {wt_name} · {side_label}"),
+            None => format!("Working Changes · {side_label}"),
         };
         self.open_diff_drawer(
             DiffDrawerState {
@@ -965,6 +1407,47 @@ impl CanvasView {
                 additions,
                 deletions,
                 both_sides: entry.staged && entry.unstaged,
+                loading: true,
+                payload: None,
+                error: None,
+                last_live_refresh: None,
+            },
+            cx,
+        );
+    }
+
+    fn open_branch_net_file_diff(
+        &mut self,
+        base_ref: &str,
+        entry: &NetBranchFileChange,
+        worktree: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let wt_label = self.worktree_display_name(worktree.as_deref());
+        let target = ObserveDiffTarget::BranchNetFile {
+            base_ref: base_ref.to_string(),
+            path: entry.path.clone(),
+            untracked: entry.untracked,
+            worktree,
+        };
+        let dirty_suffix = if entry.in_working_tree {
+            " · includes working tree"
+        } else {
+            ""
+        };
+        let subtitle = match wt_label {
+            Some(wt_name) => format!("Worktree {wt_name} · Branch vs {base_ref}{dirty_suffix}"),
+            None => format!("Branch vs {base_ref}{dirty_suffix}"),
+        };
+        self.open_diff_drawer(
+            DiffDrawerState {
+                target,
+                path: entry.path.clone(),
+                status: entry.status.clone(),
+                subtitle,
+                additions: entry.additions,
+                deletions: entry.deletions,
+                both_sides: false,
                 loading: true,
                 payload: None,
                 error: None,
@@ -1067,7 +1550,12 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) {
         let should_reload = self.diff_drawer.as_ref().and_then(|drawer| {
-            if let ObserveDiffTarget::WorkingTree { path, staged, .. } = &drawer.target
+            if let ObserveDiffTarget::WorkingTree {
+                path,
+                staged,
+                worktree: None,
+                ..
+            } = &drawer.target
                 && changed_paths.contains(path)
             {
                 return Some((path.clone(), *staged));
@@ -1114,7 +1602,7 @@ impl CanvasView {
             return Vec::new();
         };
         match &drawer.target {
-            ObserveDiffTarget::WorkingTree { .. } => self
+            ObserveDiffTarget::WorkingTree { worktree: None, .. } => self
                 .snapshot
                 .working_tree
                 .files
@@ -1126,6 +1614,48 @@ impl CanvasView {
                     deletions: entry.deletions,
                 })
                 .collect(),
+            ObserveDiffTarget::WorkingTree {
+                worktree: Some(wt), ..
+            } => {
+                if self.worktree_tree_for.as_deref() == Some(wt.as_str())
+                    && let WorktreeTreeState::Ready(tree) = &self.worktree_tree_state
+                {
+                    tree.files
+                        .iter()
+                        .map(|entry| DiffSiblingFile {
+                            path: entry.path.clone(),
+                            status: entry.status.clone(),
+                            additions: entry.additions,
+                            deletions: entry.deletions,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            ObserveDiffTarget::BranchNetFile {
+                base_ref, worktree, ..
+            } => {
+                if self
+                    .branch_diff_key
+                    .as_ref()
+                    .is_some_and(|(wt, _)| wt == worktree)
+                    && let BranchDiffState::Ready(diff) = &self.branch_diff_state
+                    && diff.base_ref == *base_ref
+                {
+                    diff.files
+                        .iter()
+                        .map(|entry| DiffSiblingFile {
+                            path: entry.path.clone(),
+                            status: entry.status.clone(),
+                            additions: entry.additions,
+                            deletions: entry.deletions,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
             ObserveDiffTarget::CommitFile { commit_hash, .. } => {
                 if self.commit_files_for.as_deref() == Some(commit_hash.as_str())
                     && let CommitFilesState::Ready(files) = &self.commit_files_state
@@ -1151,10 +1681,35 @@ impl CanvasView {
             return;
         };
         match target {
-            ObserveDiffTarget::WorkingTree { .. } => {
+            ObserveDiffTarget::WorkingTree { worktree: None, .. } => {
                 if let Some(entry) = self.snapshot.working_tree.files.get(index).cloned() {
                     let prefer_staged = entry.staged && !entry.unstaged;
                     self.open_working_file_diff(&entry, prefer_staged, cx);
+                }
+            }
+            ObserveDiffTarget::WorkingTree {
+                worktree: Some(wt), ..
+            } => {
+                if self.worktree_tree_for.as_deref() == Some(wt.as_str())
+                    && let WorktreeTreeState::Ready(tree) = &self.worktree_tree_state
+                    && let Some(entry) = tree.files.get(index).cloned()
+                {
+                    let prefer_staged = entry.staged && !entry.unstaged;
+                    self.open_working_file_diff_for(&entry, prefer_staged, Some(wt), cx);
+                }
+            }
+            ObserveDiffTarget::BranchNetFile {
+                base_ref, worktree, ..
+            } => {
+                if self
+                    .branch_diff_key
+                    .as_ref()
+                    .is_some_and(|(wt, _)| wt == &worktree)
+                    && let BranchDiffState::Ready(diff) = &self.branch_diff_state
+                    && diff.base_ref == base_ref
+                    && let Some(entry) = diff.files.get(index).cloned()
+                {
+                    self.open_branch_net_file_diff(&base_ref, &entry, worktree, cx);
                 }
             }
             ObserveDiffTarget::CommitFile { commit_hash, .. } => {
@@ -1192,20 +1747,34 @@ impl CanvasView {
     }
 
     fn switch_drawer_working_side(&mut self, staged: bool, cx: &mut Context<Self>) {
-        let path = self.diff_drawer.as_ref().and_then(|d| match &d.target {
-            ObserveDiffTarget::WorkingTree { path, .. } => Some(path.clone()),
+        let target_info = self.diff_drawer.as_ref().and_then(|d| match &d.target {
+            ObserveDiffTarget::WorkingTree { path, worktree, .. } => {
+                Some((path.clone(), worktree.clone()))
+            }
             _ => None,
         });
-        if let Some(path) = path
-            && let Some(entry) = self
-                .snapshot
-                .working_tree
-                .files
-                .iter()
-                .find(|f| f.path == path)
-                .cloned()
-        {
-            self.open_working_file_diff(&entry, staged, cx);
+        if let Some((path, worktree)) = target_info {
+            let entry = match &worktree {
+                None => self
+                    .snapshot
+                    .working_tree
+                    .files
+                    .iter()
+                    .find(|f| f.path == path)
+                    .cloned(),
+                Some(wt) => {
+                    if self.worktree_tree_for.as_deref() == Some(wt.as_str())
+                        && let WorktreeTreeState::Ready(tree) = &self.worktree_tree_state
+                    {
+                        tree.files.iter().find(|f| f.path == path).cloned()
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(entry) = entry {
+                self.open_working_file_diff_for(&entry, staged, worktree, cx);
+            }
         }
     }
 
@@ -1245,7 +1814,22 @@ impl CanvasView {
             "f" => {
                 cx.stop_propagation();
                 self.filter_popover_open = !self.filter_popover_open;
+                if self.filter_popover_open {
+                    self.worktree_popover_open = false;
+                }
                 cx.notify();
+            }
+            "w" if self.snapshot.worktrees.len() > 1 || self.selected_worktree.is_some() => {
+                cx.stop_propagation();
+                self.worktree_popover_open = !self.worktree_popover_open;
+                if self.worktree_popover_open {
+                    self.filter_popover_open = false;
+                }
+                cx.notify();
+            }
+            "b" => {
+                cx.stop_propagation();
+                self.toggle_branch_diff_inspector(cx);
             }
             "r" if !self.manual_offsets.is_empty() => {
                 cx.stop_propagation();
@@ -1273,6 +1857,10 @@ impl CanvasView {
                 } else if self.diff_drawer.is_some() {
                     cx.stop_propagation();
                     self.diff_drawer = None;
+                    cx.notify();
+                } else if self.worktree_popover_open {
+                    cx.stop_propagation();
+                    self.worktree_popover_open = false;
                     cx.notify();
                 } else if self.filter_popover_open {
                     cx.stop_propagation();
@@ -2186,7 +2774,11 @@ impl CanvasView {
                 let compact_dir = compact_dir_prefix(&dir_raw, 28);
                 let glow = self.animator.file_glow(&entry.path, now);
                 let is_open = self.diff_drawer.as_ref().is_some_and(|d| {
-                    matches!(&d.target, ObserveDiffTarget::WorkingTree { path, .. } if path == &entry.path)
+                    matches!(
+                        &d.target,
+                        ObserveDiffTarget::WorkingTree { path, worktree: None, .. }
+                        if path == &entry.path
+                    )
                 });
                 let row_bg: Hsla = if is_open {
                     palette.primary_soft.into()
@@ -2375,8 +2967,9 @@ impl CanvasView {
         } else {
             palette.warning.into()
         };
-        let commit_hash = wt.head_hash.clone();
         let wt_path_drag = wt.path.clone();
+        let wt_path_click = wt.path.clone();
+        let is_selected = self.selected_worktree.as_deref() == Some(wt.path.as_str());
         let is_being_dragged = matches!(
             &self.drag_target,
             Some(CanvasDragTarget::Worktree(p)) if p == &wt.path && self.drag_moved
@@ -2395,9 +2988,13 @@ impl CanvasView {
                 .h(px(sr.height))
                 .px(px(8.0))
                 .rounded(Radius::Md.px(cx))
-                .bg(palette.bg_raised)
+                .bg(if is_selected {
+                    palette.card
+                } else {
+                    palette.bg_raised
+                })
                 .border_1()
-                .border_color(if is_being_dragged {
+                .border_color(if is_being_dragged || is_selected {
                     Hsla::from(palette.primary)
                 } else {
                     with_alpha(accent, 0.55)
@@ -2409,7 +3006,7 @@ impl CanvasView {
                 .justify_between()
                 .gap(px(5.0))
                 .tooltip(mergeon_ui::tooltip(format!(
-                    "Worktree: {}\nBranch: {}",
+                    "Worktree: {}\nBranch: {}\nClick to inspect changes & branch diff",
                     wt.path, branch_label
                 )))
                 .on_mouse_down(
@@ -2429,14 +3026,22 @@ impl CanvasView {
                     if this.take_suppressed_click() {
                         return;
                     }
-                    this.select_commit(commit_hash.clone(), cx);
+                    this.select_worktree_with_tab(
+                        Some(wt_path_click.clone()),
+                        Some(ChangesInspectorTab::BranchNet),
+                        cx,
+                    );
                 }))
                 .child(
                     div()
                         .size(px(6.0))
                         .flex_shrink_0()
                         .rounded_full()
-                        .bg(accent),
+                        .bg(if is_selected {
+                            Hsla::from(palette.primary)
+                        } else {
+                            accent
+                        }),
                 )
                 .child(
                     div()
@@ -2472,15 +3077,31 @@ impl CanvasView {
             .px(px(10.0))
             .py(px(6.0))
             .rounded(Radius::Lg.px(cx))
-            .bg(palette.bg_raised)
+            .bg(if is_selected {
+                palette.card
+            } else {
+                palette.bg_raised
+            })
             .border_1()
-            .border_color(if is_being_dragged {
+            .border_color(if is_being_dragged || is_selected {
                 Hsla::from(palette.primary)
             } else {
                 with_alpha(accent, 0.55)
             })
             .shadow(vec![
-                BoxShadow::new(px(0.0), px(2.0), with_alpha(accent, 0.14)).blur_radius(px(10.0)),
+                BoxShadow::new(
+                    px(0.0),
+                    px(2.0),
+                    with_alpha(
+                        if is_selected {
+                            Hsla::from(palette.primary)
+                        } else {
+                            accent
+                        },
+                        if is_selected { 0.28 } else { 0.14 },
+                    ),
+                )
+                .blur_radius(px(if is_selected { 14.0 } else { 10.0 })),
             ])
             .overflow_hidden()
             .when(is_being_dragged, |el| el.cursor_grabbing())
@@ -2490,7 +3111,7 @@ impl CanvasView {
             .justify_between()
             .gap(px(3.0))
             .tooltip(mergeon_ui::tooltip(format!(
-                "Worktree: {}\nBranch: {}",
+                "Worktree: {}\nBranch: {}\nClick to inspect changes & branch diff",
                 wt.path, branch_label
             )))
             .on_mouse_down(
@@ -2510,7 +3131,11 @@ impl CanvasView {
                 if this.take_suppressed_click() {
                     return;
                 }
-                this.select_commit(commit_hash.clone(), cx);
+                this.select_worktree_with_tab(
+                    Some(wt_path_click.clone()),
+                    Some(ChangesInspectorTab::BranchNet),
+                    cx,
+                );
             }))
             // Top row: folder icon + worktree name + dirty pill
             .child(
@@ -3528,7 +4153,11 @@ impl CanvasView {
         let (add_frac, del_frac) = proportional_bar_fractions(anim_add, anim_del);
 
         let is_open = self.diff_drawer.as_ref().is_some_and(|d| {
-            matches!(&d.target, ObserveDiffTarget::WorkingTree { path, .. } if path == &sat.path)
+            matches!(
+                &d.target,
+                ObserveDiffTarget::WorkingTree { path, worktree: None, .. }
+                if path == &sat.path
+            )
         });
 
         let border_color = if is_open {
@@ -4073,7 +4702,89 @@ impl CanvasView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.filter_popover_open = !this.filter_popover_open;
+                                if this.filter_popover_open {
+                                    this.worktree_popover_open = false;
+                                }
                                 cx.notify();
+                            })),
+                    )
+            })
+            // Worktree Switcher pill (shown when linked worktrees exist or one is active)
+            .when(
+                self.snapshot.worktrees.len() > 1 || self.selected_worktree.is_some(),
+                |el| {
+                    let has_active_wt = self.selected_worktree.is_some();
+                    let wt_label = if let Some(active_name) =
+                        self.worktree_display_name(self.selected_worktree.as_deref())
+                    {
+                        active_name
+                    } else {
+                        format!("{} worktrees", self.snapshot.worktrees.len())
+                    };
+                    el.child(
+                        div()
+                            .floating_surface(cx)
+                            .px(px(4.0))
+                            .py(px(3.0))
+                            .when(self.worktree_popover_open || has_active_wt, |s| {
+                                s.border_color(palette.primary_soft_border)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                mergeon_ui::button("canvas-worktree-trigger")
+                                    .ghost()
+                                    .xs()
+                                    .icon(Lucide::FolderTree)
+                                    .label(wt_label)
+                                    .trailing_icon(if self.worktree_popover_open {
+                                        Lucide::ChevronUp
+                                    } else {
+                                        Lucide::ChevronDown
+                                    })
+                                    .selected(self.worktree_popover_open || has_active_wt)
+                                    .tooltip("Switch inspected worktree (W)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.worktree_popover_open = !this.worktree_popover_open;
+                                        if this.worktree_popover_open {
+                                            this.filter_popover_open = false;
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                },
+            )
+            // Live Net Branch Diff pill button (PR-style base...working tree diff)
+            .child({
+                let branch_diff_open = matches!(self.inspector, Some(InspectorPanel::WorkingFiles))
+                    && self.inspector_tab == ChangesInspectorTab::BranchNet;
+                let branch_diff_label = match &self.branch_diff_state {
+                    BranchDiffState::Ready(diff) if branch_diff_open => {
+                        format!("vs {} ({})", diff.base_ref, diff.files.len())
+                    }
+                    BranchDiffState::Ready(diff) => format!("vs {}", diff.base_ref),
+                    _ => "Branch Diff".to_string(),
+                };
+                div()
+                    .floating_surface(cx)
+                    .px(px(4.0))
+                    .py(px(3.0))
+                    .when(branch_diff_open, |s| {
+                        s.border_color(palette.primary_soft_border)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        mergeon_ui::button("canvas-branch-diff-trigger")
+                            .ghost()
+                            .xs()
+                            .icon(Lucide::GitCompareArrows)
+                            .label(branch_diff_label)
+                            .selected(branch_diff_open)
+                            .tooltip("Live net branch diff vs base branch (B)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_branch_diff_inspector(cx);
                             })),
                     )
             })
@@ -4106,6 +4817,268 @@ impl CanvasView {
                 )
             })
             .into_any_element()
+    }
+
+    fn render_worktree_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.worktree_popover_open {
+            return None;
+        }
+        let palette = *cx.palette();
+        let mut worktrees = self.snapshot.worktrees.clone();
+        // Show the main/current checkout first, then linked worktrees sorted by name.
+        worktrees.sort_by(|a, b| {
+            b.is_current
+                .cmp(&a.is_current)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        let rows: Vec<AnyElement> = worktrees
+            .into_iter()
+            .map(|wt| {
+                let is_active = if wt.is_current {
+                    self.selected_worktree.is_none()
+                } else {
+                    self.selected_worktree.as_deref() == Some(wt.path.as_str())
+                };
+                let (primary_title, secondary_label) =
+                    worktree_display_labels(&wt.name, wt.branch.as_deref());
+                let is_clean = wt.dirty_files == 0;
+                let wt_target = if wt.is_current {
+                    None
+                } else {
+                    Some(wt.path.clone())
+                };
+                let id = SharedString::from(format!("canvas-wt-pick-{}", wt.path));
+
+                div()
+                    .id(id)
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(Radius::Md.px(cx))
+                    .bg(if is_active {
+                        palette.primary_soft.into()
+                    } else {
+                        transparent_black()
+                    })
+                    .hover(|s| s.bg(palette.bg_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .tooltip(mergeon_ui::tooltip(wt.path.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select_worktree_with_tab(wt_target.clone(), None, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(
+                                        mergeon_ui::icon(if wt.is_current {
+                                            Lucide::FolderGit2
+                                        } else {
+                                            Lucide::FolderTree
+                                        })
+                                        .size(px(12.0))
+                                        .tone(
+                                            if is_active {
+                                                IconTone::Active
+                                            } else {
+                                                IconTone::Muted
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(text::UI)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if is_active {
+                                                palette.primary_soft_foreground
+                                            } else {
+                                                palette.text_1
+                                            })
+                                            .child(primary_title),
+                                    )
+                                    .when(wt.is_current, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(Radius::Sm.px(cx))
+                                                .bg(palette.bg_inset)
+                                                .text_size(text::MICRO)
+                                                .text_color(palette.text_3)
+                                                .child("Root"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(Radius::Sm.px(cx))
+                                            .bg(if is_clean {
+                                                palette.info_soft
+                                            } else {
+                                                palette.warning_soft
+                                            })
+                                            .text_size(text::MICRO)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if is_clean {
+                                                palette.info_foreground
+                                            } else {
+                                                palette.warning_soft_foreground
+                                            })
+                                            .child(if is_clean {
+                                                "Clean".to_string()
+                                            } else {
+                                                format!("{}f", wt.dirty_files)
+                                            }),
+                                    )
+                                    .when(is_active, |el| {
+                                        el.child(
+                                            mergeon_ui::icon(Lucide::Check)
+                                                .size(px(12.0))
+                                                .tone(IconTone::Active),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .pl(px(18.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .min_w_0()
+                                    .text_size(text::MICRO)
+                                    .text_color(palette.text_3)
+                                    .child(
+                                        mergeon_ui::icon(Lucide::GitBranch)
+                                            .size(px(10.0))
+                                            .tone(IconTone::Muted),
+                                    )
+                                    .child(div().truncate().child(secondary_label)),
+                            )
+                            .when(!is_clean && (wt.additions > 0 || wt.deletions > 0), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(text::MICRO)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .when(wt.additions > 0, |s| {
+                                            s.child(
+                                                div()
+                                                    .text_color(palette.diff_add_sign)
+                                                    .child(format!("+{}", wt.additions)),
+                                            )
+                                        })
+                                        .when(wt.deletions > 0, |s| {
+                                            s.child(
+                                                div()
+                                                    .text_color(palette.diff_del_sign)
+                                                    .child(format!("-{}", wt.deletions)),
+                                            )
+                                        }),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            div()
+                .id("canvas-worktree-popover")
+                .absolute()
+                .top(px(56.0))
+                .left(px(14.0))
+                .w(px(330.0))
+                .max_h(px(360.0))
+                .floating_surface(cx)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .border_b_1()
+                        .border_color(palette.border_hair)
+                        .bg(palette.bg_inset)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(text::CAPTION)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_1)
+                                .child(
+                                    mergeon_ui::icon(Lucide::FolderTree)
+                                        .size(px(12.0))
+                                        .tone(IconTone::Muted),
+                                )
+                                .child("Inspect Worktree"),
+                        )
+                        .child(
+                            mergeon_ui::button("canvas-wt-popover-close")
+                                .ghost()
+                                .xs()
+                                .icon(Lucide::X)
+                                .tooltip("Close (Esc)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.worktree_popover_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("canvas-wt-popover-list")
+                        .p(px(6.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_filter_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -4883,15 +5856,358 @@ impl CanvasView {
 
     fn render_working_files_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.palette();
-        let files = &self.snapshot.working_tree.files;
+        let active_wt = self.selected_worktree.clone();
+        let active_wt_info = self.selected_worktree_info().cloned();
+        let wt_title = match &active_wt_info {
+            Some(wt) => worktree_display_labels(&wt.name, wt.branch.as_deref()).0,
+            None => "Changes".to_string(),
+        };
+        let active_branch = match &active_wt_info {
+            Some(wt) => wt.branch.clone().unwrap_or_else(|| "detached".to_string()),
+            None => {
+                if self.snapshot.current_branch.is_empty() {
+                    "HEAD".to_string()
+                } else {
+                    self.snapshot.current_branch.clone()
+                }
+            }
+        };
+
+        let wt_file_count = match (&active_wt, &self.worktree_tree_state) {
+            (None, _) => Some(self.snapshot.working_tree.files.len()),
+            (Some(wt), WorktreeTreeState::Ready(tree))
+                if self.worktree_tree_for.as_deref() == Some(wt.as_str()) =>
+            {
+                Some(tree.files.len())
+            }
+            (Some(_), _) => active_wt_info.as_ref().map(|w| w.dirty_files),
+        };
+        let working_tab_label = match wt_file_count {
+            Some(count) => format!("Working Tree ({count})"),
+            None => "Working Tree".to_string(),
+        };
+        let branch_tab_label = match &self.branch_diff_state {
+            BranchDiffState::Ready(diff)
+                if self
+                    .branch_diff_key
+                    .as_ref()
+                    .is_some_and(|(wt, _)| wt == &active_wt) =>
+            {
+                format!("vs {} ({})", diff.base_ref, diff.files.len())
+            }
+            _ => "Branch Diff".to_string(),
+        };
+
+        let body: AnyElement = match self.inspector_tab {
+            ChangesInspectorTab::WorkingTree => {
+                self.render_working_tree_tab_body(active_wt.clone(), cx)
+            }
+            ChangesInspectorTab::BranchNet => {
+                self.render_branch_net_tab_body(active_wt.clone(), cx)
+            }
+        };
+
+        div()
+            .id("canvas-working-files-inspector")
+            .absolute()
+            .bottom(px(14.0))
+            .left(px(14.0))
+            .w(px(416.0))
+            .max_h(px(480.0))
+            .floating_surface(cx)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            // Header: active worktree/root context + quick actions
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(palette.border_hair)
+                    .bg(palette.bg_inset)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .child(
+                                mergeon_ui::icon(if active_wt.is_some() {
+                                    Lucide::FolderTree
+                                } else {
+                                    Lucide::FolderGit2
+                                })
+                                .size(px(13.0))
+                                .tone(if active_wt.is_some() {
+                                    IconTone::Active
+                                } else {
+                                    IconTone::Muted
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(text::UI)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_1)
+                                    .child(wt_title),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(Radius::Sm.px(cx))
+                                    .bg(palette.primary_soft)
+                                    .border_1()
+                                    .border_color(palette.primary_soft_border)
+                                    .text_size(text::MICRO)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.primary_soft_foreground)
+                                    .child(
+                                        mergeon_ui::icon(Lucide::GitBranch)
+                                            .size(px(10.0))
+                                            .tone(IconTone::Current),
+                                    )
+                                    .child(active_branch),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(2.0))
+                            .when_some(
+                                active_wt_info
+                                    .as_ref()
+                                    .and_then(|w| w.head_hash.clone())
+                                    .filter(|h| !h.is_empty()),
+                                |el, head_hash| {
+                                    el.child(
+                                        mergeon_ui::button("wf-inspector-jump-commit")
+                                            .ghost()
+                                            .xs()
+                                            .icon(Lucide::GitCommitHorizontal)
+                                            .tooltip("Inspect worktree HEAD commit")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.select_commit(head_hash.clone(), cx);
+                                            })),
+                                    )
+                                },
+                            )
+                            .when(active_wt.is_some(), |el| {
+                                el.child(
+                                    mergeon_ui::button("wf-inspector-back-root")
+                                        .ghost()
+                                        .xs()
+                                        .label("Root")
+                                        .tooltip("Switch back to main repository checkout")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.select_worktree_with_tab(None, None, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                mergeon_ui::button("wf-inspector-refresh")
+                                    .ghost()
+                                    .xs()
+                                    .icon(Lucide::RefreshCw)
+                                    .tooltip("Refresh changes")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.selected_worktree.is_some() {
+                                            this.load_selected_worktree_tree(true, cx);
+                                        }
+                                        if this.inspector_tab == ChangesInspectorTab::BranchNet {
+                                            this.load_branch_net_diff(true, cx);
+                                        } else {
+                                            this.refresh(cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                mergeon_ui::button("wf-inspector-close")
+                                    .ghost()
+                                    .xs()
+                                    .icon(Lucide::X)
+                                    .tooltip("Close (Esc)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.inspector = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            // Segmented 2-tab bar: Working Tree | Branch Diff
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .border_b_1()
+                    .border_color(palette.border_hair)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child({
+                        let active = self.inspector_tab == ChangesInspectorTab::WorkingTree;
+                        div()
+                            .rounded(Radius::Md.px(cx))
+                            .border_1()
+                            .border_color(if active {
+                                palette.primary_soft_border
+                            } else {
+                                transparent_black().into()
+                            })
+                            .bg(if active {
+                                palette.primary_soft.into()
+                            } else {
+                                transparent_black()
+                            })
+                            .child(
+                                mergeon_ui::button("wf-tab-working-tree")
+                                    .ghost()
+                                    .xs()
+                                    .icon(Lucide::FileDiff)
+                                    .label(working_tab_label)
+                                    .selected(active)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_inspector_tab(
+                                            ChangesInspectorTab::WorkingTree,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                    })
+                    .child({
+                        let active = self.inspector_tab == ChangesInspectorTab::BranchNet;
+                        div()
+                            .rounded(Radius::Md.px(cx))
+                            .border_1()
+                            .border_color(if active {
+                                palette.primary_soft_border
+                            } else {
+                                transparent_black().into()
+                            })
+                            .bg(if active {
+                                palette.primary_soft.into()
+                            } else {
+                                transparent_black()
+                            })
+                            .child(
+                                mergeon_ui::button("wf-tab-branch-net")
+                                    .ghost()
+                                    .xs()
+                                    .icon(Lucide::GitCompareArrows)
+                                    .label(branch_tab_label)
+                                    .selected(active)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_inspector_tab(ChangesInspectorTab::BranchNet, cx);
+                                    })),
+                            )
+                    }),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_working_tree_tab_body(
+        &self,
+        active_wt: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = *cx.palette();
+        let files: &[WorkingFileEntry] = match &active_wt {
+            None => &self.snapshot.working_tree.files,
+            Some(wt_path) => {
+                if self.worktree_tree_for.as_deref() != Some(wt_path.as_str()) {
+                    return div()
+                        .py(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .text_size(text::CAPTION)
+                        .text_color(palette.text_3)
+                        .child(
+                            mergeon_ui::spinner()
+                                .size(SpinnerSize::Sm)
+                                .color(SpinnerColor::Primary),
+                        )
+                        .child("Loading worktree changes…")
+                        .into_any_element();
+                }
+                match &self.worktree_tree_state {
+                    WorktreeTreeState::Idle | WorktreeTreeState::Loading => {
+                        return div()
+                            .py(px(22.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.0))
+                            .text_size(text::CAPTION)
+                            .text_color(palette.text_3)
+                            .child(
+                                mergeon_ui::spinner()
+                                    .size(SpinnerSize::Sm)
+                                    .color(SpinnerColor::Primary),
+                            )
+                            .child("Loading worktree changes…")
+                            .into_any_element();
+                    }
+                    WorktreeTreeState::Error(err) => {
+                        return div()
+                            .p(px(14.0))
+                            .text_size(text::CAPTION)
+                            .text_color(palette.destructive_foreground)
+                            .child(format!("Could not read worktree: {err}"))
+                            .into_any_element();
+                    }
+                    WorktreeTreeState::Ready(tree) => &tree.files,
+                }
+            }
+        };
+
+        if files.is_empty() {
+            return div()
+                .px(px(14.0))
+                .py(px(20.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(text::CAPTION)
+                .text_color(palette.text_3)
+                .child("Working tree is clean.")
+                .into_any_element();
+        }
 
         let rows: Vec<AnyElement> = files
             .iter()
             .map(|entry| {
                 let entry_clone = entry.clone();
+                let wt_for_click = active_wt.clone();
                 let (dir, name) = split_path(&entry.path);
                 let is_open = self.diff_drawer.as_ref().is_some_and(|d| {
-                    matches!(&d.target, ObserveDiffTarget::WorkingTree { path, .. } if path == &entry.path)
+                    matches!(
+                        &d.target,
+                        ObserveDiffTarget::WorkingTree { path, worktree, .. }
+                        if path == &entry.path && worktree == &active_wt
+                    )
                 });
                 div()
                     .id(SharedString::from(format!("wf-row-{}", entry.path)))
@@ -4912,7 +6228,12 @@ impl CanvasView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         let staged = entry_clone.staged && !entry_clone.unstaged;
-                        this.open_working_file_diff(&entry_clone, staged, cx);
+                        this.open_working_file_diff_for(
+                            &entry_clone,
+                            staged,
+                            wt_for_click.clone(),
+                            cx,
+                        );
                     }))
                     .child(
                         div()
@@ -4974,59 +6295,327 @@ impl CanvasView {
             .collect();
 
         div()
-            .id("canvas-working-files-inspector")
-            .absolute()
-            .bottom(px(14.0))
-            .left(px(14.0))
-            .w(px(380.0))
-            .max_h(px(420.0))
-            .floating_surface(cx)
+            .id("canvas-wf-list-scroll")
+            .p(px(8.0))
+            .max_h(px(360.0))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .child(
+            .gap(px(2.0))
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn render_branch_net_tab_body(
+        &self,
+        active_wt: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = *cx.palette();
+        let diff = match &self.branch_diff_state {
+            BranchDiffState::Idle | BranchDiffState::Loading => {
+                return div()
+                    .py(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .text_size(text::CAPTION)
+                    .text_color(palette.text_3)
+                    .child(
+                        mergeon_ui::spinner()
+                            .size(SpinnerSize::Sm)
+                            .color(SpinnerColor::Primary),
+                    )
+                    .child("Computing net branch diff…")
+                    .into_any_element();
+            }
+            BranchDiffState::Error(err) => {
+                return div()
+                    .p(px(14.0))
+                    .text_size(text::CAPTION)
+                    .text_color(palette.destructive_foreground)
+                    .child(format!("Could not compute branch diff: {err}"))
+                    .into_any_element();
+            }
+            BranchDiffState::Ready(diff) => diff,
+        };
+
+        let base_chips: Vec<AnyElement> = diff
+            .available_bases
+            .iter()
+            .take(6)
+            .map(|base| {
+                let is_sel = diff.base_ref == *base;
+                let base_click = base.clone();
                 div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .border_b_1()
-                    .border_color(palette.border_hair)
-                    .bg(palette.bg_inset)
+                    .rounded(Radius::Sm.px(cx))
+                    .border_1()
+                    .border_color(if is_sel {
+                        palette.primary_soft_border
+                    } else {
+                        palette.border_hair
+                    })
+                    .bg(if is_sel {
+                        palette.primary_soft
+                    } else {
+                        palette.bg_inset
+                    })
+                    .child(
+                        mergeon_ui::button(SharedString::from(format!("branch-diff-base-{base}")))
+                            .ghost()
+                            .xs()
+                            .label(base.clone())
+                            .selected(is_sel)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.set_branch_diff_base(base_click.clone(), cx);
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let summary_text = {
+            let mut parts: Vec<String> = Vec::new();
+            if diff.commits_ahead > 0 {
+                parts.push(format!(
+                    "{} {}",
+                    diff.commits_ahead,
+                    if diff.commits_ahead == 1 {
+                        "commit"
+                    } else {
+                        "commits"
+                    }
+                ));
+            }
+            if diff.files.iter().any(|f| f.in_working_tree) {
+                parts.push("working tree".to_string());
+            }
+            if parts.is_empty() {
+                format!("Up to date with {}", diff.base_ref)
+            } else {
+                parts.join(" + ")
+            }
+        };
+
+        let base_for_rows = diff.base_ref.clone();
+        let rows: Vec<AnyElement> = diff
+            .files
+            .iter()
+            .map(|entry| {
+                let entry_clone = entry.clone();
+                let base_click = base_for_rows.clone();
+                let wt_click = active_wt.clone();
+                let (dir, name) = split_path(&entry.path);
+                let is_open = self.diff_drawer.as_ref().is_some_and(|d| {
+                    matches!(
+                        &d.target,
+                        ObserveDiffTarget::BranchNetFile {
+                            base_ref,
+                            path,
+                            worktree,
+                            ..
+                        } if base_ref == &diff.base_ref
+                            && path == &entry.path
+                            && worktree == &active_wt
+                    )
+                });
+                div()
+                    .id(SharedString::from(format!("bn-row-{}", entry.path)))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(Radius::Md.px(cx))
+                    .bg(if is_open {
+                        palette.primary_soft.into()
+                    } else {
+                        transparent_black()
+                    })
+                    .hover(|style| style.bg(palette.bg_hover))
+                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_branch_net_file_diff(
+                            &base_click,
+                            &entry_clone,
+                            wt_click.clone(),
+                            cx,
+                        );
+                    }))
                     .child(
                         div()
-                            .text_size(text::UI)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.text_1)
-                            .child(format!("Working Changes ({})", files.len())),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .child(mergeon_ui::status_badge(&entry.status))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(4.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(text::UI)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text_1)
+                                            .child(name),
+                                    )
+                                    .when(!dir.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(text::MICRO)
+                                                .text_color(palette.text_3)
+                                                .child(dir),
+                                        )
+                                    }),
+                            ),
                     )
                     .child(
-                        mergeon_ui::button("wf-inspector-close")
-                            .ghost()
-                            .xs()
-                            .icon(Lucide::X)
-                            .tooltip("Close (Esc)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.inspector = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(5.0))
+                            .when(entry.in_working_tree, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(4.5))
+                                        .py(px(0.5))
+                                        .rounded(Radius::Sm.px(cx))
+                                        .bg(palette.warning_soft)
+                                        .text_size(text::MICRO)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.warning_soft_foreground)
+                                        .child("dirty"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(text::MICRO)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .when(entry.additions > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .text_color(palette.diff_add_sign)
+                                                .child(format!("+{}", entry.additions)),
+                                        )
+                                    })
+                                    .when(entry.deletions > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .text_color(palette.diff_del_sign)
+                                                .child(format!("-{}", entry.deletions)),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            // Base picker + net summary header
             .child(
                 div()
-                    .id("canvas-wf-list-scroll")
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .border_b_1()
+                    .border_color(palette.border_hair)
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .when(!base_chips.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(text::MICRO)
+                                        .text_color(palette.text_3)
+                                        .mr(px(2.0))
+                                        .child("Base:"),
+                                )
+                                .children(base_chips),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(text::MICRO)
+                                    .text_color(palette.text_3)
+                                    .child(summary_text),
+                            )
+                            .when(diff.total_additions > 0 || diff.total_deletions > 0, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .text_size(text::MICRO)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .when(diff.total_additions > 0, |s| {
+                                            s.child(
+                                                div()
+                                                    .text_color(palette.diff_add_sign)
+                                                    .child(format!("+{}", diff.total_additions)),
+                                            )
+                                        })
+                                        .when(diff.total_deletions > 0, |s| {
+                                            s.child(
+                                                div()
+                                                    .text_color(palette.diff_del_sign)
+                                                    .child(format!("-{}", diff.total_deletions)),
+                                            )
+                                        }),
+                                )
+                            }),
+                    ),
+            )
+            .child(if rows.is_empty() {
+                div()
+                    .px(px(14.0))
+                    .py(px(20.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(text::CAPTION)
+                    .text_color(palette.text_3)
+                    .child(format!("No net changes vs {}.", diff.base_ref))
+                    .into_any_element()
+            } else {
+                div()
+                    .id("canvas-branch-diff-scroll")
                     .p(px(8.0))
-                    .max_h(px(360.0))
+                    .max_h(px(300.0))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .children(rows),
-            )
+                    .children(rows)
+                    .into_any_element()
+            })
             .into_any_element()
     }
 
@@ -5553,22 +7142,34 @@ impl CanvasView {
                                                 this.reload_diff_drawer(cx);
                                             })),
                                     )
-                                    .when(self.allow_open_in_tab, |el| {
-                                        el.child(
-                                            mergeon_ui::button("drawer-open-tab")
-                                                .outline()
-                                                .xs()
-                                                .icon(Lucide::ExternalLink)
-                                                .label("Open in tab")
-                                                .tooltip("Open this file diff in a workspace tab")
-                                                .on_click(cx.listener(move |_, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    cx.emit(CanvasViewEvent::OpenInTab(
-                                                        target_for_tab.clone(),
-                                                    ));
-                                                })),
-                                        )
-                                    }),
+                                    .when(
+                                        self.allow_open_in_tab
+                                            && matches!(
+                                                &target_for_tab,
+                                                ObserveDiffTarget::WorkingTree {
+                                                    worktree: None,
+                                                    ..
+                                                } | ObserveDiffTarget::CommitFile { .. }
+                                            ),
+                                        |el| {
+                                            el.child(
+                                                mergeon_ui::button("drawer-open-tab")
+                                                    .outline()
+                                                    .xs()
+                                                    .icon(Lucide::ExternalLink)
+                                                    .label("Open in tab")
+                                                    .tooltip(
+                                                        "Open this file diff in a workspace tab",
+                                                    )
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        cx.emit(CanvasViewEvent::OpenInTab(
+                                                            target_for_tab.clone(),
+                                                        ));
+                                                    })),
+                                            )
+                                        },
+                                    ),
                             ),
                     ),
             )
@@ -5697,6 +7298,7 @@ impl Render for CanvasView {
         let world_cards = self.render_world_cards(now, cx);
         let hud_left = self.render_top_left_hud(cx);
         let filter_popover = self.render_filter_popover(cx);
+        let worktree_popover = self.render_worktree_popover(cx);
         let hud_right = self.render_top_right_hud(cx);
         let inspector = self.render_inspector(cx);
         let diff_drawer = self.render_diff_drawer(now, cx);
@@ -5796,6 +7398,7 @@ impl Render for CanvasView {
             // Floating HUD & overlays (outside viewport scroll/drag container)
             .child(hud_left)
             .children(filter_popover)
+            .children(worktree_popover)
             .child(hud_right)
             .children(inspector)
             .children(empty_or_error)
@@ -5928,12 +7531,87 @@ mod tests {
 
         fn file_diff(
             &self,
-            _target: &ObserveDiffTarget,
+            target: &ObserveDiffTarget,
             _options: &DiffOptions,
         ) -> anyhow::Result<DiffPayload> {
+            let label = match target {
+                ObserveDiffTarget::WorkingTree { path, worktree, .. } => {
+                    format!("working:{}:{}", worktree.as_deref().unwrap_or("root"), path)
+                }
+                ObserveDiffTarget::BranchNetFile {
+                    base_ref,
+                    path,
+                    worktree,
+                    ..
+                } => format!(
+                    "branch-net:{}:{}:{}",
+                    worktree.as_deref().unwrap_or("root"),
+                    base_ref,
+                    path
+                ),
+                ObserveDiffTarget::CommitFile { commit_hash, path } => {
+                    format!("commit:{commit_hash}:{path}")
+                }
+            };
             Ok(DiffPayload {
-                diff: "@@ -1,1 +1,2 @@\n-old\n+new\n+line\n".into(),
+                diff: format!("@@ -1,1 +1,2 @@\n-old\n+new ({label})\n+line\n"),
                 ..Default::default()
+            })
+        }
+
+        fn worktree_working_tree(&self, worktree: &str) -> anyhow::Result<WorkingTreeSnapshot> {
+            if worktree == "/tmp/mergeon-agent-wt" {
+                return Ok(WorkingTreeSnapshot {
+                    files: vec![
+                        test_file("src/agent_runner.rs", 28, 3),
+                        test_file("src/auth.rs", 12, 2),
+                    ],
+                    total_additions: 40,
+                    total_deletions: 5,
+                    staged_count: 0,
+                    unstaged_count: 2,
+                });
+            }
+            Ok(self.snapshot.working_tree.clone())
+        }
+
+        fn branch_net_diff(
+            &self,
+            base_ref: Option<&str>,
+            worktree: Option<&str>,
+        ) -> anyhow::Result<NetBranchDiff> {
+            let base = base_ref.unwrap_or("main").to_string();
+            let current_branch = if worktree == Some("/tmp/mergeon-agent-wt") {
+                "feature/wt-agent".to_string()
+            } else {
+                self.snapshot.current_branch.clone()
+            };
+            Ok(NetBranchDiff {
+                base_ref: base.clone(),
+                current_branch,
+                merge_base: Some("main1".to_string()),
+                commits_ahead: if worktree.is_some() { 2 } else { 3 },
+                available_bases: vec!["main".into(), "develop".into(), "origin/main".into()],
+                files: vec![
+                    NetBranchFileChange {
+                        path: "src/agent_runner.rs".into(),
+                        status: "A".into(),
+                        additions: 48,
+                        deletions: 0,
+                        in_working_tree: true,
+                        untracked: false,
+                    },
+                    NetBranchFileChange {
+                        path: "src/auth.rs".into(),
+                        status: "M".into(),
+                        additions: 14,
+                        deletions: 4,
+                        in_working_tree: false,
+                        untracked: false,
+                    },
+                ],
+                total_additions: 62,
+                total_deletions: 4,
             })
         }
     }
@@ -6876,5 +8554,164 @@ mod tests {
             }
         }
         assert_eq!(checked_cases, 3 * 6 * 2 * 2 * 7);
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_worktree_card_inspects_linked_worktree_branch_diff_and_working_tree(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, view) = mount_canvas(cx);
+
+        // 1. Click the linked worktree badge card -> selects worktree and opens Branch Diff tab.
+        let wt_center = view.read_with(cx, |v, _| {
+            let bounds = v.viewport_bounds.get();
+            let wt = v
+                .scene
+                .worktree_badges
+                .first()
+                .expect("linked worktree badge must exist");
+            let sr = worktree_screen_rect(wt, &v.camera, v.orientation, false);
+            point(
+                bounds.origin.x + px(sr.center().0),
+                bounds.origin.y + px(sr.center().1),
+            )
+        });
+        cx.update_window(window, |_, window, cx| {
+            let _ = window.dispatch_event(mouse_down(wt_center), cx);
+            let _ = window.dispatch_event(mouse_up(wt_center), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        let (selected_wt, tab, bn_ready, wt_ready) = view.read_with(cx, |v, _| {
+            (
+                v.selected_worktree.clone(),
+                v.inspector_tab,
+                matches!(&v.branch_diff_state, BranchDiffState::Ready(d) if d.files.len() == 2 && d.base_ref == "main"),
+                matches!(&v.worktree_tree_state, WorktreeTreeState::Ready(t) if t.files.len() == 2),
+            )
+        });
+        assert_eq!(selected_wt.as_deref(), Some("/tmp/mergeon-agent-wt"));
+        assert_eq!(tab, ChangesInspectorTab::BranchNet);
+        assert!(bn_ready, "linked worktree branch net diff should load");
+        assert!(wt_ready, "linked worktree working tree should load");
+
+        // 2. Open the first net branch diff file -> opens Diff Spotlight with BranchNetFile target and 2 siblings.
+        cx.update(|cx| {
+            view.update(cx, |v, cx| v.open_first_branch_diff_file(cx));
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let (drawer_target, sibling_count) = view.read_with(cx, |v, _| {
+            (
+                v.diff_drawer.as_ref().map(|d| d.target.clone()),
+                v.diff_sibling_files().len(),
+            )
+        });
+        assert_eq!(
+            drawer_target,
+            Some(ObserveDiffTarget::BranchNetFile {
+                base_ref: "main".into(),
+                path: "src/agent_runner.rs".into(),
+                untracked: false,
+                worktree: Some("/tmp/mergeon-agent-wt".into()),
+            })
+        );
+        assert_eq!(sibling_count, 2);
+
+        // 3. Step to next sibling inside Diff Spotlight, then close drawer and switch to Working Tree tab.
+        cx.update_window(window, |_, window, cx| {
+            window.click("drawer-next-file", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.diff_drawer.as_ref().map(|d| d.path.clone())),
+            Some("src/auth.rs".to_string())
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("drawer-close", cx);
+            window.render_frame(cx);
+            window.click("wf-tab-working-tree", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.inspector_tab),
+            ChangesInspectorTab::WorkingTree
+        );
+
+        // 4. Click "Root" button -> switches back to main repository checkout.
+        cx.update_window(window, |_, window, cx| {
+            window.click("wf-inspector-back-root", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.selected_worktree.clone()), None);
+    }
+
+    #[gpui_kit::test]
+    async fn worktree_switcher_popover_and_branch_diff_base_picker_work_cleanly(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, view) = mount_canvas(cx);
+
+        // 1. Open Branch Diff directly from top-left HUD button.
+        cx.update_window(window, |_, window, cx| {
+            window.click("canvas-branch-diff-trigger", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert!(view.read_with(cx, |v, _| {
+            matches!(v.inspector, Some(InspectorPanel::WorkingFiles))
+                && v.inspector_tab == ChangesInspectorTab::BranchNet
+                && matches!(&v.branch_diff_state, BranchDiffState::Ready(d) if d.base_ref == "main")
+        }));
+
+        // 2. Switch base branch chip to `develop`.
+        cx.update_window(window, |_, window, cx| {
+            window.click("branch-diff-base-develop", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| {
+            matches!(&v.branch_diff_state, BranchDiffState::Ready(d) if d.base_ref == "develop")
+        }));
+
+        // 3. Open Worktree Switcher popover, then switch to linked worktree.
+        cx.update_window(window, |_, window, cx| {
+            window.click("canvas-worktree-trigger", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(view.read_with(cx, |v, _| v.worktree_popover_open));
+
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.select_worktree(Some("/tmp/mergeon-agent-wt".into()), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(
+            view.read_with(cx, |v, _| (
+                v.worktree_popover_open,
+                v.selected_worktree.clone()
+            )),
+            (false, Some("/tmp/mergeon-agent-wt".to_string()))
+        );
     }
 }

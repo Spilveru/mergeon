@@ -151,6 +151,23 @@ pub struct DiffRequest {
     pub options: DiffOptions,
 }
 
+/// Request body for `POST /v1/repos/{id}/worktree/working-tree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeWorkingTreeRequest {
+    pub worktree: String,
+}
+
+/// Request body for `POST /v1/repos/{id}/branch-diff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchNetDiffRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+}
+
 /// Monotonically sequenced Server-Sent Event wrapper for live observation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

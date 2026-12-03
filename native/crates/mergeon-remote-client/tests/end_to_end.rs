@@ -207,6 +207,7 @@ fn full_remote_watch_end_to_end_flow() {
                 path: "hello.txt".into(),
                 staged: false,
                 untracked: false,
+                worktree: None,
             },
             &DiffOptions::default(),
         )
@@ -258,6 +259,87 @@ fn full_remote_watch_end_to_end_flow() {
         )
         .unwrap();
     assert!(commit_diff.diff.contains("line 4 added"));
+
+    // 8b. Create a linked worktree with both committed + uncommitted changes and
+    // verify remote worktree inspection + live net branch diff work end-to-end.
+    let linked_wt_dir = tmp.path().join("linked-agent-wt");
+    git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature/remote-agent",
+            linked_wt_dir.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(linked_wt_dir.join("agent.rs"), "pub fn run() {}\n").unwrap();
+    git(&linked_wt_dir, &["add", "agent.rs"]);
+    git(&linked_wt_dir, &["commit", "-m", "Agent adds runner"]);
+    std::fs::write(
+        linked_wt_dir.join("hello.txt"),
+        "line 1\nline 2 edited\nline 3\nline 4 added\nline 5 added\nagent live edit\n",
+    )
+    .unwrap();
+    std::fs::write(linked_wt_dir.join("notes.md"), "draft\n").unwrap();
+
+    let wt_snap = source.snapshot(20).unwrap();
+    let linked_wt = wt_snap
+        .worktrees
+        .iter()
+        .find(|w| !w.is_current)
+        .expect("linked worktree should appear in remote snapshot");
+    assert_eq!(linked_wt.branch.as_deref(), Some("feature/remote-agent"));
+
+    let remote_wt_tree = source.worktree_working_tree(&linked_wt.path).unwrap();
+    let wt_paths: Vec<&str> = remote_wt_tree
+        .files
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    assert!(wt_paths.contains(&"hello.txt"));
+    assert!(wt_paths.contains(&"notes.md"));
+
+    let remote_wt_file_diff = source
+        .file_diff(
+            &ObserveDiffTarget::WorkingTree {
+                path: "hello.txt".into(),
+                staged: false,
+                untracked: false,
+                worktree: Some(linked_wt.path.clone()),
+            },
+            &DiffOptions::default(),
+        )
+        .unwrap();
+    assert!(remote_wt_file_diff.diff.contains("+agent live edit"));
+
+    let remote_net = source
+        .branch_net_diff(Some("main"), Some(&linked_wt.path))
+        .unwrap();
+    assert_eq!(remote_net.base_ref, "main");
+    assert_eq!(remote_net.commits_ahead, 1);
+    let net_paths: Vec<&str> = remote_net.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(net_paths, vec!["agent.rs", "hello.txt", "notes.md"]);
+
+    let remote_net_diff = source
+        .file_diff(
+            &ObserveDiffTarget::BranchNetFile {
+                base_ref: "main".into(),
+                path: "agent.rs".into(),
+                untracked: false,
+                worktree: Some(linked_wt.path.clone()),
+            },
+            &DiffOptions::default(),
+        )
+        .unwrap();
+    assert!(remote_net_diff.diff.contains("+pub fn run() {}"));
+
+    // Unregistered worktree path must be rejected remotely.
+    assert!(
+        source
+            .worktree_working_tree(&extra_repo_dir.to_string_lossy())
+            .is_err()
+    );
 
     // 9. Switch host to BrowseAll and verify dynamic repo browsing works.
     host.set_exposure_mode(ExposureMode::BrowseAll);

@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use mergeon_observe::{
-    DEFAULT_OBSERVE_COMMIT_LIMIT, ObserveEvent, ObserveSnapshot, WorkingTreeSnapshot,
-    compute_working_tree_deltas, now_timestamp_ms, read_local_snapshot, read_local_working_tree,
+    DEFAULT_OBSERVE_COMMIT_LIMIT, ObserveEvent, ObserveSnapshot, ObservedWorktree,
+    WorkingTreeSnapshot, compute_working_tree_deltas, now_timestamp_ms, read_local_snapshot,
+    read_local_working_tree, read_observed_worktrees,
 };
 use mergeon_remote_protocol::SseEnvelope;
 use mergeon_runtime::{
@@ -20,6 +21,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+const WORKTREE_POLL_INTERVAL: Duration = Duration::from_millis(2500);
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(120);
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(750);
 const BROADCAST_CAPACITY: usize = 64;
@@ -226,6 +228,7 @@ impl RepoWatcherHub {
 
 struct WatchBaseline {
     working_tree: WorkingTreeSnapshot,
+    worktrees: Vec<ObservedWorktree>,
     head_hash: Option<String>,
     current_branch: String,
     head_fingerprint: Option<String>,
@@ -236,6 +239,7 @@ impl WatchBaseline {
     fn from_snapshot(repo_path: &Path, snapshot: &ObserveSnapshot) -> Self {
         Self {
             working_tree: snapshot.working_tree.clone(),
+            worktrees: snapshot.worktrees.clone(),
             head_hash: snapshot.head_hash.clone(),
             current_branch: snapshot.current_branch.clone(),
             head_fingerprint: get_head_fingerprint(repo_path),
@@ -255,6 +259,8 @@ async fn run_repo_watch_loop(
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     // Skip the immediate first tick so we don't spam a heartbeat right after Snapshot.
     heartbeat.tick().await;
+    let mut worktree_poll = tokio::time::interval(WORKTREE_POLL_INTERVAL);
+    worktree_poll.tick().await;
 
     loop {
         tokio::select! {
@@ -269,6 +275,48 @@ async fn run_repo_watch_loop(
                         timestamp_ms: now_timestamp_ms(),
                     },
                 });
+            }
+            _ = worktree_poll.tick() => {
+                // Linked worktree edits happen outside the main checkout directory;
+                // probe their status lightly so Remote Watch streams live updates for them.
+                let path = repo_path.clone();
+                let current_wt = baseline.working_tree.clone();
+                let prev_worktrees = baseline.worktrees.clone();
+                let probe = tokio::task::spawn_blocking(move || {
+                    let next_worktrees = read_observed_worktrees(&path, &current_wt);
+                    if next_worktrees != prev_worktrees {
+                        read_local_snapshot(&path, DEFAULT_OBSERVE_COMMIT_LIMIT).ok()
+                    } else {
+                        None
+                    }
+                })
+                .await;
+                if let Ok(Some(snapshot)) = probe {
+                    let deltas = compute_working_tree_deltas(
+                        &baseline.working_tree,
+                        &snapshot.working_tree,
+                    );
+                    baseline.working_tree = snapshot.working_tree.clone();
+                    baseline.worktrees = snapshot.worktrees.clone();
+                    baseline.head_hash = snapshot.head_hash.clone();
+                    baseline.current_branch = snapshot.current_branch.clone();
+                    baseline.head_fingerprint = get_head_fingerprint(&repo_path);
+                    baseline.refs_fingerprint = get_refs_fingerprint(&repo_path);
+                    let id = seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = tx.send(SseEnvelope {
+                        id,
+                        event: ObserveEvent::GraphUpdated {
+                            current_branch: snapshot.current_branch,
+                            head_hash: snapshot.head_hash,
+                            branches: snapshot.branches,
+                            commits: snapshot.commits,
+                            working_tree: snapshot.working_tree,
+                            worktrees: snapshot.worktrees,
+                            deltas,
+                            timestamp_ms: now_timestamp_ms(),
+                        },
+                    });
+                }
             }
             maybe_reason = reason_rx.recv() => {
                 let Some(first_reason) = maybe_reason else {
@@ -325,12 +373,14 @@ async fn run_repo_watch_loop(
                         );
                         let graph_changed = snapshot.head_hash != baseline.head_hash
                             || snapshot.current_branch != baseline.current_branch
+                            || snapshot.worktrees != baseline.worktrees
                             || head_fp != baseline.head_fingerprint
                             || refs_fp != baseline.refs_fingerprint;
                         let wt_changed =
                             !deltas.is_empty() || snapshot.working_tree != baseline.working_tree;
 
                         baseline.working_tree = snapshot.working_tree.clone();
+                        baseline.worktrees = snapshot.worktrees.clone();
                         baseline.head_hash = snapshot.head_hash.clone();
                         baseline.current_branch = snapshot.current_branch.clone();
                         baseline.head_fingerprint = head_fp;

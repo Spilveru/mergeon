@@ -13,9 +13,12 @@ use mergeon_git_query::{
     BranchesOverview, Commit, DiffOptions, DiffPayload, FileChange, LineStats, StructuredStatus,
     WorkingTreeStats,
 };
+pub use mergeon_git_query::{NetBranchDiff, NetBranchFileChange};
 use serde::{Deserialize, Serialize};
 
-pub use local::{LocalObserveSource, read_local_snapshot, read_local_working_tree};
+pub use local::{
+    LocalObserveSource, read_local_snapshot, read_local_working_tree, read_observed_worktrees,
+};
 
 /// Default commit window fetched for the Canvas graph.
 pub const DEFAULT_OBSERVE_COMMIT_LIMIT: u32 = 120;
@@ -184,10 +187,20 @@ pub enum ObserveDiffTarget {
         path: String,
         staged: bool,
         untracked: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
     },
     CommitFile {
         commit_hash: String,
         path: String,
+    },
+    BranchNetFile {
+        base_ref: String,
+        path: String,
+        #[serde(default)]
+        untracked: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
     },
 }
 
@@ -201,6 +214,22 @@ pub trait ObserveSource: Send + Sync {
         target: &ObserveDiffTarget,
         options: &DiffOptions,
     ) -> anyhow::Result<DiffPayload>;
+
+    /// Reads the live working tree of a registered linked worktree belonging to
+    /// the observed repository.
+    fn worktree_working_tree(&self, _worktree: &str) -> anyhow::Result<WorkingTreeSnapshot> {
+        anyhow::bail!("Worktree working-tree inspection is not supported by this source")
+    }
+
+    /// Reads the consolidated live net diff (`merge-base(base, HEAD)` → working tree)
+    /// for the repository checkout or a registered linked worktree.
+    fn branch_net_diff(
+        &self,
+        _base_ref: Option<&str>,
+        _worktree: Option<&str>,
+    ) -> anyhow::Result<NetBranchDiff> {
+        anyhow::bail!("Net branch diff inspection is not supported by this source")
+    }
 }
 
 /// Builds a compact status symbol from porcelain X/Y columns.

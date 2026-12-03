@@ -3,7 +3,8 @@
 use anyhow::Result;
 use mergeon_git_query::{DiffOptions, DiffPayload, FileChange};
 use mergeon_observe::{
-    ObserveConnectionState, ObserveDiffTarget, ObserveSnapshot, ObserveSource, ObserveSourceKind,
+    NetBranchDiff, ObserveConnectionState, ObserveDiffTarget, ObserveSnapshot, ObserveSource,
+    ObserveSourceKind, WorkingTreeSnapshot,
 };
 use mergeon_remote_protocol::SseEnvelope;
 
@@ -66,5 +67,18 @@ impl ObserveSource for RemoteObserveSource {
 
     fn file_diff(&self, target: &ObserveDiffTarget, options: &DiffOptions) -> Result<DiffPayload> {
         self.client.file_diff(&self.repo_id, target, options)
+    }
+
+    fn worktree_working_tree(&self, worktree: &str) -> Result<WorkingTreeSnapshot> {
+        self.client.worktree_working_tree(&self.repo_id, worktree)
+    }
+
+    fn branch_net_diff(
+        &self,
+        base_ref: Option<&str>,
+        worktree: Option<&str>,
+    ) -> Result<NetBranchDiff> {
+        self.client
+            .branch_net_diff(&self.repo_id, base_ref, worktree)
     }
 }

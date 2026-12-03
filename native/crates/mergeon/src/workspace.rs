@@ -304,20 +304,31 @@ impl RepositoryWorkspaceView {
                     cx.notify();
                 }
                 CanvasViewEvent::OpenInTab(target) => {
-                    let descriptor = match target {
-                        ObserveDiffTarget::WorkingTree { path, staged, .. } => {
+                    let (target_repo, descriptor) = match target {
+                        ObserveDiffTarget::WorkingTree {
+                            path,
+                            staged,
+                            worktree,
+                            ..
+                        } => (
+                            worktree.clone().unwrap_or_else(|| repo_path.clone()),
                             if *staged {
                                 FileTabDescriptor::index(path.clone())
                             } else {
                                 FileTabDescriptor::working(path.clone())
-                            }
-                        }
-                        ObserveDiffTarget::CommitFile { commit_hash, path } => {
-                            FileTabDescriptor::commit(path.clone(), commit_hash)
-                        }
+                            },
+                        ),
+                        ObserveDiffTarget::CommitFile { commit_hash, path } => (
+                            repo_path.clone(),
+                            FileTabDescriptor::commit(path.clone(), commit_hash),
+                        ),
+                        ObserveDiffTarget::BranchNetFile { path, worktree, .. } => (
+                            worktree.clone().unwrap_or_else(|| repo_path.clone()),
+                            FileTabDescriptor::working(path.clone()),
+                        ),
                     };
                     this.model.update(cx, |model, cx| {
-                        model.open_workspace_file(&repo_path, &descriptor, false, cx);
+                        model.open_workspace_file(&target_repo, &descriptor, false, cx);
                     });
                 }
             },
