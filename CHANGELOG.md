@@ -5,6 +5,13 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+## [0.18.0] — 2026-12-03
+
+### Añadido
+
+- **Inspección de worktrees enlazados en Live Canvas y Remote Watch (#19):** clic directo en cualquier tarjeta de worktree enlazado o mediante el selector **Worktree Switcher** (`W`) en el HUD para inspeccionar el working tree y los diffs de ese worktree dentro de la misma pestaña, tanto en repositorios locales como por Tailscale Remote Watch (`POST /v1/repos/{id}/worktree/working-tree`, validación estricta contra `git worktree list` y detección en vivo de cambios sin commitear en worktrees enlazados).
+- **Diff neto de rama en vivo `merge-base(base, HEAD)` → working tree (#19):** nueva vista consolidada tipo PR (*Files changed*) accesible desde el botón `Branch Diff` (`B`) o la pestaña `vs <base>` del inspector en Live Canvas y Remote Watch (`POST /v1/repos/{id}/branch-diff`). Combina commits nuevos desde el `merge-base`, cambios preparados, sin preparar y archivos sin seguimiento (cancelando automáticamente ediciones intermedias revertidas), con selector de rama base, indicador `dirty` por archivo y navegación en vivo en Diff Spotlight / Docked Drawer.
+
 ## [0.17.1] — 2026-12-03
 
 ### Seguridad
