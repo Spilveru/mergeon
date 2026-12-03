@@ -2,10 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
 use mergeon_git_query::{
-    CommitLogOptions, DiffOptions, DiffPayload, FileChange, get_branches, get_commit_diff,
-    get_commit_files, get_diff, get_standard_ref_commits, get_status, get_working_tree_stats,
+    CommitLogOptions, DiffOptions, DiffPayload, FileChange, NetBranchDiff, comparable_path,
+    get_branches, get_commit_diff, get_commit_files, get_diff, get_net_branch_diff,
+    get_net_branch_file_diff, get_standard_ref_commits, get_status, get_working_tree_stats,
     get_worktrees, worktree_has_changes,
 };
 
@@ -17,7 +18,7 @@ use crate::{
 /// Maximum number of active linked worktrees inspected per snapshot to keep reads fast.
 const MAX_OBSERVED_WORKTREES: usize = 8;
 
-fn read_observed_worktrees(
+pub fn read_observed_worktrees(
     repo_path: &Path,
     current_working_tree: &WorkingTreeSnapshot,
 ) -> Vec<ObservedWorktree> {
@@ -140,6 +141,26 @@ impl LocalObserveSource {
     pub fn path(&self) -> &Path {
         &self.repo_path
     }
+
+    /// Resolves an optional worktree identifier strictly against the repository's
+    /// registered `git worktree list` entries so callers can never read arbitrary
+    /// filesystem paths outside the authorized repository's worktrees.
+    pub fn resolve_worktree_path(&self, worktree: Option<&str>) -> anyhow::Result<PathBuf> {
+        let Some(requested) = worktree.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(self.repo_path.clone());
+        };
+        let requested_key = comparable_path(Path::new(requested));
+        let list = get_worktrees(&self.repo_path).map_err(|e| anyhow!("{e}"))?;
+        for wt in list.into_iter().filter(|w| !w.bare && !w.prunable) {
+            if wt.path == requested || comparable_path(Path::new(&wt.path)) == requested_key {
+                let candidate = PathBuf::from(&wt.path);
+                if candidate.exists() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        bail!("Unknown or unavailable worktree '{requested}'");
+    }
 }
 
 impl ObserveSource for LocalObserveSource {
@@ -165,13 +186,41 @@ impl ObserveSource for LocalObserveSource {
                 path,
                 staged,
                 untracked,
-            } => get_diff(&self.repo_path, path, *staged, *untracked, options)
-                .map_err(|e| anyhow!("{e}")),
+                worktree,
+            } => {
+                let target_root = self.resolve_worktree_path(worktree.as_deref())?;
+                get_diff(&target_root, path, *staged, *untracked, options)
+                    .map_err(|e| anyhow!("{e}"))
+            }
             ObserveDiffTarget::CommitFile { commit_hash, path } => {
                 get_commit_diff(&self.repo_path, commit_hash, path, options)
                     .map_err(|e| anyhow!("{e}"))
             }
+            ObserveDiffTarget::BranchNetFile {
+                base_ref,
+                path,
+                untracked,
+                worktree,
+            } => {
+                let target_root = self.resolve_worktree_path(worktree.as_deref())?;
+                get_net_branch_file_diff(&target_root, base_ref, path, *untracked, options)
+                    .map_err(|e| anyhow!("{e}"))
+            }
         }
+    }
+
+    fn worktree_working_tree(&self, worktree: &str) -> anyhow::Result<WorkingTreeSnapshot> {
+        let target_root = self.resolve_worktree_path(Some(worktree))?;
+        read_local_working_tree(&target_root)
+    }
+
+    fn branch_net_diff(
+        &self,
+        base_ref: Option<&str>,
+        worktree: Option<&str>,
+    ) -> anyhow::Result<NetBranchDiff> {
+        let target_root = self.resolve_worktree_path(worktree)?;
+        get_net_branch_diff(&target_root, base_ref).map_err(|e| anyhow!("{e}"))
     }
 }
 
@@ -227,6 +276,7 @@ mod tests {
                     path: "hello.txt".into(),
                     staged: false,
                     untracked: false,
+                    worktree: None,
                 },
                 &DiffOptions::default(),
             )
@@ -267,5 +317,61 @@ mod tests {
         assert_eq!(linked.branch.as_deref(), Some("feature/wt"));
         assert_eq!(linked.dirty_files, 1);
         assert_eq!(linked.additions, 2);
+
+        // Inspect linked worktree working tree, diffs, and net branch diff from main source.
+        std::fs::write(wt_dir.join("committed.txt"), "from commit\n").unwrap();
+        git(&wt_dir, &["add", "committed.txt"]);
+        git(&wt_dir, &["commit", "-m", "agent commit in worktree"]);
+
+        let source = LocalObserveSource::new(&main_dir);
+        let wt_tree = source.worktree_working_tree(&linked.path).unwrap();
+        assert_eq!(wt_tree.files.len(), 1);
+        assert_eq!(wt_tree.files[0].path, "a.txt");
+
+        let wt_diff = source
+            .file_diff(
+                &ObserveDiffTarget::WorkingTree {
+                    path: "a.txt".into(),
+                    staged: false,
+                    untracked: false,
+                    worktree: Some(linked.path.clone()),
+                },
+                &DiffOptions::default(),
+            )
+            .unwrap();
+        assert!(wt_diff.diff.contains("+added line 1"));
+
+        let net = source.branch_net_diff(None, Some(&linked.path)).unwrap();
+        assert_eq!(net.base_ref, "main");
+        assert_eq!(net.commits_ahead, 1);
+        let net_paths: Vec<&str> = net.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(net_paths, vec!["a.txt", "committed.txt"]);
+
+        let net_file_diff = source
+            .file_diff(
+                &ObserveDiffTarget::BranchNetFile {
+                    base_ref: "main".into(),
+                    path: "committed.txt".into(),
+                    untracked: false,
+                    worktree: Some(linked.path.clone()),
+                },
+                &DiffOptions::default(),
+            )
+            .unwrap();
+        assert!(net_file_diff.diff.contains("+from commit"));
+
+        // Unregistered path outside `git worktree list` MUST be rejected.
+        let outside = dir.path().join("not-a-worktree");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(
+            source
+                .worktree_working_tree(outside.to_str().unwrap())
+                .is_err()
+        );
+        assert!(
+            source
+                .branch_net_diff(None, Some(outside.to_str().unwrap()))
+                .is_err()
+        );
     }
 }

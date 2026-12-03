@@ -5,12 +5,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, bail};
 use mergeon_git_query::{DiffOptions, DiffPayload, FileChange};
-use mergeon_observe::{ObserveConnectionState, ObserveDiffTarget, ObserveSnapshot};
+use mergeon_observe::{
+    NetBranchDiff, ObserveConnectionState, ObserveDiffTarget, ObserveSnapshot, WorkingTreeSnapshot,
+};
 use mergeon_remote_protocol::{
-    ApiErrorResponse, BrowsePathRequest, BrowsePathResponse, ClientIdentityKey,
-    CommitFilesResponse, DiffRequest, HostInfoResponse, PairExchangeRequest, PairExchangeResponse,
-    PairingUri, RenewSessionResponse, RepoListResponse, SseEnvelope, StreamTicketRequest,
-    StreamTicketResponse, sign_dpop_proof, validate_tailscale_url,
+    ApiErrorResponse, BranchNetDiffRequest, BrowsePathRequest, BrowsePathResponse,
+    ClientIdentityKey, CommitFilesResponse, DiffRequest, HostInfoResponse, PairExchangeRequest,
+    PairExchangeResponse, PairingUri, RenewSessionResponse, RepoListResponse, SseEnvelope,
+    StreamTicketRequest, StreamTicketResponse, WorktreeWorkingTreeRequest, sign_dpop_proof,
+    validate_tailscale_url,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -301,6 +304,38 @@ impl RemoteHostClient {
         let body = serde_json::to_vec(&DiffRequest {
             target: target.clone(),
             options: *options,
+        })?;
+        self.authed_json_request("POST", &path_and_query, Some(&body))
+    }
+
+    /// Fetches the live working tree of a registered linked worktree via
+    /// `POST /v1/repos/{id}/worktree/working-tree`.
+    pub fn worktree_working_tree(
+        &self,
+        repo_id: &str,
+        worktree: &str,
+    ) -> Result<WorkingTreeSnapshot> {
+        let encoded_id = encode_path_segment(repo_id);
+        let path_and_query = format!("/v1/repos/{encoded_id}/worktree/working-tree");
+        let body = serde_json::to_vec(&WorktreeWorkingTreeRequest {
+            worktree: worktree.to_string(),
+        })?;
+        self.authed_json_request("POST", &path_and_query, Some(&body))
+    }
+
+    /// Fetches the consolidated live net branch diff (`merge-base(base, HEAD)` →
+    /// working tree) via `POST /v1/repos/{id}/branch-diff`.
+    pub fn branch_net_diff(
+        &self,
+        repo_id: &str,
+        base_ref: Option<&str>,
+        worktree: Option<&str>,
+    ) -> Result<NetBranchDiff> {
+        let encoded_id = encode_path_segment(repo_id);
+        let path_and_query = format!("/v1/repos/{encoded_id}/branch-diff");
+        let body = serde_json::to_vec(&BranchNetDiffRequest {
+            base_ref: base_ref.map(str::to_string),
+            worktree: worktree.map(str::to_string),
         })?;
         self.authed_json_request("POST", &path_and_query, Some(&body))
     }

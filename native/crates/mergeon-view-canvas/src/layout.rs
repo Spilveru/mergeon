@@ -1663,7 +1663,7 @@ pub fn filter_snapshot_commits(snapshot: &ObserveSnapshot, filter: &CanvasFilter
             let base_name = filter.resolved_base_branch(snapshot);
             let base_tip = base_name
                 .as_deref()
-                .and_then(&resolve_branch_tip)
+                .and_then(resolve_branch_tip)
                 .or_else(|| head_hash.clone());
             if let Some(base_hash) = base_tip {
                 let mut seeds = vec![base_hash.clone()];
@@ -1747,18 +1747,18 @@ pub fn filter_snapshot_commits(snapshot: &ObserveSnapshot, filter: &CanvasFilter
             };
             let base_tip = explicit_base
                 .as_deref()
-                .and_then(&resolve_branch_tip)
+                .and_then(resolve_branch_tip)
                 .or_else(|| {
                     ["main", "master", "develop", "dev"]
                         .into_iter()
                         .filter(|&b| b != snapshot.current_branch)
-                        .find_map(&resolve_branch_tip)
+                        .find_map(resolve_branch_tip)
                 })
                 .or_else(|| {
                     filter
                         .resolved_base_branch(snapshot)
                         .as_deref()
-                        .and_then(&resolve_branch_tip)
+                        .and_then(resolve_branch_tip)
                 });
 
             let Some(base_hash) = base_tip else {

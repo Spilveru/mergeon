@@ -127,7 +127,7 @@ pub(crate) fn git_diff_payload<S: AsRef<str>>(git: &Git, args: &[S]) -> Inner<Di
     Ok(payload)
 }
 
-fn build_untracked_diff(repo_path: &Path, file_path: &str) -> Inner<DiffPayload> {
+pub(crate) fn build_untracked_diff(repo_path: &Path, file_path: &str) -> Inner<DiffPayload> {
     let absolute_path = repo_path.join(file_path);
 
     // Medir antes de leer: un untracked gigante no debe cargarse entero.

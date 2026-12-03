@@ -12,10 +12,11 @@ pub use auth::{
     sha256_b64url, sha256_bytes, sha256_hex, sign_dpop_proof, verify_dpop_proof,
 };
 pub use dto::{
-    ApiErrorResponse, BrowsePathRequest, BrowsePathResponse, CommitFilesResponse, DEFAULT_PORT,
-    DiffRequest, ExposureMode, HostInfoResponse, PROTOCOL_VERSION, PairExchangeRequest,
-    PairExchangeResponse, PairedSessionSummary, RemoteRepoDescriptor, RenewSessionResponse,
-    RepoListResponse, SseEnvelope, StreamTicketRequest, StreamTicketResponse,
+    ApiErrorResponse, BranchNetDiffRequest, BrowsePathRequest, BrowsePathResponse,
+    CommitFilesResponse, DEFAULT_PORT, DiffRequest, ExposureMode, HostInfoResponse,
+    PROTOCOL_VERSION, PairExchangeRequest, PairExchangeResponse, PairedSessionSummary,
+    RemoteRepoDescriptor, RenewSessionResponse, RepoListResponse, SseEnvelope, StreamTicketRequest,
+    StreamTicketResponse, WorktreeWorkingTreeRequest,
 };
 pub use pairing::{PairingUri, generate_pairing_code, normalize_pairing_code};
 pub use tailscale::{
