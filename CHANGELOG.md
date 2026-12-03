@@ -5,6 +5,27 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+## [0.17.1] — 2026-12-03
+
+### Seguridad
+
+- **Inyección de flags y `--exec` en comandos Git (#18):** bloqueo explícito de `--exec` / `-x` en `git rebase`, validación estricta de `base_commit` en rebase interactivo, separadores `--end-of-options` / `--` en `rebase`, `merge`, `fast-forward`, `branch`, `tag`, `push`, `remote`, `stage`, `stage-all` y `compare`, rechazo de referencias iniciadas por `-` en `git checkout` (compatible con Git `<= 2.43`), y limpieza de variables heredadas `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_PREFIX`, `GIT_COMMON_DIR` y `GIT_*OBJECT_DIRECT*` al invocar Git.
+- **Remote Watch host (#18):** validación estricta de hashes hexadecimales (`4..=64` chars) en `GET /v1/repos/<id>/commits/<sha>/files` y `POST /v1/repos/<id>/diff` (`CommitFile`) más `--end-of-options` en `mergeon-git-query`, y rate-limiter en ventana deslizante por IP y global (`429 RATE_LIMITED` + `Retry-After`) en `POST /v1/auth/pair`.
+- **Ejecución local y pipeline de release (#18):** ampliación de la denylist de ejecutables al abrir archivos con el manejador del sistema (`hta`, `msc`, `reg`, `jar`, `cpl`, `inf`, `scpt`, `scptd`, `url`, `osascript`, `appimage`, `pkg`, `dmg`, `vb`, `ps2`, `psm1`, `psd1`), exigencia de firma Ed25519 `.sig` obligatoria en `.github/workflows/release.yml` cuando `MERGEON_UPDATE_PUBLIC_KEY` está definida, carga de `.env` del CWD restringida a debug y ganchos `MERGEON_TEST_*` desactivados en binarios release por defecto (feature opcional `test-mode`).
+
+### Corregido
+
+- **Ciclo de vida y concurrencia (#18):** limpieza completa de pilas `undo` (y sus backups), credenciales HTTP, `remote_watch` y `progress_toasts` al recargar la app o cerrar pestañas definitivamente; bloqueo de mutaciones concurrentes durante `undo`/operaciones activas en cola; y serialización de `RepositoryMutationGate` por `git-common-dir` (symlinks y worktrees enlazados comparten cola sin deduplicar operaciones de distintos worktrees).
+- **Remote Watch, Live Canvas y Store (#18):** preservación de `pinned_repos` al refrescar hosts remotos y protección contra resurrección de un host borrado durante un refresh; limpieza de badges cuando `GraphUpdated` reporta `worktrees: []` en Live Canvas; permisos `0o600` explícitos en backups `settings.json.corrupt` y migración cifrada de `refreshToken`.
+- **UX crítica (#18):** confirmación destructiva obligatoria antes de ejecutar *Force push*; resolución del remoto upstream real en *Commit & Push* en lugar de `"origin"` fijo; control por generación/cuenta en refrescos de Pull Requests; guarda contra cambios del diff durante la confirmación de descarte de hunk/líneas; limpieza de credenciales rechazadas al cancelar el prompt y marcado de `requires_reconnect` ante fallos de token de GitHub; y estado `busy_operation` / `busy_sequence_action` de la barra de herramientas acotado por repositorio.
+
+## [0.17.0] — 2026-12-02
+
+### Añadido
+
+- **Live Canvas:** mapa visual interactivo de solo lectura (vertical y horizontal, zoom `35%–200%`, modo Zen, tarjetas compactas con detalles opcionales, nodos y worktrees arrastrables con *Tidy*, y visor de diffs en vivo).
+- **Remote Watch sobre Tailscale (`mergeon-watch`):** daemon Linux de solo lectura con emparejamiento por código de un solo uso y DPoP Ed25519, streaming SSE y soporte multi-worktree, empaquetado como binario `mergeon-watch-*-linux-x86_64.tar.gz` en GitHub Releases.
+
 ## [0.16.0] — 2026-11-27
 
 ### Añadido
