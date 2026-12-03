@@ -616,14 +616,11 @@ impl AppModel {
             // en disco (evita resucitar un host eliminado durante el refresh y
             // preserva `pinned_repos`).
             let persist_task = this.update(cx, |this, cx| {
-                let Some(stored) = this
+                let stored = this
                     .remote_watch
                     .paired_hosts
                     .iter_mut()
-                    .find(|h| h.host_id == host_id)
-                else {
-                    return None;
-                };
+                    .find(|h| h.host_id == host_id)?;
                 match result {
                     Ok((list, updated_creds)) => {
                         stored.access_token = updated_creds.access_token;
