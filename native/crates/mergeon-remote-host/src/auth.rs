@@ -1,7 +1,8 @@
 //! Host-side pairing grants, Ed25519 DPoP session store, and one-time SSE stream tickets.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -23,6 +24,112 @@ pub const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
 /// One-time SSE stream ticket lifetime: 60 seconds.
 pub const STREAM_TICKET_TTL_SECS: i64 = 60;
+
+/// Sliding window for pairing brute-force protection: 60 seconds.
+pub const PAIR_RATE_LIMIT_WINDOW_SECS: i64 = 60;
+
+/// Maximum failed pairing attempts allowed per peer IP within [`PAIR_RATE_LIMIT_WINDOW_SECS`].
+pub const PAIR_MAX_FAILURES_PER_IP: usize = 5;
+
+/// Maximum failed pairing attempts allowed globally within [`PAIR_RATE_LIMIT_WINDOW_SECS`].
+pub const PAIR_MAX_GLOBAL_FAILURES: usize = 20;
+
+const PAIR_MAX_TRACKED_IPS: usize = 1024;
+
+#[derive(Default)]
+struct PairRateLimiterInner {
+    per_ip: HashMap<IpAddr, VecDeque<i64>>,
+    global: VecDeque<i64>,
+}
+
+/// Lightweight in-memory sliding-window rate limiter protecting `/v1/auth/pair`
+/// against brute-force guessing of pairing codes.
+#[derive(Default)]
+pub struct PairRateLimiter {
+    inner: Mutex<PairRateLimiterInner>,
+}
+
+impl PairRateLimiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn prune_queue(queue: &mut VecDeque<i64>, cutoff: i64) {
+        while queue.front().is_some_and(|&ts| ts <= cutoff) {
+            queue.pop_front();
+        }
+    }
+
+    fn prune_all(inner: &mut PairRateLimiterInner, now_secs: i64) {
+        let cutoff = now_secs.saturating_sub(PAIR_RATE_LIMIT_WINDOW_SECS);
+        Self::prune_queue(&mut inner.global, cutoff);
+        inner.per_ip.retain(|_, attempts| {
+            Self::prune_queue(attempts, cutoff);
+            !attempts.is_empty()
+        });
+    }
+
+    /// Checks whether `ip` is currently allowed to attempt `/v1/auth/pair`.
+    /// Returns `Err(retry_after_secs)` when rate-limited.
+    pub fn check(&self, ip: IpAddr, now_secs: i64) -> std::result::Result<(), u64> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Self::prune_all(&mut inner, now_secs);
+
+        let mut retry_after: Option<u64> = None;
+
+        if let Some(attempts) = inner.per_ip.get(&ip)
+            && attempts.len() >= PAIR_MAX_FAILURES_PER_IP
+            && let Some(&oldest) = attempts.front()
+        {
+            let wait = oldest
+                .saturating_add(PAIR_RATE_LIMIT_WINDOW_SECS)
+                .saturating_sub(now_secs)
+                .max(1) as u64;
+            retry_after = Some(wait);
+        }
+
+        if inner.global.len() >= PAIR_MAX_GLOBAL_FAILURES
+            && let Some(&oldest) = inner.global.front()
+        {
+            let wait = oldest
+                .saturating_add(PAIR_RATE_LIMIT_WINDOW_SECS)
+                .saturating_sub(now_secs)
+                .max(1) as u64;
+            retry_after = Some(retry_after.map_or(wait, |prev| prev.max(wait)));
+        }
+
+        match retry_after {
+            Some(secs) => Err(secs),
+            None => Ok(()),
+        }
+    }
+
+    /// Records a failed pairing attempt from `ip`.
+    pub fn record_failure(&self, ip: IpAddr, now_secs: i64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Self::prune_all(&mut inner, now_secs);
+
+        if !inner.per_ip.contains_key(&ip)
+            && inner.per_ip.len() >= PAIR_MAX_TRACKED_IPS
+            && let Some(evict_ip) = inner
+                .per_ip
+                .iter()
+                .min_by_key(|(_, q)| q.back().copied().unwrap_or(i64::MIN))
+                .map(|(k, _)| *k)
+        {
+            inner.per_ip.remove(&evict_ip);
+        }
+
+        inner.per_ip.entry(ip).or_default().push_back(now_secs);
+        inner.global.push_back(now_secs);
+    }
+
+    /// Clears recorded failures for `ip` after a successful pairing exchange.
+    pub fn record_success(&self, ip: IpAddr) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.per_ip.remove(&ip);
+    }
+}
 
 /// Returns current Unix epoch seconds.
 pub fn now_unix_secs() -> i64 {
@@ -596,5 +703,39 @@ mod tests {
                 .verify_access_token(&renewed.access_token, ObserveScope::RepoObserve, now + 3615)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pair_rate_limiter_blocks_after_threshold_and_recovers() {
+        let limiter = PairRateLimiter::new();
+        let ip: IpAddr = "100.64.0.10".parse().unwrap();
+        let other_ip: IpAddr = "100.64.0.11".parse().unwrap();
+        let base = 1_700_000_000;
+
+        for attempt in 0..PAIR_MAX_FAILURES_PER_IP {
+            assert!(limiter.check(ip, base + attempt as i64).is_ok());
+            limiter.record_failure(ip, base + attempt as i64);
+        }
+
+        let retry_after = limiter.check(ip, base + 10).unwrap_err();
+        assert_eq!(retry_after, (PAIR_RATE_LIMIT_WINDOW_SECS - 10) as u64);
+
+        // Another IP is still allowed while below the global limit.
+        assert!(limiter.check(other_ip, base + 10).is_ok());
+
+        // After the sliding window expires, the IP is unblocked.
+        assert!(
+            limiter
+                .check(ip, base + PAIR_RATE_LIMIT_WINDOW_SECS + 1)
+                .is_ok()
+        );
+
+        // Successful pair resets failures for that IP.
+        for _ in 0..PAIR_MAX_FAILURES_PER_IP {
+            limiter.record_failure(other_ip, base + 100);
+        }
+        assert!(limiter.check(other_ip, base + 101).is_err());
+        limiter.record_success(other_ip);
+        assert!(limiter.check(other_ip, base + 101).is_ok());
     }
 }

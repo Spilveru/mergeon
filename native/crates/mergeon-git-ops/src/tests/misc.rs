@@ -403,3 +403,18 @@ fn pushes_and_deletes_a_tag_on_the_remote() {
     assert_eq!(unknown_remote.code, Code::GitError);
     assert_eq!(unknown_remote.remote.as_deref(), Some("nowhere"));
 }
+
+#[test]
+fn tag_and_remote_operations_do_not_parse_option_like_names_as_flags() {
+    let (_root, repo_path) = create_repository();
+
+    assert!(!create_tag_operation(&repo_path, "--delete", None, Some("msg")).success);
+    assert!(!delete_tag_operation(&repo_path, "--list").success);
+    assert!(!checkout_tag_operation(&repo_path, "--orphan").success);
+
+    assert!(!remove_remote_operation(&repo_path, "--help").success);
+    assert!(!rename_remote_operation(&repo_path, "--progress", "other").success);
+    assert!(
+        !set_remote_url_operation(&repo_path, "--push", "https://example.com/repo.git").success
+    );
+}

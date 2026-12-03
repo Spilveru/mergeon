@@ -514,6 +514,13 @@ impl Git {
             command.current_dir(cwd);
         }
         command
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_PREFIX")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .env("LC_ALL", "C")
             .env("LANG", "C")
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -1220,5 +1227,38 @@ mod tests {
             .raw(["status"])
             .unwrap_err();
         assert_eq!(error.kind, GitErrorKind::Spawn);
+    }
+
+    #[test]
+    fn command_clears_inherited_git_repo_env_vars_while_preserving_explicit_env() {
+        let git = Git::without_cwd()
+            .with_env("GIT_EDITOR", "custom-editor")
+            .with_env("GIT_SEQUENCE_EDITOR", "custom-seq-editor");
+        let (command, _guard) = git.command(["status"]);
+
+        let envs: std::collections::HashMap<&OsStr, Option<&OsStr>> = command.get_envs().collect();
+        for removed in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_PREFIX",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            assert_eq!(
+                envs.get(OsStr::new(removed)),
+                Some(&None),
+                "{removed} must be explicitly removed from child git environment"
+            );
+        }
+        assert_eq!(
+            envs.get(OsStr::new("GIT_EDITOR")),
+            Some(&Some(OsStr::new("custom-editor")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_SEQUENCE_EDITOR")),
+            Some(&Some(OsStr::new("custom-seq-editor")))
+        );
     }
 }

@@ -646,3 +646,36 @@ fn a_cancelled_merge_reports_the_control_code() {
             .in_progress
     );
 }
+
+#[test]
+fn rebase_rejects_exec_option_injection_in_branch_name() {
+    let (root, repo_path) = create_repository();
+    let marker = root.path().join("pwned-rebase");
+    let payload = format!("--exec=touch {}", marker.display());
+
+    let result = rebase_operation(&repo_path, &payload, &RebaseOptions::default());
+
+    assert!(!result.success);
+    assert_eq!(result.outcome, Outcome::Failed);
+    assert!(!marker.exists(), "rebase must never execute --exec payload");
+}
+
+#[test]
+fn merge_treats_option_like_branch_names_as_refs_not_flags() {
+    let (_root, repo_path) = create_repository();
+
+    let result = merge_operation(&repo_path, "--no-ff", &MergeOptions::default());
+    assert!(!result.success);
+    assert_eq!(result.outcome, Outcome::Failed);
+
+    let target_result = merge_operation(
+        &repo_path,
+        "main",
+        &MergeOptions {
+            target_branch: Some("--orphan".to_string()),
+            ..Default::default()
+        },
+    );
+    assert!(!target_result.success);
+    assert_eq!(target_result.outcome, Outcome::Failed);
+}

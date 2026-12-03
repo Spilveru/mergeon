@@ -269,7 +269,14 @@ fn autosquash(
         match base {
             Some(base) => raw(
                 &runner,
-                &["rebase", "-i", "--autosquash", "--autostash", base],
+                &[
+                    "rebase",
+                    "-i",
+                    "--autosquash",
+                    "--autostash",
+                    "--end-of-options",
+                    base,
+                ],
             )?,
             None => raw(
                 &runner,
@@ -342,6 +349,7 @@ pub fn rebase_action_operation(
             &[
                 "rev-parse",
                 "--verify",
+                "--end-of-options",
                 &format!("{commit_hash}^{{commit}}"),
             ],
         )?)
@@ -434,7 +442,7 @@ pub fn rebase_action_operation(
         }
 
         match base.as_deref() {
-            Some(base) => raw(&git, &["rebase", "-i", base])?,
+            Some(base) => raw(&git, &["rebase", "-i", "--end-of-options", base])?,
             None => raw(&git, &["rebase", "-i", "--root"])?,
         };
         Ok(())
@@ -482,6 +490,46 @@ fn is_commit_hash(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Comprueba que `base_commit` sea una revisión segura para `git rebase -i`:
+/// un hash hexadecimal de commit (7..=64) opcionalmente seguido de sufijos de
+/// ancestro (`^`, `^N`, `~N`), rechazando opciones que empiecen por `-` u
+/// otras expresiones arbitrarias.
+fn is_safe_base_commit(value: &str) -> bool {
+    let trimmed = js_trim(value);
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return false;
+    }
+    let (hash_part, mut rest) = match trimmed.find(['^', '~']) {
+        Some(at) => (&trimmed[..at], &trimmed[at..]),
+        None => (trimmed, ""),
+    };
+    let lower_hash = hash_part.to_ascii_lowercase();
+    let valid_hash = (7..=64).contains(&lower_hash.len())
+        && lower_hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if !valid_hash {
+        return false;
+    }
+    while !rest.is_empty() {
+        let mut chars = rest.chars();
+        let Some(marker) = chars.next() else {
+            break;
+        };
+        rest = chars.as_str();
+        let digits_len = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        match marker {
+            '^' => rest = &rest[digits_len..],
+            '~' if digits_len > 0 => rest = &rest[digits_len..],
+            _ => return false,
+        }
+    }
+    true
 }
 
 /*
@@ -534,6 +582,17 @@ pub fn interactive_rebase_operation(
     }
     if matches!(first_entry.action.as_str(), "squash" | "fixup") {
         return blocked("The first todo entry cannot be squash or fixup.".to_string());
+    }
+
+    let base_commit = options
+        .base_commit
+        .as_deref()
+        .map(js_trim)
+        .filter(|base| !base.is_empty());
+    if let Some(base) = base_commit
+        && !is_safe_base_commit(base)
+    {
+        return blocked(format!("Invalid rebase base commit '{base}'."));
     }
 
     let run = || -> OperationOutcome<()> {
@@ -591,12 +650,8 @@ pub fn interactive_rebase_operation(
             .with_env("GIT_SEQUENCE_EDITOR", editor_command(&sequence_editor_path))
             .with_env("GIT_EDITOR", editor_command(&commit_editor_path));
 
-        match options
-            .base_commit
-            .as_deref()
-            .filter(|base| !base.is_empty())
-        {
-            Some(base_commit) => raw(&git, &["rebase", "-i", base_commit])?,
+        match base_commit {
+            Some(base_commit) => raw(&git, &["rebase", "-i", "--end-of-options", base_commit])?,
             None => raw(&git, &["rebase", "-i", "--root"])?,
         };
         Ok(())

@@ -591,3 +591,35 @@ fn an_interactive_rebase_that_conflicts_reports_the_stopped_rebase() {
         Some(OperationType::Rebase)
     );
 }
+
+#[test]
+fn interactive_rebase_blocks_option_injection_in_base_commit() {
+    let (root, repo_path, [first, second, _]) = repository_with_three_changes();
+    let marker = root.path().join("pwned-interactive-rebase");
+    let head_before = head(&repo_path);
+
+    for bad_base in [
+        format!("--exec=touch {}", marker.display()),
+        "-x".to_string(),
+        "--onto".to_string(),
+        "main; id".to_string(),
+    ] {
+        let result = interactive_rebase_operation(
+            &repo_path,
+            &rebase_onto(
+                Some(bad_base),
+                vec![todo("pick", &first), todo("pick", &second)],
+            ),
+        );
+        assert!(!result.success);
+        assert_eq!(result.outcome, Outcome::Blocked);
+        assert_eq!(result.code, Code::GitError);
+        assert!(
+            !marker.exists(),
+            "interactive rebase must not execute base_commit"
+        );
+    }
+
+    assert_eq!(head(&repo_path), head_before);
+    assert_clean_and_idle(&repo_path);
+}

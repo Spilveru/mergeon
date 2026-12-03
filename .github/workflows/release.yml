@@ -211,9 +211,17 @@ jobs:
           python3 native/packaging/update-manifest.py --platform linux --version "$VERSION" --dir native/dist
           cat native/dist/latest-linux.yml
           check_args=(native/dist/latest-linux.yml --platform linux --arch x64 --version "$VERSION")
+          if [ -n "${MERGEON_UPDATE_PUBLIC_KEY:-}" ] && [ -z "${MERGEON_UPDATE_SIGNING_KEY:-}" ]; then
+            echo "::error::MERGEON_UPDATE_PUBLIC_KEY esta configurada pero falta el secreto MERGEON_UPDATE_SIGNING_KEY"
+            exit 1
+          fi
           if [ -n "${MERGEON_UPDATE_SIGNING_KEY:-}" ]; then
             cargo run --quiet --locked --manifest-path native/Cargo.toml -p mergeon-manifest-check -- \
               sign native/dist/latest-linux.yml
+            if [ ! -s "native/dist/latest-linux.yml.sig" ]; then
+              echo "::error::No se genero native/dist/latest-linux.yml.sig"
+              exit 1
+            fi
             if [ -n "${MERGEON_UPDATE_PUBLIC_KEY:-}" ]; then
               check_args+=(--public-key "$MERGEON_UPDATE_PUBLIC_KEY")
             fi
@@ -226,7 +234,9 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MERGEON_UPDATE_PUBLIC_KEY: ${{ vars.MERGEON_UPDATE_PUBLIC_KEY }}
         run: |
+          set -euo pipefail
           assets=(
             "native/dist/Mergeon-$VERSION.AppImage"
             "native/dist/mergeon_${VERSION}_amd64.deb"
@@ -236,6 +246,9 @@ jobs:
           )
           if [ -f "native/dist/latest-linux.yml.sig" ]; then
             assets+=("native/dist/latest-linux.yml.sig")
+          elif [ -n "${MERGEON_UPDATE_PUBLIC_KEY:-}" ]; then
+            echo "::error::Falta native/dist/latest-linux.yml.sig requerido por MERGEON_UPDATE_PUBLIC_KEY"
+            exit 1
           fi
           gh release upload "$TAG" --clobber "${assets[@]}"
 
@@ -285,9 +298,17 @@ jobs:
           python native/packaging/update-manifest.py --platform windows --version "$VERSION" --dir native/dist
           cat native/dist/latest.yml
           check_args=(native/dist/latest.yml --platform windows --arch x64 --version "$VERSION")
+          if [ -n "${MERGEON_UPDATE_PUBLIC_KEY:-}" ] && [ -z "${MERGEON_UPDATE_SIGNING_KEY:-}" ]; then
+            echo "::error::MERGEON_UPDATE_PUBLIC_KEY esta configurada pero falta el secreto MERGEON_UPDATE_SIGNING_KEY"
+            exit 1
+          fi
           if [ -n "${MERGEON_UPDATE_SIGNING_KEY:-}" ]; then
             cargo run --quiet --locked --manifest-path native/Cargo.toml -p mergeon-manifest-check -- \
               sign native/dist/latest.yml
+            if [ ! -s "native/dist/latest.yml.sig" ]; then
+              echo "::error::No se genero native/dist/latest.yml.sig"
+              exit 1
+            fi
             if [ -n "${MERGEON_UPDATE_PUBLIC_KEY:-}" ]; then
               check_args+=(--public-key "$MERGEON_UPDATE_PUBLIC_KEY")
             fi
@@ -299,13 +320,18 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MERGEON_UPDATE_PUBLIC_KEY: ${{ vars.MERGEON_UPDATE_PUBLIC_KEY }}
         run: |
+          set -euo pipefail
           assets=(
             "native/dist/Mergeon-Setup-$VERSION.exe"
             "native/dist/latest.yml"
           )
           if [ -f "native/dist/latest.yml.sig" ]; then
             assets+=("native/dist/latest.yml.sig")
+          elif [ -n "${MERGEON_UPDATE_PUBLIC_KEY:-}" ]; then
+            echo "::error::Falta native/dist/latest.yml.sig requerido por MERGEON_UPDATE_PUBLIC_KEY"
+            exit 1
           fi
           gh release upload "$TAG" --clobber "${assets[@]}"
 
@@ -366,9 +392,17 @@ jobs:
           # Un zip x86_64 solo lo puede instalar un Mac Intel; los demas, Apple Silicon.
           if [ "$MAC_ARCH" = "x86_64" ]; then check_arch=x64; else check_arch=arm64; fi
           check_args=(native/dist/latest-mac.yml --platform mac --arch "$check_arch" --version "$VERSION")
+          if [ -n "${MERGEON_UPDATE_PUBLIC_KEY:-}" ] && [ -z "${MERGEON_UPDATE_SIGNING_KEY:-}" ]; then
+            echo "::error::MERGEON_UPDATE_PUBLIC_KEY esta configurada pero falta el secreto MERGEON_UPDATE_SIGNING_KEY"
+            exit 1
+          fi
           if [ -n "${MERGEON_UPDATE_SIGNING_KEY:-}" ]; then
             cargo run --quiet --locked --manifest-path native/Cargo.toml -p mergeon-manifest-check -- \
               sign native/dist/latest-mac.yml
+            if [ ! -s "native/dist/latest-mac.yml.sig" ]; then
+              echo "::error::No se genero native/dist/latest-mac.yml.sig"
+              exit 1
+            fi
             if [ -n "${MERGEON_UPDATE_PUBLIC_KEY:-}" ]; then
               check_args+=(--public-key "$MERGEON_UPDATE_PUBLIC_KEY")
             fi
@@ -380,13 +414,18 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MERGEON_UPDATE_PUBLIC_KEY: ${{ vars.MERGEON_UPDATE_PUBLIC_KEY }}
         run: |
+          set -euo pipefail
           assets=(
             native/dist/Mergeon-"$VERSION"-*mac.zip
             native/dist/latest-mac.yml
           )
           if [ -f "native/dist/latest-mac.yml.sig" ]; then
             assets+=("native/dist/latest-mac.yml.sig")
+          elif [ -n "${MERGEON_UPDATE_PUBLIC_KEY:-}" ]; then
+            echo "::error::Falta native/dist/latest-mac.yml.sig requerido por MERGEON_UPDATE_PUBLIC_KEY"
+            exit 1
           fi
           gh release upload "$TAG" --clobber "${assets[@]}"
 
@@ -412,6 +451,7 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           WITH_WINDOWS: ${{ needs.prepare.outputs.windows }}
           WITH_MAC: ${{ needs.prepare.outputs.mac }}
+          MERGEON_UPDATE_PUBLIC_KEY: ${{ vars.MERGEON_UPDATE_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
@@ -419,11 +459,20 @@ jobs:
           echo "$assets"
 
           patterns=('*.AppImage' '*.deb' 'latest-linux.yml')
+          if [ -n "${MERGEON_UPDATE_PUBLIC_KEY:-}" ]; then
+            patterns+=('latest-linux.yml.sig')
+          fi
           if [ "$WITH_WINDOWS" = "true" ]; then
             patterns+=('*.exe' 'latest.yml')
+            if [ -n "${MERGEON_UPDATE_PUBLIC_KEY:-}" ]; then
+              patterns+=('latest.yml.sig')
+            fi
           fi
           if [ "$WITH_MAC" = "true" ]; then
             patterns+=('*-mac.zip' 'latest-mac.yml')
+            if [ -n "${MERGEON_UPDATE_PUBLIC_KEY:-}" ]; then
+              patterns+=('latest-mac.yml.sig')
+            fi
           fi
 
           missing=0

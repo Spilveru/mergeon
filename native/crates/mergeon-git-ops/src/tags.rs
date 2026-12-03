@@ -39,8 +39,16 @@ pub fn create_tag_operation(
 ) -> MutationResult {
     let commit = commit.unwrap_or("HEAD");
     let arguments = match message.filter(|message| !message.is_empty()) {
-        Some(message) => vec!["tag", "-a", tag_name, commit, "-m", message],
-        None => vec!["tag", tag_name, commit],
+        Some(message) => vec![
+            "tag",
+            "-a",
+            "-m",
+            message,
+            "--end-of-options",
+            tag_name,
+            commit,
+        ],
+        None => vec!["tag", "--end-of-options", tag_name, commit],
     };
 
     run_tag_command(
@@ -73,7 +81,7 @@ pub fn push_tag_operation(
         repo_path,
         Operation::PushTag,
         &authenticated_git(repo_path, options.auth_token.as_deref()),
-        &["push", remote, tag_ref.as_str()],
+        &["push", "--end-of-options", remote, tag_ref.as_str()],
         format!("Pushed tag {tag_name} to {remote}."),
         MutationExtra {
             tag: Some(tag_name.to_string()),
@@ -96,7 +104,13 @@ pub fn delete_remote_tag_operation(
         repo_path,
         Operation::DeleteRemoteTag,
         &authenticated_git(repo_path, options.auth_token.as_deref()),
-        &["push", remote, "--delete", tag_ref.as_str()],
+        &[
+            "push",
+            "--delete",
+            "--end-of-options",
+            remote,
+            tag_ref.as_str(),
+        ],
         format!("Deleted tag {tag_name} on {remote}."),
         MutationExtra {
             tag: Some(tag_name.to_string()),
@@ -112,7 +126,7 @@ pub fn delete_tag_operation(repo_path: &Path, tag_name: &str) -> MutationResult 
         repo_path,
         Operation::DeleteTag,
         &git(repo_path),
-        &["tag", "-d", tag_name],
+        &["tag", "-d", "--end-of-options", tag_name],
         format!("Deleted tag {tag_name}."),
         MutationExtra {
             tag: Some(tag_name.to_string()),
@@ -128,7 +142,7 @@ pub fn checkout_tag_operation(repo_path: &Path, tag_name: &str) -> MutationResul
         ..Default::default()
     };
 
-    match raw(&git(repo_path), &["checkout", tag_name]) {
+    match raw(&git(repo_path), &["checkout", "--end-of-options", tag_name]) {
         Ok(_) => {
             let status = safe_get_status(repo_path);
             create_mutation_result(

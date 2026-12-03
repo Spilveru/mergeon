@@ -200,6 +200,13 @@ pub fn get_diff(
     })
 }
 
+fn reject_option_commit_hash(commit_hash: &str) -> Inner<()> {
+    if commit_hash.trim().starts_with('-') {
+        return Err(format!("Invalid commit hash '{commit_hash}'.").into());
+    }
+    Ok(())
+}
+
 /// Canal `git:getCommitDiff`: parche de un archivo en un commit.
 pub fn get_commit_diff(
     repo_path: &Path,
@@ -208,6 +215,7 @@ pub fn get_commit_diff(
     options: &DiffOptions,
 ) -> QueryResult<DiffPayload> {
     read("Failed to get commit diff", || {
+        reject_option_commit_hash(commit_hash)?;
         let git = exec::open(repo_path)?;
         let normalized_path = normalize_repository_file_path(repo_path, file_path)?;
         // `--format=` deja fuera la cabecera del commit: autor, fecha y mensaje ya
@@ -215,7 +223,7 @@ pub fn get_commit_diff(
         // si fueran líneas del archivo.
         let mut args = vec!["show", "--format=", MERGE_DIFF_ARG, "-M"];
         options.push_args(&mut args);
-        args.extend([commit_hash, "--", &normalized_path]);
+        args.extend(["--end-of-options", commit_hash, "--", &normalized_path]);
         let payload = git_diff_payload(&git, &args)?;
 
         // Con solo la ruta nueva en el pathspec git no ve el renombre y lo
@@ -234,6 +242,7 @@ pub fn get_commit_diff(
 
 /// La ruta de origen si `commit` renombró (o copió) algo a `path`.
 pub(crate) fn rename_source(git: &Git, commit_hash: &str, path: &str) -> Inner<Option<String>> {
+    reject_option_commit_hash(commit_hash)?;
     let output = exec::raw(
         git,
         &[
@@ -243,6 +252,7 @@ pub(crate) fn rename_source(git: &Git, commit_hash: &str, path: &str) -> Inner<O
             "-M",
             "--name-status",
             "-z",
+            "--end-of-options",
             commit_hash,
         ],
     )?;
@@ -360,6 +370,7 @@ fn truncate_at_last_nul(bytes: &[u8]) -> String {
 /// Canal `git:getCommitFiles`: archivos tocados por un commit.
 pub fn get_commit_files(repo_path: &Path, commit_hash: &str) -> QueryResult<Vec<FileChange>> {
     read("Failed to get commit files", || {
+        reject_option_commit_hash(commit_hash)?;
         let git = exec::open(repo_path)?;
 
         let status_args = [
@@ -368,6 +379,7 @@ pub fn get_commit_files(repo_path: &Path, commit_hash: &str) -> QueryResult<Vec<
             "-z",
             "--pretty=format:",
             MERGE_DIFF_ARG,
+            "--end-of-options",
             commit_hash,
         ];
         let capped_status = git.exec_capped(status_args, MAX_COMMIT_FILES_BYTES)?;
@@ -386,6 +398,7 @@ pub fn get_commit_files(repo_path: &Path, commit_hash: &str) -> QueryResult<Vec<
             "-z",
             "--pretty=format:",
             MERGE_DIFF_ARG,
+            "--end-of-options",
             commit_hash,
         ];
         let capped_stats = git.exec_capped(stats_args, MAX_COMMIT_FILES_BYTES)?;
@@ -870,5 +883,20 @@ mod tests {
         assert!(!options.whole_file);
         let options: DiffOptions = serde_json::from_str(r#"{"wholeFile":true}"#).unwrap();
         assert!(options.whole_file);
+    }
+
+    #[test]
+    fn rejects_option_injection_in_commit_hash_for_diff_and_files() {
+        let repo = TestRepo::new();
+        repo.commit_file("file.txt", "base\n", "base");
+        let output_target = repo.path.join("pwned-diff-output");
+        let flag = format!("--output={}", output_target.display());
+
+        assert!(get_commit_diff(&repo.path, &flag, "file.txt", &DiffOptions::default()).is_err());
+        assert!(get_commit_files(&repo.path, &flag).is_err());
+        assert!(
+            !output_target.exists(),
+            "git show must never interpret commit_hash as --output"
+        );
     }
 }
