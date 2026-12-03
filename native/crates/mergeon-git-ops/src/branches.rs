@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::exec::{OperationOutcome, authenticated_git, git, raw};
+use crate::exec::{OperationOutcome, authenticated_git, git, raw, reject_option_like_arg};
 use crate::messages::{
     capitalize, is_already_up_to_date, js_trim, normalize_branch_name, normalize_success_message,
 };
@@ -15,10 +15,8 @@ use crate::types::{Code, MutationResult, Operation, Outcome};
 /// `checkoutOperation`: cambia a una rama, o a un commit con HEAD desanclado.
 pub fn checkout_operation(repo_path: &Path, reference: &str) -> MutationResult {
     let run = || -> OperationOutcome<MutationResult> {
-        raw(
-            &git(repo_path),
-            &["checkout", "--end-of-options", reference],
-        )?;
+        reject_option_like_arg(reference, "reference")?;
+        raw(&git(repo_path), &["checkout", reference])?;
         let status = safe_get_status(repo_path);
         let current = normalize_branch_name(status.current.as_deref());
 
@@ -66,6 +64,8 @@ pub fn checkout_remote_branch_operation(repo_path: &Path, remote_branch: &str) -
         .unwrap_or_default();
 
     let run = || -> OperationOutcome<MutationResult> {
+        reject_option_like_arg(local_branch_name, "branch name")?;
+        reject_option_like_arg(remote_branch, "remote branch")?;
         raw(
             &git(repo_path),
             &[
@@ -73,7 +73,6 @@ pub fn checkout_remote_branch_operation(repo_path: &Path, remote_branch: &str) -
                 "-b",
                 local_branch_name,
                 "--track",
-                "--end-of-options",
                 remote_branch,
             ],
         )?;
@@ -133,17 +132,25 @@ pub fn create_branch_operation(
         let git = git(repo_path);
         let target = target_branch.as_str();
         match (checkout_after_create, base_reference.is_empty()) {
-            (true, false) => raw(
-                &git,
-                &["checkout", "-b", target, "--end-of-options", base_reference],
-            )?,
-            (true, true) => raw(&git, &["checkout", "-b", target])?,
-            (false, false) => raw(
-                &git,
-                &["branch", "-v", "--end-of-options", target, base_reference],
-            )?,
-            (false, true) => raw(&git, &["branch", "-v", "--end-of-options", target])?,
-        };
+            (true, false) => {
+                reject_option_like_arg(target, "branch name")?;
+                reject_option_like_arg(base_reference, "base reference")?;
+                raw(&git, &["checkout", "-b", target, base_reference])?;
+            }
+            (true, true) => {
+                reject_option_like_arg(target, "branch name")?;
+                raw(&git, &["checkout", "-b", target])?;
+            }
+            (false, false) => {
+                raw(
+                    &git,
+                    &["branch", "-v", "--end-of-options", target, base_reference],
+                )?;
+            }
+            (false, true) => {
+                raw(&git, &["branch", "-v", "--end-of-options", target])?;
+            }
+        }
         Ok(())
     };
 

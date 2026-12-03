@@ -525,7 +525,9 @@ fn blocks_branch_mutations_when_required_arguments_are_missing() {
 fn branch_operations_do_not_parse_option_like_names_as_flags() {
     let (_root, repo_path) = create_repository();
 
+    assert!(!checkout_operation(&repo_path, "--force").success);
     assert!(!create_branch_operation(&repo_path, "--force", None, false).success);
+    assert!(!create_branch_operation(&repo_path, "--force", None, true).success);
     assert!(!create_branch_operation(&repo_path, "safe", Some("--orphan"), true).success);
     assert!(!delete_branch_operation(&repo_path, "--all").success);
     assert!(!fast_forward_branch_operation(&repo_path, "main", "--no-ff").success);

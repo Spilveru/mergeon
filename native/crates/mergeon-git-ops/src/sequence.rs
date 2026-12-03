@@ -4,7 +4,7 @@
 use mergeon_gitcmd::{OperationType, detect_operation_state, get_structured_status};
 use std::path::Path;
 
-use crate::exec::{OperationOutcome, exec_checked, git, raw};
+use crate::exec::{OperationOutcome, exec_checked, git, raw, reject_option_like_arg};
 use crate::messages::{
     capitalize, clean_message, has_conflict_output, is_already_up_to_date, is_continue_blocked,
     normalize_branch_name, normalize_success_message,
@@ -33,7 +33,8 @@ fn merge_inner(
         .filter(|branch| !branch.is_empty())
     {
         Some(branch) => {
-            raw(&git, &["checkout", "--end-of-options", branch])?;
+            reject_option_like_arg(branch, "branch name")?;
+            raw(&git, &["checkout", branch])?;
             *target_branch = Some(branch.to_string());
         }
         None => {
@@ -138,7 +139,8 @@ fn run_on_current_branch(
         if let Some(target) = target_branch.filter(|target| !target.is_empty())
             && current_branch.as_deref() != Some(target)
         {
-            raw(&git, &["checkout", "--end-of-options", target])?;
+            reject_option_like_arg(target, "branch name")?;
+            raw(&git, &["checkout", target])?;
             current_branch = Some(target.to_string());
         }
         raw(&git, arguments).map_err(Into::into)

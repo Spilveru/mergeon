@@ -61,6 +61,18 @@ impl From<std::io::Error> for OperationError {
 
 pub(crate) type OperationOutcome<T> = Result<T, OperationError>;
 
+/// Rechaza argumentos posicionales que empiecen por `-` en comandos de Git que
+/// no admiten `--end-of-options` en todas las versiones (como `git checkout` en
+/// Git <= 2.43, donde `--end-of-options` se interpreta como pathspec).
+pub(crate) fn reject_option_like_arg(value: &str, kind: &str) -> OperationOutcome<()> {
+    if value.starts_with('-') {
+        return Err(OperationError::new(format!(
+            "Invalid {kind} '{value}': names starting with '-' are not allowed."
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 thread_local! {
     /// Entorno extra para los git que crea este crate en el hilo del test.

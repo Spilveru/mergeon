@@ -1368,3 +1368,78 @@ fn symlinked_repo_paths_share_the_same_mutation_queue() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn linked_worktrees_serialize_without_coalescing_identical_request_keys() {
+    let root = std::env::temp_dir().join(format!(
+        "mergeon-gate-wt-dedup-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let main_repo = root.join("main-repo");
+    let wt_gitdir = main_repo.join(".git").join("worktrees").join("feat");
+    let linked_wt = root.join("linked-wt");
+    std::fs::create_dir_all(&wt_gitdir).unwrap();
+    std::fs::create_dir_all(&linked_wt).unwrap();
+    std::fs::write(
+        linked_wt.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )
+    .unwrap();
+    std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+
+    let gate = RepositoryMutationGate::new();
+    let order = Order::default();
+    let first = Deferred::default();
+    let (started, first_started) = mpsc::channel();
+
+    let main_pull = gate.enqueue(
+        &main_repo,
+        Some("pull:{\"remote\":\"origin\"}"),
+        MutationOptions::new(),
+        {
+            let (order, first) = (order.clone(), first.clone());
+            move || {
+                order.push("main:start");
+                let _ = started.send(());
+                first.wait();
+                order.push("main:end");
+                "main-pull"
+            }
+        },
+    );
+
+    first_started.recv_timeout(WAIT).unwrap();
+
+    let wt_pull = gate.enqueue(
+        &linked_wt,
+        Some("pull:{\"remote\":\"origin\"}"),
+        MutationOptions::new(),
+        {
+            let order = order.clone();
+            move || {
+                order.push("wt:start");
+                order.push("wt:end");
+                "wt-pull"
+            }
+        },
+    );
+
+    // Same common-dir queue -> waits for main_pull, but distinct worktree -> NOT coalesced.
+    assert!(!wt_pull.is_coalesced());
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(order.snapshot(), ["main:start"]);
+
+    first.resolve();
+    assert_eq!(main_pull.wait(), Ok("main-pull"));
+    assert_eq!(wt_pull.wait(), Ok("wt-pull"));
+    assert_eq!(
+        order.snapshot(),
+        ["main:start", "main:end", "wt:start", "wt:end"]
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

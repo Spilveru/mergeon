@@ -624,8 +624,11 @@ enum JobResult {
 
 type Job = Box<dyn FnOnce() -> JobResult + Send>;
 
-/// Solicitudes idénticas: misma clave y mismo tipo de resultado.
-type RequestKey = (String, TypeId);
+/// Solicitudes idénticas dentro del mismo worktree: ruta canónica del worktree,
+/// clave de solicitud y mismo tipo de resultado. Dos worktrees enlazados del
+/// mismo repo comparten cola (serialización por `git-common-dir`), pero no
+/// deduplican entre sí operaciones con distinta copia de trabajo (p. ej. `pull`).
+type RequestKey = (String, String, TypeId);
 
 struct ActiveRequest {
     entry_id: u64,
@@ -776,6 +779,15 @@ impl Inner {
         match &self.normalize_key {
             Some(normalize_key) => normalize_key(repo_path),
             None => canonical_git_common_dir(repo_path)
+                .to_string_lossy()
+                .into_owned(),
+        }
+    }
+
+    fn worktree_key(&self, repo_path: &Path) -> String {
+        match &self.normalize_key {
+            Some(normalize_key) => normalize_key(repo_path),
+            None => canonical_or_resolved(repo_path)
                 .to_string_lossy()
                 .into_owned(),
         }
@@ -1331,9 +1343,10 @@ impl RepositoryMutationGate {
         let inner = &self.inner;
         let repo_path = repo_path.as_ref();
         let key = inner.queue_key(repo_path);
+        let worktree_key = inner.worktree_key(repo_path);
         let request_key: Option<RequestKey> = request_key
             .filter(|request_key| !request_key.is_empty())
-            .map(|request_key| (request_key.to_string(), TypeId::of::<T>()));
+            .map(|request_key| (worktree_key, request_key.to_string(), TypeId::of::<T>()));
         let operation_id = options.operation_id.filter(|id| !id.is_empty());
         let slot = Arc::new(Slot::<T>::new());
 

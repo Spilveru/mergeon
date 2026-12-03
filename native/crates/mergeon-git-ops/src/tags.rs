@@ -3,7 +3,7 @@
 use mergeon_gitcmd::Git;
 use std::path::Path;
 
-use crate::exec::{authenticated_git, git, raw};
+use crate::exec::{authenticated_git, git, raw, reject_option_like_arg};
 use crate::results::{
     MutationExtra, MutationPayload, build_mutation_error_result, create_mutation_result,
     finalize_mutation_result, safe_get_status,
@@ -142,7 +142,11 @@ pub fn checkout_tag_operation(repo_path: &Path, tag_name: &str) -> MutationResul
         ..Default::default()
     };
 
-    match raw(&git(repo_path), &["checkout", "--end-of-options", tag_name]) {
+    if let Err(error) = reject_option_like_arg(tag_name, "tag name") {
+        return build_mutation_error_result(repo_path, Operation::CheckoutTag, &error, extra);
+    }
+
+    match raw(&git(repo_path), &["checkout", tag_name]) {
         Ok(_) => {
             let status = safe_get_status(repo_path);
             create_mutation_result(
