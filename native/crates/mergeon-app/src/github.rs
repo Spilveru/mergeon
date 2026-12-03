@@ -390,6 +390,25 @@ impl AppModel {
             .is_some_and(|account| account.requires_reconnect)
     }
 
+    /// Marca la cuenta activa de GitHub como `requires_reconnect = true` tras
+    /// un fallo de autenticación HTTP contra `github.com` y lo persiste.
+    /// Devuelve `true` si la cuenta activa existía y pasó a requerir reconexión.
+    pub(crate) fn mark_active_github_account_requires_reconnect(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(account) = self.active_github_account().cloned() else {
+            return false;
+        };
+        if account.token.is_empty() || account.requires_reconnect {
+            return false;
+        }
+        let mut updates = to_object(&account);
+        updates.insert("requiresReconnect".to_string(), json!(true));
+        self.update_account(&account.id, &updates, cx);
+        true
+    }
+
     /// `authServiceAvailable`: GitHub respondió la última vez que se le
     /// preguntó.
     pub fn auth_service_available(&self) -> bool {

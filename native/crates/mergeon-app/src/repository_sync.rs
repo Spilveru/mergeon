@@ -207,6 +207,17 @@ impl AppModel {
             .remove_prefix(&format!("{repo_id}:"));
     }
 
+    /// Limpia las entradas de sincronización asociadas a un repositorio que se
+    /// cierra definitivamente.
+    pub(crate) fn clear_repository_sync_state(&mut self, repo_id: &str) {
+        self.sync.read_generations.remove(repo_id);
+        let prefix = format!("{repo_id}:");
+        self.sync.in_flight_section_reads.remove_prefix(&prefix);
+        self.sync
+            .started_reads
+            .retain(|key, _| !key.starts_with(&prefix));
+    }
+
     /// `canApplyRead`: la lectura sigue siendo de la generación actual y el
     /// repositorio sigue abierto.
     fn can_apply_read(&self, repo_id: &str, read_generation: u64) -> bool {

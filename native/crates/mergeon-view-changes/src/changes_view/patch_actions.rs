@@ -108,14 +108,48 @@ impl ChangesView {
             return;
         }
 
+        // Impedir doble confirmación concurrente o descarte mientras hay una
+        // mutación/undo en curso.
+        if self.pending_patch_confirm
+            || self.is_interaction_locked()
+            || self.is_repo_mutation_blocked(cx)
+        {
+            return;
+        }
+        let expected_diff_request = self.diff_request;
+        let expected_diff = self.file_diff.clone();
+        let expected_path = file.path.clone();
+        let expected_index = file.index.clone();
+        let expected_working_dir = file.working_dir.clone();
+        self.pending_patch_confirm = true;
+
         let confirmed = self
             .model
             .update(cx, |model, cx| model.confirm(scope.confirm(&file.path), cx));
         cx.spawn(async move |this, cx| {
-            if !confirmed.await {
-                return;
-            }
+            let confirmed = confirmed.await;
             this.update(cx, |this, cx| {
+                this.pending_patch_confirm = false;
+                if !confirmed {
+                    return;
+                }
+                let unchanged = this.diff_request == expected_diff_request
+                    && this.file_diff == expected_diff
+                    && this.repo_path(cx).as_deref() == Some(repo_path.as_str())
+                    && this.selected_file.as_ref().is_some_and(|current| {
+                        current.path == expected_path
+                            && current.index == expected_index
+                            && current.working_dir == expected_working_dir
+                    });
+                if !unchanged {
+                    this.model.update(cx, |model, cx| {
+                        model.notify_warning(
+                            "The diff changed while waiting for confirmation. Review the updated diff and try again.",
+                            cx,
+                        );
+                    });
+                    return;
+                }
                 this.run_patch(action, repo_path, file.path, patch, cx);
             })
             .ok();

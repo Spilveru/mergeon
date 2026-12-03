@@ -158,6 +158,7 @@ pub struct ChangesView {
     loading_diff: bool,
     push_after_commit: bool,
     is_resolving_conflict: bool,
+    pending_patch_confirm: bool,
     busy_action: Option<BusyAction>,
     amend: bool,
     last_commit: Option<Commit>,
@@ -244,6 +245,7 @@ struct ShownModelState {
     file_list_width: f64,
     diff_preferences: DiffPreferences,
     lifecycle: RepoLifecycleState,
+    mutation_blocked: bool,
     conflict_state: ConflictState,
     operation_in_progress: Option<&'static str>,
     head_short_hash: Option<String>,
@@ -432,6 +434,7 @@ impl ChangesView {
             loading_diff: false,
             push_after_commit: false,
             is_resolving_conflict: false,
+            pending_patch_confirm: false,
             busy_action: None,
             amend: false,
             last_commit: None,
@@ -678,6 +681,12 @@ impl ChangesView {
             logic::staged_count(&self.files),
             self.amend,
         ) && !self.is_interaction_locked()
+            && !self.is_repo_mutation_blocked(cx)
+    }
+
+    fn is_repo_mutation_blocked(&self, cx: &App) -> bool {
+        self.repo_path(cx)
+            .is_some_and(|path| self.model.read(cx).is_mutation_blocked(&path))
     }
 
     /// El visor de diffs que aloja, para consultar lo que pinta.
@@ -804,6 +813,8 @@ impl ChangesView {
             lifecycle: repository
                 .map(|repository| repository.repo_lifecycle_state)
                 .unwrap_or_default(),
+            mutation_blocked: repository
+                .is_some_and(|repository| model.is_mutation_blocked(&repository.path)),
             conflict_state: repository
                 .map(|repository| repository.conflict_state.clone())
                 .unwrap_or_default(),
@@ -2047,7 +2058,7 @@ impl ChangesView {
         cx: &mut Context<Self>,
         flow: impl AsyncFnOnce(WeakEntity<Self>, &mut AsyncApp) + 'static,
     ) {
-        if self.is_interaction_locked() {
+        if self.is_interaction_locked() || self.is_repo_mutation_blocked(cx) {
             return;
         }
         self.busy_action = Some(action);
@@ -2654,7 +2665,7 @@ impl ChangesView {
                 let push_result = model
                     .update(cx, |model, cx| {
                         let options = PushOptions {
-                            remote: "origin".to_string(),
+                            remote: model.default_remote_name_for(repo_id.as_str()),
                             auth_token: model.git_auth_token(),
                             ..Default::default()
                         };
@@ -3274,7 +3285,8 @@ impl ChangesView {
             &self.commit_message(cx),
             logic::staged_count(&self.files),
             self.amend,
-        ) && !self.is_interaction_locked();
+        ) && !self.is_interaction_locked()
+            && !shown.mutation_blocked;
         let commit_busy = self.busy_action.is_some_and(BusyAction::is_commit);
 
         let staged_count = logic::staged_count(&self.files);
@@ -3289,7 +3301,7 @@ impl ChangesView {
             .push_after_commit(self.push_after_commit)
             .committable(committable)
             .busy(commit_busy)
-            .disabled(self.is_interaction_locked() && !commit_busy)
+            .disabled((self.is_interaction_locked() || shown.mutation_blocked) && !commit_busy)
             .staged_count(staged_count)
             .branch(branch)
             .upstream(upstream)

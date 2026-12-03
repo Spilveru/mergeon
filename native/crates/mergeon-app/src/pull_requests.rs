@@ -203,6 +203,9 @@ pub(crate) struct PullRequestsState {
     watch: Option<PullRequestWatch>,
     refreshes: usize,
     generations: u64,
+    /// Época de la cuenta activa: sube al cambiar de cuenta para descartar
+    /// respuestas en vuelo que pertenecerían a la cuenta anterior.
+    account_generation: u64,
 }
 
 impl std::fmt::Debug for PullRequestsState {
@@ -592,6 +595,7 @@ impl AppModel {
         if previous.account != key.account {
             // Otra cuenta ve otras cosas: se empieza de cero.
             let state = &mut self.github.pull_requests;
+            state.account_generation += 1;
             state.repos.clear();
             if let Some(account) = &previous.account {
                 state.caches.remove(account);
@@ -642,6 +646,21 @@ impl AppModel {
         } else {
             self.ensure_pull_requests(&repo_id, cx);
         }
+    }
+
+    /// La cuenta activa y época siguen siendo las mismas con las que arrancó el
+    /// refresco (evita escribir respuestas en vuelo de la cuenta anterior).
+    fn is_pull_request_account_current(
+        &self,
+        expected_generation: u64,
+        expected_account: Option<&str>,
+    ) -> bool {
+        self.github.pull_requests.account_generation == expected_generation
+            && self
+                .pull_request_auth()
+                .as_ref()
+                .map(|(account, _)| account.as_str())
+                == expected_account
     }
 
     /// Cambia el estado de un repositorio y avisa solo si cambió lo que se
@@ -695,6 +714,7 @@ impl AppModel {
                 .and_then(|branch| branch.upstream.clone())
         });
         let auth = self.pull_request_auth();
+        let account_key = auth.as_ref().map(|(account, _)| account.clone());
         let now = cx.background_executor().now();
 
         let state = &mut self.github.pull_requests;
@@ -716,6 +736,7 @@ impl AppModel {
         {
             return Task::ready(());
         }
+        let account_generation = state.account_generation;
         state.in_flight.insert(repo_id.clone());
         state.refreshes += 1;
         let cache = auth.as_ref().map(|(account, _)| {
@@ -735,43 +756,72 @@ impl AppModel {
             let target = remotes.ok().and_then(|remotes| {
                 pick_github_remote(&remotes, current_branch.as_deref(), upstream.as_deref())
             });
-            let client = this.read_with(cx, |this, _| this.backend.github().clone());
+            let (client, still_current) = this.read_with(cx, |this, _| {
+                (
+                    this.backend.github().clone(),
+                    this.is_pull_request_account_current(
+                        account_generation,
+                        account_key.as_deref(),
+                    ),
+                )
+            });
 
-            let outcome = match (target, auth, cache) {
-                (None, _, _) => {
-                    this.update(cx, |this, cx| {
-                        this.update_pull_requests(&repo_id, cx, |state| {
-                            *state = RepoPullRequests {
-                                availability: PullRequestsAvailability::NotGitHub,
-                                fetched_at: Some(now),
-                                generation: state.generation,
-                                ..Default::default()
-                            };
+            let outcome = if !still_current {
+                None
+            } else {
+                match (target, auth, cache) {
+                    (None, _, _) => {
+                        this.update(cx, |this, cx| {
+                            if !this.is_pull_request_account_current(
+                                account_generation,
+                                account_key.as_deref(),
+                            ) {
+                                return;
+                            }
+                            this.update_pull_requests(&repo_id, cx, |state| {
+                                *state = RepoPullRequests {
+                                    availability: PullRequestsAvailability::NotGitHub,
+                                    fetched_at: Some(now),
+                                    generation: state.generation,
+                                    ..Default::default()
+                                };
+                            });
                         });
-                    });
-                    None
-                }
-                (Some((remote, _)), None, _) | (Some((remote, _)), _, None) => {
-                    this.update(cx, |this, cx| {
-                        this.update_pull_requests(&repo_id, cx, |state| {
-                            *state = RepoPullRequests {
-                                availability: PullRequestsAvailability::SignedOut,
-                                remote: Some(remote),
-                                fetched_at: Some(now),
-                                generation: state.generation,
-                                ..Default::default()
-                            };
+                        None
+                    }
+                    (Some((remote, _)), None, _) | (Some((remote, _)), _, None) => {
+                        this.update(cx, |this, cx| {
+                            if !this.is_pull_request_account_current(
+                                account_generation,
+                                account_key.as_deref(),
+                            ) {
+                                return;
+                            }
+                            this.update_pull_requests(&repo_id, cx, |state| {
+                                *state = RepoPullRequests {
+                                    availability: PullRequestsAvailability::SignedOut,
+                                    remote: Some(remote),
+                                    fetched_at: Some(now),
+                                    generation: state.generation,
+                                    ..Default::default()
+                                };
+                            });
                         });
-                    });
-                    None
-                }
-                (Some((remote, head)), Some((_, token)), Some(cache)) => {
-                    Some((remote, head, token, cache))
+                        None
+                    }
+                    (Some((remote, head)), Some((_, token)), Some(cache)) => {
+                        Some((remote, head, token, cache))
+                    }
                 }
             };
 
             if let Some((remote, head, token, cache)) = outcome {
-                this.update(cx, |this, cx| {
+                let proceed = this.update(cx, |this, cx| {
+                    if !this
+                        .is_pull_request_account_current(account_generation, account_key.as_deref())
+                    {
+                        return false;
+                    }
                     this.update_pull_requests(&repo_id, cx, |state| {
                         let was_available = state.availability
                             == PullRequestsAvailability::Available
@@ -785,95 +835,110 @@ impl AppModel {
                         state.remote = Some(remote.clone());
                         state.loading = !was_available;
                     });
+                    true
                 });
 
-                let overview = {
-                    let client = client.clone();
-                    let token = token.clone();
-                    let remote = remote.clone();
-                    let cache = cache.clone();
-                    let head = head.clone();
-                    let local_branch = current_branch.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            fetch_overview(
-                                &client,
-                                &token,
-                                &remote,
-                                head.as_ref(),
-                                local_branch.as_deref(),
-                                &cache,
-                            )
-                        })
-                        .await
-                };
-                let branch_name = current_branch.clone();
-                let detailed = this.update(cx, |this, cx| {
-                    let finished_at = cx.background_executor().now();
-                    let mut detailed = None;
-                    this.update_pull_requests(&repo_id, cx, |state| {
-                        state.loading = false;
-                        state.fetched_at = Some(finished_at);
-                        match overview {
-                            Ok(overview) => {
-                                let mut pulls = merge_pulls(&state.pulls, overview.pulls);
-                                if let Some(current) = &overview.current
-                                    && let Some(item) = pulls
-                                        .iter_mut()
-                                        .find(|item| item.pull.number == current.pull.number)
-                                {
-                                    *item = current.clone();
-                                }
-                                let wanted: Vec<GitHubPullRequest> = pulls
-                                    .iter()
-                                    .take(MAX_DETAILED_PULL_REQUESTS)
-                                    .filter(|item| {
-                                        overview.current.as_ref().is_none_or(|current| {
-                                            current.pull.number != item.pull.number
-                                        })
-                                    })
-                                    .map(|item| item.pull.clone())
-                                    .collect();
-                                state.pulls = pulls.into();
-                                state.current = overview.current;
-                                state.current_branch = branch_name;
-                                state.error = None;
-                                state.rate_limited_until = None;
-                                detailed = Some(wanted);
-                            }
-                            Err(error) => apply_error(state, &error, &cache),
-                        }
-                    });
-                    detailed
-                });
-
-                if let Some(wanted) = detailed.filter(|wanted| !wanted.is_empty()) {
-                    let repository = remote.repository.clone();
-                    let (details, error) = {
+                if proceed {
+                    let overview = {
+                        let client = client.clone();
+                        let token = token.clone();
+                        let remote = remote.clone();
                         let cache = cache.clone();
+                        let head = head.clone();
+                        let local_branch = current_branch.clone();
                         cx.background_executor()
                             .spawn(async move {
-                                fetch_details(&client, &token, &repository, &wanted, &cache)
+                                fetch_overview(
+                                    &client,
+                                    &token,
+                                    &remote,
+                                    head.as_ref(),
+                                    local_branch.as_deref(),
+                                    &cache,
+                                )
                             })
                             .await
                     };
-                    this.update(cx, |this, cx| {
+                    let branch_name = current_branch.clone();
+                    let detailed = this.update(cx, |this, cx| {
+                        if !this.is_pull_request_account_current(
+                            account_generation,
+                            account_key.as_deref(),
+                        ) {
+                            return None;
+                        }
+                        let finished_at = cx.background_executor().now();
+                        let mut detailed = None;
                         this.update_pull_requests(&repo_id, cx, |state| {
-                            let mut pulls = state.pulls.to_vec();
-                            for (number, sha, checks, review) in details {
-                                if let Some(item) = pulls.iter_mut().find(|item| {
-                                    item.pull.number == number && item.pull.head_sha == sha
-                                }) {
-                                    item.checks = checks;
-                                    item.review = review;
+                            state.loading = false;
+                            state.fetched_at = Some(finished_at);
+                            match overview {
+                                Ok(overview) => {
+                                    let mut pulls = merge_pulls(&state.pulls, overview.pulls);
+                                    if let Some(current) = &overview.current
+                                        && let Some(item) = pulls
+                                            .iter_mut()
+                                            .find(|item| item.pull.number == current.pull.number)
+                                    {
+                                        *item = current.clone();
+                                    }
+                                    let wanted: Vec<GitHubPullRequest> = pulls
+                                        .iter()
+                                        .take(MAX_DETAILED_PULL_REQUESTS)
+                                        .filter(|item| {
+                                            overview.current.as_ref().is_none_or(|current| {
+                                                current.pull.number != item.pull.number
+                                            })
+                                        })
+                                        .map(|item| item.pull.clone())
+                                        .collect();
+                                    state.pulls = pulls.into();
+                                    state.current = overview.current;
+                                    state.current_branch = branch_name;
+                                    state.error = None;
+                                    state.rate_limited_until = None;
+                                    detailed = Some(wanted);
                                 }
-                            }
-                            state.pulls = pulls.into();
-                            if let Some(error) = error {
-                                apply_error(state, &error, &cache);
+                                Err(error) => apply_error(state, &error, &cache),
                             }
                         });
+                        detailed
                     });
+
+                    if let Some(wanted) = detailed.filter(|wanted| !wanted.is_empty()) {
+                        let repository = remote.repository.clone();
+                        let (details, error) = {
+                            let cache = cache.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    fetch_details(&client, &token, &repository, &wanted, &cache)
+                                })
+                                .await
+                        };
+                        this.update(cx, |this, cx| {
+                            if !this.is_pull_request_account_current(
+                                account_generation,
+                                account_key.as_deref(),
+                            ) {
+                                return;
+                            }
+                            this.update_pull_requests(&repo_id, cx, |state| {
+                                let mut pulls = state.pulls.to_vec();
+                                for (number, sha, checks, review) in details {
+                                    if let Some(item) = pulls.iter_mut().find(|item| {
+                                        item.pull.number == number && item.pull.head_sha == sha
+                                    }) {
+                                        item.checks = checks;
+                                        item.review = review;
+                                    }
+                                }
+                                state.pulls = pulls.into();
+                                if let Some(error) = error {
+                                    apply_error(state, &error, &cache);
+                                }
+                            });
+                        });
+                    }
                 }
             }
 

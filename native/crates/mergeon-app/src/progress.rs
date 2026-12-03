@@ -141,6 +141,15 @@ impl AppModel {
             .retain(|active| active.toast.id != *id);
     }
 
+    /// Descarta todos los avisos de progreso activos (p. ej. al reiniciar sesión).
+    pub(crate) fn clear_progress_toasts(&mut self, cx: &mut Context<Self>) {
+        let active = std::mem::take(&mut self.progress_toasts.active);
+        for entry in active {
+            self.dismiss_toast(&entry.toast.id, cx);
+        }
+        self.progress_toasts = ProgressToasts::default();
+    }
+
     /// Avisos de progreso abiertos (para tests y diagnósticos).
     pub fn active_progress_toasts(&self) -> Vec<ProgressToast> {
         self.progress_toasts

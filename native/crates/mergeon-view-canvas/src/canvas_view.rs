@@ -534,9 +534,7 @@ impl CanvasView {
                 self.snapshot.branches = branches;
                 self.snapshot.commits = commits;
                 self.snapshot.working_tree = working_tree;
-                if !worktrees.is_empty() {
-                    self.snapshot.worktrees = worktrees;
-                }
+                self.snapshot.worktrees = worktrees;
                 self.snapshot.timestamp_ms = timestamp_ms;
                 self.has_loaded_snapshot = true;
                 self.rebuild_scene();

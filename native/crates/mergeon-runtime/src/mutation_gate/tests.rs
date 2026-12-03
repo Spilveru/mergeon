@@ -1245,3 +1245,126 @@ fn operations_without_id_or_listener_have_no_progress_sink() {
     assert!(!has_sink);
     assert_eq!(published.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn linked_worktree_and_main_repo_share_the_same_mutation_queue() {
+    let root = std::env::temp_dir().join(format!(
+        "mergeon-gate-wt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let main_repo = root.join("main-repo");
+    let wt_gitdir = main_repo.join(".git").join("worktrees").join("feature");
+    let linked_wt = root.join("feature-wt");
+    std::fs::create_dir_all(&wt_gitdir).unwrap();
+    std::fs::create_dir_all(&linked_wt).unwrap();
+    std::fs::write(
+        linked_wt.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )
+    .unwrap();
+    std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+
+    let gate = RepositoryMutationGate::new();
+    let order = Order::default();
+    let first = Deferred::default();
+    let (started, first_started) = mpsc::channel();
+
+    let first_run = gate.enqueue(&main_repo, None, MutationOptions::new(), {
+        let (order, first) = (order.clone(), first.clone());
+        move || {
+            order.push("main:start");
+            let _ = started.send(());
+            first.wait();
+            order.push("main:end");
+            "main"
+        }
+    });
+
+    first_started.recv_timeout(WAIT).unwrap();
+
+    let second_run = gate.enqueue(&linked_wt, None, MutationOptions::new(), {
+        let order = order.clone();
+        move || {
+            order.push("wt:start");
+            order.push("wt:end");
+            "wt"
+        }
+    });
+
+    // Mientras `main_repo` sigue activo, `linked_wt` debe esperar en la misma cola.
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(order.snapshot(), ["main:start"]);
+
+    first.resolve();
+    assert_eq!(first_run.wait(), Ok("main"));
+    assert_eq!(second_run.wait(), Ok("wt"));
+    assert_eq!(
+        order.snapshot(),
+        ["main:start", "main:end", "wt:start", "wt:end"]
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_repo_paths_share_the_same_mutation_queue() {
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!(
+        "mergeon-gate-sym-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let real_repo = root.join("real-repo");
+    let link_repo = root.join("link-repo");
+    std::fs::create_dir_all(real_repo.join(".git")).unwrap();
+    symlink(&real_repo, &link_repo).unwrap();
+
+    let gate = RepositoryMutationGate::new();
+    let order = Order::default();
+    let first = Deferred::default();
+    let (started, first_started) = mpsc::channel();
+
+    let first_run = gate.enqueue(&real_repo, None, MutationOptions::new(), {
+        let (order, first) = (order.clone(), first.clone());
+        move || {
+            order.push("real:start");
+            let _ = started.send(());
+            first.wait();
+            order.push("real:end");
+            "real"
+        }
+    });
+
+    first_started.recv_timeout(WAIT).unwrap();
+
+    let second_run = gate.enqueue(&link_repo, None, MutationOptions::new(), {
+        let order = order.clone();
+        move || {
+            order.push("link:start");
+            order.push("link:end");
+            "link"
+        }
+    });
+
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(order.snapshot(), ["real:start"]);
+
+    first.resolve();
+    assert_eq!(first_run.wait(), Ok("real"));
+    assert_eq!(second_run.wait(), Ok("link"));
+    assert_eq!(
+        order.snapshot(),
+        ["real:start", "real:end", "link:start", "link:end"]
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -227,13 +227,14 @@ pub struct ToolbarView {
 /// el modelo avisa por cualquier cosa (otra pestaña, el log, un ajuste...).
 #[derive(Debug, Clone, PartialEq)]
 struct ToolbarState {
+    repo_id: String,
     branch_label: SharedString,
     head_hash: Option<String>,
     repo_busy: bool,
     operation_state: Option<OperationState>,
     conflict_state: ConflictState,
     queue: MutationQueue,
-    busy_operation: Option<&'static str>,
+    busy_operation: Option<(String, &'static str)>,
     ahead: u32,
     behind: u32,
     /// "Undo commit 'Fix login'" / "Redo …" de lo próximo en la pila.
@@ -268,13 +269,16 @@ impl ToolbarState {
             .active_branch_entry()
             .map_or((0, 0), |branch| (branch.ahead, branch.behind));
         Some(Self {
+            repo_id: repository.id.clone(),
             branch_label: toolbar_branch_label(repository).into(),
             head_hash: toolbar_head_hash(repository),
             repo_busy: repository.repo_lifecycle_state != RepoLifecycleState::Idle,
             operation_state: repository.operation_state.clone(),
             conflict_state: repository.conflict_state.clone(),
             queue: repository.mutation_queue.clone(),
-            busy_operation: model.busy_toolbar_operation(),
+            busy_operation: model
+                .busy_toolbar_operation_for(&repository.id)
+                .map(|operation| (repository.id.clone(), operation)),
             ahead,
             behind,
             undo_label: model.undo_action_label(&repository.path, false),
@@ -803,6 +807,7 @@ impl Render for ToolbarView {
         // ventana con cada aviso suyo.
         let state = self.shown.clone();
         let Some(ToolbarState {
+            repo_id,
             branch_label,
             head_hash,
             repo_busy,
@@ -823,6 +828,15 @@ impl Render for ToolbarView {
         }) = state
         else {
             return div().into_any_element();
+        };
+        let is_action_busy = |action: ToolbarAction| -> bool {
+            action.operation().is_some_and(|op| {
+                busy_operation
+                    .as_ref()
+                    .is_some_and(|(busy_repo_id, busy_op)| {
+                        *busy_repo_id == repo_id && *busy_op == op
+                    })
+            })
         };
         let has_activity =
             OperationActivity::new(operation_state.as_ref(), Some(&conflict_state), &queue)
@@ -857,7 +871,7 @@ impl Render for ToolbarView {
             if index > 0 {
                 sync_group = sync_group.child(segment_divider(palette.border_hair));
             }
-            let busy = busy_operation == action.operation();
+            let busy = is_action_busy(action);
             let tooltip = action.tooltip(
                 &keyboard_shortcuts,
                 Some(dialog_mode),
@@ -874,7 +888,7 @@ impl Render for ToolbarView {
                 cx,
             ));
         }
-        let stash_busy = busy_operation == ToolbarAction::Stash.operation();
+        let stash_busy = is_action_busy(ToolbarAction::Stash);
         let stash_tooltip = ToolbarAction::Stash.tooltip(
             &keyboard_shortcuts,
             None,
@@ -994,7 +1008,7 @@ impl Render for ToolbarView {
             .gap(px(2.))
             .children(ICON_ACTIONS.into_iter().map(|action| {
                 let mutates = action.operation().is_some();
-                let busy = mutates && busy_operation == action.operation();
+                let busy = mutates && is_action_busy(action);
                 Self::icon_button(
                     action,
                     busy,

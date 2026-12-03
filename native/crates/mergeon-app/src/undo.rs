@@ -968,6 +968,17 @@ pub fn action_label(label: &str, redo: bool) -> String {
     format!("{} {label}", if redo { "Redo" } else { "Undo" })
 }
 
+fn in_progress_undo_message(label: &str, verb: &str) -> String {
+    let what = label.trim().to_lowercase();
+    if what.is_empty() {
+        format!("Finish or abort the operation in progress before you {verb}.")
+    } else if what.ends_with("in progress") {
+        format!("Finish or abort the {what} before you {verb}.")
+    } else {
+        format!("Finish or abort the {what} in progress before you {verb}.")
+    }
+}
+
 /// Los movimientos de HEAD de unos pasos que podrían quitar commits
 /// publicados: (rama, desde, hasta).
 fn head_moves(steps: &[UndoStep]) -> Vec<(String, String, String)> {
@@ -1075,6 +1086,44 @@ impl AppModel {
         self.undo.running.contains(repo_path)
     }
 
+    /// Hay una operación de deshacer/rehacer o una mutación activa en cola para
+    /// `repo_path`: bloquea nuevas mutaciones concurrentes del working tree o
+    /// commits desde la interfaz.
+    pub fn is_mutation_blocked(&self, repo_path: &str) -> bool {
+        if self.is_undo_running(repo_path) {
+            return true;
+        }
+        self.repositories
+            .repositories
+            .iter()
+            .find(|repository| repository.path == repo_path)
+            .is_some_and(|repository| repository.mutation_queue.active.is_some())
+    }
+
+    /// El repositorio puede recibir un commit ahora (idle, sin undo ni mutación
+    /// activa en cola).
+    pub fn can_commit_repository(&self, repo_path: &str) -> bool {
+        !self.is_undo_running(repo_path)
+            && self
+                .repositories
+                .repositories
+                .iter()
+                .find(|repository| repository.path == repo_path)
+                .is_some_and(|repository| repository.can_commit())
+    }
+
+    /// El repositorio puede recibir mutaciones de archivos (stage/unstage/discard)
+    /// ahora (idle o en conflicto resoluble, sin undo ni mutación activa en cola).
+    pub fn can_mutate_working_tree(&self, repo_path: &str) -> bool {
+        !self.is_undo_running(repo_path)
+            && self
+                .repositories
+                .repositories
+                .iter()
+                .find(|repository| repository.path == repo_path)
+                .is_some_and(|repository| repository.can_mutate_files())
+    }
+
     /// Se puede deshacer (o rehacer) ahora en el repositorio activo: hay
     /// algo, no hay otro en curso ni una operación a medias.
     pub fn can_undo(&self, redo: bool) -> bool {
@@ -1082,6 +1131,7 @@ impl AppModel {
             return false;
         };
         !self.is_undo_running(&repo.path)
+            && repo.mutation_queue.active.is_none()
             && !repo
                 .operation_state
                 .as_ref()
@@ -1102,6 +1152,42 @@ impl AppModel {
             remove_dirs(dropped.into_iter().filter_map(|e| e.backup).collect(), cx);
             cx.notify();
         }
+    }
+
+    /// Olvida y elimina por completo la entrada de deshacer de un repositorio
+    /// cerrado definitivamente (borrando sus copias en disco).
+    pub(crate) fn remove_undo_history(&mut self, repo_path: &str, cx: &mut Context<Self>) {
+        let had_running = self.undo.running.remove(repo_path);
+        let Some(mut repo) = self.undo.repos.remove(repo_path) else {
+            if had_running {
+                cx.notify();
+            }
+            return;
+        };
+        repo.pending = None;
+        let dropped = repo.stack.clear();
+        let had_entries = !dropped.is_empty();
+        let dirs: Vec<PathBuf> = dropped.into_iter().filter_map(|e| e.backup).collect();
+        remove_dirs(dirs, cx);
+        if had_entries || had_running {
+            cx.notify();
+        }
+    }
+
+    /// Limpia todas las pilas de deshacer de la sesión y borra sus directorios
+    /// de respaldo en disco (usado al reiniciar la sesión).
+    pub(crate) fn clear_all_undo_history(&mut self, cx: &mut Context<Self>) {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for (_, mut repo) in self.undo.repos.drain() {
+            repo.pending = None;
+            dirs.extend(repo.stack.clear().into_iter().filter_map(|e| e.backup));
+        }
+        if let Some(root) = self.undo.backup_root.take() {
+            dirs.push(root);
+        }
+        self.undo.running.clear();
+        self.undo.next_backup = 0;
+        remove_dirs(dirs, cx);
     }
 
     /// Carpeta nueva para la copia de un descarte:
@@ -1368,15 +1454,15 @@ impl AppModel {
             .as_ref()
             .filter(|state| state.in_progress)
         {
-            let what = state.label.trim().to_lowercase();
-            let message = if what.is_empty() {
-                format!("Finish or abort the operation in progress before you {verb}.")
-            } else if what.ends_with("in progress") {
-                format!("Finish or abort the {what} before you {verb}.")
-            } else {
-                format!("Finish or abort the {what} in progress before you {verb}.")
-            };
+            let message = in_progress_undo_message(&state.label, verb);
             self.notify_info(&message, cx);
+            return Task::ready(false);
+        }
+        if repository.mutation_queue.active.is_some() {
+            self.notify_info(
+                &format!("Wait for the current operation to finish before you {verb}."),
+                cx,
+            );
             return Task::ready(false);
         }
         let Some(entry) = self
@@ -1450,17 +1536,60 @@ impl AppModel {
                 }
             }
 
-            // La entrada sale de la pila mientras corre (si cambió entre
-            // medias, no se toca nada).
-            let taken = this.update(cx, |this, _| {
-                let repo = this.undo.repos.get_mut(&repo_path)?;
-                (repo.stack.peek(redo) == Some(&entry))
+            // Revalidar estado del repositorio tras los awaits (published / confirm):
+            // pudo cerrarse, iniciar una operación en curso (merge/rebase…) o
+            // entrar una mutación activa en cola mientras esperábamos.
+            enum PreTakeCheck {
+                Ready(UndoEntry),
+                Blocked(Option<String>),
+            }
+
+            let pre_take = this.update(cx, |this, _| {
+                let Some(repository) = this
+                    .repositories
+                    .repositories
+                    .iter()
+                    .find(|repository| repository.path == repo_path)
+                else {
+                    return PreTakeCheck::Blocked(None);
+                };
+                if let Some(state) = repository
+                    .operation_state
+                    .as_ref()
+                    .filter(|state| state.in_progress)
+                {
+                    return PreTakeCheck::Blocked(Some(in_progress_undo_message(
+                        &state.label,
+                        verb,
+                    )));
+                }
+                if repository.mutation_queue.active.is_some() {
+                    return PreTakeCheck::Blocked(Some(format!(
+                        "Wait for the current operation to finish before you {verb}."
+                    )));
+                }
+                let Some(repo) = this.undo.repos.get_mut(&repo_path) else {
+                    return PreTakeCheck::Blocked(None);
+                };
+                match (repo.stack.peek(redo) == Some(&entry))
                     .then(|| repo.stack.take(redo))
                     .flatten()
+                {
+                    Some(taken) => PreTakeCheck::Ready(taken),
+                    None => PreTakeCheck::Blocked(None),
+                }
             });
-            let Some(entry) = taken else {
-                this.update(cx, |this, cx| finish(this, &repo_path, cx));
-                return false;
+            let entry = match pre_take {
+                PreTakeCheck::Ready(entry) => entry,
+                PreTakeCheck::Blocked(message) => {
+                    this.update(cx, |this, cx| {
+                        finish(this, &repo_path, cx);
+                        if let Some(message) = message {
+                            this.notify_info(&message, cx);
+                        }
+                    });
+                    return false;
+                }
             };
 
             let result = this

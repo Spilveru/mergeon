@@ -229,27 +229,29 @@ impl AppModel {
     pub fn remove_repository<'a>(&mut self, key: impl Into<RepoKey<'a>>, cx: &mut Context<Self>) {
         let previous_id = self.active_repository_id();
         let key = key.into();
-        let path = self
+        let removed = self
             .repositories
             .repository(key)
-            .map(|repository| repository.path.clone());
+            .map(|repository| (repository.id.clone(), repository.path.clone()));
         if self.repositories.remove_repository(key).is_none() {
             return;
         }
-        // Las credenciales HTTP que solo usaba esta pestaña se borran.
-        if let Some(path) = &path {
-            self.release_http_credentials(path, cx);
-        }
-        // Su resumen solo sirve al inicio, que lista los recientes y los
-        // abiertos: si no está entre los recientes ya no se verá.
-        if let Some(path) = path
-            && !self
+        if let Some((repo_id, path)) = removed {
+            // Las credenciales HTTP que solo usaba esta pestaña se borran.
+            self.release_http_credentials(&path, cx);
+            // Limpiar historial de undo (y sus backups en disco) y estado de sync.
+            self.remove_undo_history(&path, cx);
+            self.clear_repository_sync_state(&repo_id);
+            // Su resumen solo sirve al inicio, que lista los recientes y los
+            // abiertos: si no está entre los recientes ya no se verá.
+            if !self
                 .repositories
                 .recent_repositories
                 .iter()
                 .any(|recent| recent.path == path)
-        {
-            self.summaries.remove(&path);
+            {
+                self.summaries.remove(&path);
+            }
         }
 
         self.persist_workspace_session(cx).detach();

@@ -719,11 +719,65 @@ fn panic_message(payload: Box<dyn Any + Send>) -> String {
     }
 }
 
+fn canonical_or_resolved(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| resolve_path(path))
+}
+
+/// Resuelve la ruta canónica del `git-common-dir` real de un repositorio
+/// leyendo `.git` y, en worktrees enlazados, `gitdir/commondir`, sin lanzar
+/// subprocesos git.
+///
+/// Así dos symlinks al mismo repositorio o dos worktrees enlazados del mismo
+/// repositorio comparten exactamente la misma cola de mutaciones.
+fn canonical_git_common_dir(repo_path: &Path) -> PathBuf {
+    let base = canonical_or_resolved(repo_path);
+    let dot_git = base.join(".git");
+    let Ok(meta) = std::fs::metadata(&dot_git) else {
+        return base;
+    };
+    if meta.is_dir() {
+        return canonical_or_resolved(&dot_git);
+    }
+    if meta.is_file()
+        && let Ok(content) = std::fs::read_to_string(&dot_git)
+        && let Some(raw_gitdir) = content
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    {
+        let raw_path = Path::new(raw_gitdir);
+        let gitdir = if raw_path.is_relative() {
+            base.join(raw_path)
+        } else {
+            raw_path.to_path_buf()
+        };
+        let gitdir = canonical_or_resolved(&gitdir);
+        let commondir_file = gitdir.join("commondir");
+        if let Ok(common_content) = std::fs::read_to_string(&commondir_file) {
+            let common_raw = common_content.trim();
+            if !common_raw.is_empty() {
+                let common_path = Path::new(common_raw);
+                let resolved_common = if common_path.is_relative() {
+                    gitdir.join(common_path)
+                } else {
+                    common_path.to_path_buf()
+                };
+                return canonical_or_resolved(&resolved_common);
+            }
+        }
+        return gitdir;
+    }
+    base
+}
+
 impl Inner {
     fn queue_key(&self, repo_path: &Path) -> String {
         match &self.normalize_key {
             Some(normalize_key) => normalize_key(repo_path),
-            None => resolve_path(repo_path).to_string_lossy().into_owned(),
+            None => canonical_git_common_dir(repo_path)
+                .to_string_lossy()
+                .into_owned(),
         }
     }
 

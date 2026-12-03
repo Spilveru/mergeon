@@ -5,6 +5,7 @@ use gpui_kit::{
     Styled as _, Subscription, Window, div,
 };
 use mergeon_app::{AppModel, PushRequest};
+use mergeon_model::dialogs::ConfirmOptions;
 use mergeon_model::repository_read_model::{BranchItem, RemoteItem};
 use mergeon_ui::dialog::{self, AppDialog, DialogId, DialogWidth};
 use mergeon_ui::{Lucide, SelectOption};
@@ -151,6 +152,38 @@ impl PushDialog {
             force: self.force_push,
         };
         dialog::close_id(window, cx, id);
+        if request.force {
+            let model = self.model.clone();
+            let confirmed = model.update(cx, |model, cx| {
+                model.confirm(
+                    ConfirmOptions {
+                        title: Some("Force push?".to_string()),
+                        description: Some(format!(
+                            "Force push '{}' to '{}'? This overwrites remote history and cannot be undone.",
+                            request.branch, request.destination
+                        )),
+                        confirm_text: Some("Force Push".to_string()),
+                        cancel_text: Some("Cancel".to_string()),
+                        variant: Some("destructive".to_string()),
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
+            cx.spawn(async move |_, cx| {
+                if !confirmed.await {
+                    return;
+                }
+                model
+                    .update(cx, |model, cx| {
+                        model.remember_push_defaults(request.push_tags, cx).detach();
+                        model.handle_push_submit(request, cx)
+                    })
+                    .await;
+            })
+            .detach();
+            return;
+        }
         self.model
             .update(cx, |model, cx| {
                 model.remember_push_defaults(request.push_tags, cx).detach();

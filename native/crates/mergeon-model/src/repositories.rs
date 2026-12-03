@@ -798,13 +798,14 @@ impl<Stash, Submodule> Repository<Stash, Submodule> {
 
     pub fn can_commit(&self) -> bool {
         self.repo_lifecycle_state == RepoLifecycleState::Idle
+            && self.mutation_queue.active.is_none()
     }
 
     pub fn can_mutate_files(&self) -> bool {
         matches!(
             self.repo_lifecycle_state,
             RepoLifecycleState::Idle | RepoLifecycleState::Conflicted
-        )
+        ) && self.mutation_queue.active.is_none()
     }
 
     pub fn should_show_operation_banner(&self) -> bool {
@@ -2049,6 +2050,29 @@ mod tests {
         assert!(store.active_repository_can_discard());
         assert!(store.active_repository_should_show_operation_banner());
         assert!(store.active_repository_should_auto_select_conflict());
+    }
+
+    #[test]
+    fn blocks_commit_and_file_mutations_while_mutation_queue_has_active_operation() {
+        let mut repository = demo_repo();
+        assert!(repository.can_commit());
+        assert!(repository.can_mutate_files());
+
+        repository.set_mutation_queue(&MutationQueueSnapshot {
+            active: Some(QueueOperation {
+                operation_id: Some("op-1".to_string()),
+                operation: "undo".to_string(),
+                phase: OperationPhase::Running,
+                position: 0,
+                cancellable: true,
+                started_at: None,
+                queued_at: None,
+            }),
+            ..Default::default()
+        });
+
+        assert!(!repository.can_commit());
+        assert!(!repository.can_mutate_files());
     }
 
     #[test]
