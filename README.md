@@ -90,7 +90,7 @@ Watch repositories hosted on a remote Linux machine or VPS directly from Mergeon
 
 ```bash
 # 1. Install the prebuilt Linux x86_64 daemon (from GitHub Releases)
-VERSION=0.18.0
+VERSION=0.18.1
 BASE=https://github.com/Spilveru/mergeon/releases/download/v$VERSION
 curl -LO "$BASE/mergeon-watch-$VERSION-linux-x86_64.tar.gz"
 curl -LO "$BASE/mergeon-watch-$VERSION-linux-x86_64.tar.gz.sha256"

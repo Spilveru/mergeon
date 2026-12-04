@@ -5,6 +5,12 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+## [0.18.1] — 2026-12-04
+
+### Corregido
+
+- **Historial y búsqueda de commits sin refs internas ni `refs/stash` (#20):** *All Commits* (`get_commits`) y la búsqueda global (`search_commits` sin filtro de rama) ahora recorren únicamente referencias estándar (`--branches --remotes --tags --ignore-missing HEAD`), alineándose con Live Canvas y evitando que aparezcan commits sintéticos de herramientas externas (como los checkpoints `refs/t3/*` de T3 Code, `refs/notes/*` o `refs/original/*`) o los commits internos de `refs/stash` (que ya tienen su propia sección dedicada en el sidebar).
+
 ## [0.18.0] — 2026-12-03
 
 ### Añadido
