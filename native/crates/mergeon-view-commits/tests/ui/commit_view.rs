@@ -1070,8 +1070,8 @@ async fn forgets_the_opened_message_when_another_commit_is_selected(cx: &mut Tes
     assert!(!view.read_with(cx, |view, _| view.is_summary_expanded()));
 }
 
-/// Con un stash guardado, `git log --all` pone su merge encima de HEAD: el
-/// rango del rebase sigue los padres desde HEAD y no lo cuenta.
+/// Con un stash guardado, el historial estándar no lo incluye y el rebase
+/// interactivo reescribe la rama limpiamente sin confundirse con `refs/stash`.
 #[gpui_kit::test]
 async fn interactive_rebase_ignores_a_saved_stash_and_rewrites_the_branch(cx: &mut TestAppContext) {
     let app = TestApp::new(cx);
@@ -1081,7 +1081,7 @@ async fn interactive_rebase_ignores_a_saved_stash_and_rewrites_the_branch(cx: &m
     repo.write("a.txt", "wip\n");
     repo.git(&["stash", "push", "-q", "-m", "experiment"]);
     let (_, view) = open_view(&app, &repo, true, cx).await;
-    assert!(view.read_with(cx, |view, _| {
+    assert!(!view.read_with(cx, |view, _| {
         view.commits()
             .iter()
             .any(|commit| commit.message.contains("experiment"))
