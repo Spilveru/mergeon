@@ -136,29 +136,19 @@ pub(crate) fn parse_commit_log_output(output: &str) -> Result<Vec<Commit>, Strin
     Ok(commits)
 }
 
-fn commit_log(
-    repo_path: &Path,
-    options: &CommitLogOptions,
-    standard_refs_only: bool,
-) -> Inner<Vec<Commit>> {
+fn commit_log(repo_path: &Path, options: &CommitLogOptions) -> Inner<Vec<Commit>> {
     let git = exec::open(repo_path)?;
     let skip = options.skip.unwrap_or(0);
 
-    let mut args = vec!["log".to_string()];
-    if standard_refs_only {
-        // Solo ramas locales, remotas, tags y HEAD (si existe): excluye refs
-        // sintéticas internas como `refs/t3/*`, `refs/stash`, `refs/notes/*`.
-        args.extend([
-            "--branches".to_string(),
-            "--remotes".to_string(),
-            "--tags".to_string(),
-            "--ignore-missing".to_string(),
-            "HEAD".to_string(),
-        ]);
-    } else {
-        args.push("--all".to_string());
-    }
-    args.extend([
+    // Solo ramas locales, remotas, tags y HEAD (si existe): excluye refs
+    // sintéticas internas como `refs/t3/*`, `refs/stash`, `refs/notes/*`,
+    // `refs/original/*`, etc. (los stashes tienen su propia sección).
+    let mut args = vec![
+        "log".to_string(),
+        "--branches".to_string(),
+        "--remotes".to_string(),
+        "--tags".to_string(),
+        "--ignore-missing".to_string(),
         /*
          * Orden por fecha, con los hijos siempre antes que sus padres. Con
          * `--topo-order` git muestra una línea de historia entera antes de
@@ -177,34 +167,36 @@ fn commit_log(
         format!("--max-count={}", max_count(options.max_count)),
         "--date=iso-strict".to_string(),
         pretty_argument(),
-    ]);
+    ];
 
     if skip > 0 {
         args.push(format!("--skip={skip}"));
     }
+
+    args.push("--end-of-options".to_string());
+    args.push("HEAD".to_string());
 
     let output = exec::raw(&git, &args)?;
     Ok(parse_commit_log_output(&output)?)
 }
 
 /// Canal `git:getCommits`. Un solo proceso git por llamada.
+///
+/// Recorre ramas locales (`refs/heads/*`), remotas (`refs/remotes/*`),
+/// etiquetas (`refs/tags/*`) y `HEAD`, omitiendo refs internas/ocultas de
+/// herramientas externas (`refs/t3/*`, `refs/notes/*`, `refs/original/*`) y
+/// `refs/stash` (que tiene su propia sección dedicada).
 pub fn get_commits(repo_path: &Path, options: &CommitLogOptions) -> QueryResult<Vec<Commit>> {
-    read("Failed to get commits", || {
-        commit_log(repo_path, options, false)
-    })
+    read("Failed to get commits", || commit_log(repo_path, options))
 }
 
-/// Igual que [`get_commits`], pero solo recorre ramas (`refs/heads/*`), remotas
-/// (`refs/remotes/*`), etiquetas (`refs/tags/*`) y `HEAD`, omitiendo refs
-/// internas/ocultas de herramientas externas (por ejemplo `refs/t3/*`,
-/// `refs/stash` o `refs/notes/*`).
+/// Alias explícito de [`get_commits`]: solo recorre ramas (`refs/heads/*`),
+/// remotas (`refs/remotes/*`), etiquetas (`refs/tags/*`) y `HEAD`.
 pub fn get_standard_ref_commits(
     repo_path: &Path,
     options: &CommitLogOptions,
 ) -> QueryResult<Vec<Commit>> {
-    read("Failed to get commits", || {
-        commit_log(repo_path, options, true)
-    })
+    get_commits(repo_path, options)
 }
 
 /*
@@ -289,7 +281,12 @@ fn search_commit_log(repo_path: &Path, options: &CommitSearchOptions) -> Inner<V
 
     let mut args = vec!["log".to_string()];
     if branch.is_empty() {
-        args.push("--all".to_string());
+        args.extend([
+            "--branches".to_string(),
+            "--remotes".to_string(),
+            "--tags".to_string(),
+            "--ignore-missing".to_string(),
+        ]);
     }
     args.extend([
         "--decorate=full".to_string(),
@@ -327,6 +324,8 @@ fn search_commit_log(repo_path: &Path, options: &CommitSearchOptions) -> Inner<V
     args.push("--end-of-options".to_string());
     if !branch.is_empty() {
         args.push(branch);
+    } else {
+        args.push("HEAD".to_string());
     }
     args.push("--".to_string());
     if !path.is_empty() {
@@ -673,20 +672,25 @@ mod tests {
     }
 
     /*
-     * "Amend last commit" precarga el commit de HEAD buscándolo como hash.
-     * `get_commits` con `max_count: 1` lee `--all` y, con un stash guardado,
-     * devuelve el commit del stash: por eso la búsqueda por `HEAD`.
+     * "Amend last commit" precarga el commit de HEAD buscándolo como hash, y el
+     * historial normal (`get_commits`) excluye `refs/stash` porque los stashes
+     * viven en su propia sección dedicada.
      */
     #[test]
-    fn searching_head_returns_the_head_commit_even_with_a_stash() {
+    fn searching_head_and_get_commits_ignore_stash_commits() {
         let repo = TestRepo::new();
         repo.commit_file("file.txt", "a\n", "first commit");
         let head = repo.commit_file("file.txt", "b\n", "last real commit");
         repo.write("file.txt", "dirty\n");
         repo.git(&["stash", "push", "-m", "saved work"]);
 
-        let newest = log(&repo, 1);
-        assert_ne!(newest[0].full_hash, head, "--all puts the stash first");
+        let newest = log(&repo, 10);
+        assert_eq!(
+            newest.len(),
+            2,
+            "refs/stash must not pollute commit history"
+        );
+        assert_eq!(newest[0].full_hash, head);
 
         let options = CommitSearchOptions {
             max_count: Some(1),
@@ -697,6 +701,19 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].full_hash, head);
         assert_eq!(results[0].message, "last real commit");
+
+        let search_stash = search_commits(
+            &repo.path,
+            &CommitSearchOptions {
+                text: Some("saved work".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            search_stash.is_empty(),
+            "global search must not return refs/stash commits"
+        );
     }
 
     #[test]
@@ -1036,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn standard_ref_commits_exclude_internal_tool_refs_and_keep_detached_head() {
+    fn commits_and_search_exclude_internal_tool_refs_and_keep_detached_head() {
         let repo = TestRepo::new();
         let main_hash = repo.commit_file("a.txt", "1\n", "main commit");
 
@@ -1049,20 +1066,34 @@ mod tests {
             &checkpoint_hash,
         ]);
 
-        // Return to main: standard refs must hide the internal checkpoint commit.
+        // Return to main: both `get_commits`, `get_standard_ref_commits`, and global `search_commits`
+        // must hide the internal checkpoint commit.
         repo.git(&["checkout", "-q", "main"]);
-        let all_commits = get_commits(&repo.path, &CommitLogOptions::default()).unwrap();
-        assert!(all_commits.iter().any(|c| c.full_hash == checkpoint_hash));
+        let commits = get_commits(&repo.path, &CommitLogOptions::default()).unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].full_hash, main_hash);
 
         let standard = get_standard_ref_commits(&repo.path, &CommitLogOptions::default()).unwrap();
         assert_eq!(standard.len(), 1);
         assert_eq!(standard[0].full_hash, main_hash);
 
+        let search_internal = search_commits(
+            &repo.path,
+            &CommitSearchOptions {
+                text: Some("t3 checkpoint".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            search_internal.is_empty(),
+            "global search must not leak refs/t3/* commits"
+        );
+
         // On detached HEAD, HEAD itself is still included.
         repo.git(&["checkout", "--detach", "-q"]);
         let detached_hash = repo.commit_file("a.txt", "detached\n", "detached work");
-        let with_detached =
-            get_standard_ref_commits(&repo.path, &CommitLogOptions::default()).unwrap();
+        let with_detached = get_commits(&repo.path, &CommitLogOptions::default()).unwrap();
         assert!(with_detached.iter().any(|c| c.full_hash == detached_hash));
         assert!(!with_detached.iter().any(|c| c.full_hash == checkpoint_hash));
     }
