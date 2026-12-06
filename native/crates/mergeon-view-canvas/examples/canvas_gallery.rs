@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::*;
 use mergeon_observe::{LocalObserveSource, ObserveConnectionState};
@@ -38,9 +38,41 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-fn setup_demo_repo() -> (PathBuf, PathBuf) {
-    let base = std::env::temp_dir().join("mergeon-canvas-gallery-fixture");
-    let _ = fs::remove_dir_all(&base);
+struct TempDemoDir(PathBuf);
+
+impl TempDemoDir {
+    fn create() -> Self {
+        let pid = std::process::id();
+        let root = std::env::temp_dir();
+        for attempt in 0u32..64 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = root.join(format!("mergeon-canvas-gallery-{pid}-{nanos}-{attempt}"));
+            match fs::create_dir(&candidate) {
+                Ok(()) => return Self(candidate),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create unique gallery temp dir: {err}"),
+            }
+        }
+        panic!("could not allocate unique gallery temp dir");
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDemoDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn setup_demo_repo() -> (TempDemoDir, PathBuf, PathBuf) {
+    let temp_dir = TempDemoDir::create();
+    let base = temp_dir.path();
     let repo = base.join("mergeon-demo");
     let wt_auth = base.join("agent-auth");
     fs::create_dir_all(repo.join("src/auth")).expect("create repo dirs");
@@ -144,13 +176,13 @@ fn setup_demo_repo() -> (PathBuf, PathBuf) {
     )
     .unwrap();
 
-    (repo, wt_auth)
+    (temp_dir, repo, wt_auth)
 }
 
 fn main() {
     let preference = ThemePreference::parse(&std::env::var("MERGEON_THEME").unwrap_or_default());
     let state = std::env::var("MERGEON_CANVAS_STATE").unwrap_or_else(|_| "overview".into());
-    let (repo_dir, wt_dir) = setup_demo_repo();
+    let (_temp_dir, repo_dir, wt_dir) = setup_demo_repo();
     let wt_path = wt_dir.to_string_lossy().into_owned();
 
     gpui_kit::application()

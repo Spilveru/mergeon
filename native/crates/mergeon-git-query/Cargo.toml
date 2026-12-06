@@ -8,8 +8,8 @@ publish.workspace = true
 [dependencies]
 serde.workspace = true
 regex.workspace = true
+tempfile.workspace = true
 mergeon-gitcmd.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
-tempfile.workspace = true

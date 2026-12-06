@@ -1018,6 +1018,8 @@ fn is_valid_base_ref(base_ref: &str) -> bool {
     !base_ref.is_empty()
         && base_ref.len() <= 128
         && !base_ref.starts_with('-')
+        && !base_ref.contains("..")
+        && !base_ref.contains("@{")
         && !base_ref
             .chars()
             .any(|c| c.is_control() || c.is_whitespace())

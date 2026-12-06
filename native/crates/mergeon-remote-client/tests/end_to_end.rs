@@ -15,7 +15,7 @@ use mergeon_observe::{
 };
 use mergeon_remote_client::{RemoteHostClient, RemoteObserveSource, pair_with_uri};
 use mergeon_remote_host::{HostConfig, start_host};
-use mergeon_remote_protocol::{ExposureMode, SseEnvelope};
+use mergeon_remote_protocol::{ExposureMode, PROTOCOL_VERSION, SseEnvelope};
 
 fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
@@ -104,6 +104,7 @@ fn full_remote_watch_end_to_end_flow() {
 
     // 3. Health & repo catalog.
     let health = client.health().unwrap();
+    assert_eq!(health.protocol_version, PROTOCOL_VERSION);
     assert_eq!(health.host_id, "host-e2e-1");
     assert!(!health.allows_browse);
 
@@ -340,6 +341,65 @@ fn full_remote_watch_end_to_end_flow() {
             .worktree_working_tree(&extra_repo_dir.to_string_lossy())
             .is_err()
     );
+
+    // Invalid/nonexistent baseRef must be rejected remotely with an error.
+    assert!(
+        source
+            .branch_net_diff(Some("does-not-exist"), Some(&linked_wt.path))
+            .is_err()
+    );
+    assert!(
+        source
+            .branch_net_diff(Some("main..HEAD"), Some(&linked_wt.path))
+            .is_err()
+    );
+
+    // Security: `.git/config` and symlinks pointing outside the worktree must be rejected via HTTP.
+    assert!(
+        source
+            .file_diff(
+                &ObserveDiffTarget::BranchNetFile {
+                    base_ref: "main".into(),
+                    path: ".git/config".into(),
+                    untracked: true,
+                    worktree: Some(linked_wt.path.clone()),
+                },
+                &DiffOptions::default(),
+            )
+            .is_err()
+    );
+    #[cfg(unix)]
+    {
+        let host_secret = tmp.path().join("host-private.txt");
+        fs::write(&host_secret, "HOST_PRIVATE_SECRET\n").unwrap();
+        std::os::unix::fs::symlink(&host_secret, linked_wt_dir.join("leak.txt")).unwrap();
+        assert!(
+            source
+                .file_diff(
+                    &ObserveDiffTarget::BranchNetFile {
+                        base_ref: "main".into(),
+                        path: "leak.txt".into(),
+                        untracked: true,
+                        worktree: Some(linked_wt.path.clone()),
+                    },
+                    &DiffOptions::default(),
+                )
+                .is_err()
+        );
+        assert!(
+            source
+                .file_diff(
+                    &ObserveDiffTarget::WorkingTree {
+                        path: "leak.txt".into(),
+                        staged: false,
+                        untracked: true,
+                        worktree: Some(linked_wt.path.clone()),
+                    },
+                    &DiffOptions::default(),
+                )
+                .is_err()
+        );
+    }
 
     // 9. Switch host to BrowseAll and verify dynamic repo browsing works.
     host.set_exposure_mode(ExposureMode::BrowseAll);

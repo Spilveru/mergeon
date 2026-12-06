@@ -63,6 +63,9 @@ where
 
             while !thread_stop.load(Ordering::Acquire) {
                 let connect_start = Instant::now();
+                // Refresh host capabilities/protocol version on every connect and reconnect so
+                // upgrading or downgrading `mergeon-watch` is picked up immediately.
+                let _ = client.health();
                 let ticket = match client.request_stream_ticket(&repo_id) {
                     Ok(t) => t,
                     Err(err) => {

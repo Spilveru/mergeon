@@ -7,7 +7,15 @@ use serde::{Deserialize, Serialize};
 use crate::auth::ObserveScope;
 
 /// Current wire protocol version.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// - `1`: initial Remote Watch (snapshot, working tree/commit diffs, SSE).
+/// - `2`: linked worktree inspection (`worktree` diff targeting, `/worktree/working-tree`)
+///   and live net branch diff (`/branch-diff`, `BranchNetFile`).
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Minimum wire protocol version required for linked worktree inspection and
+/// net branch diff endpoints/targets.
+pub const WORKTREE_PROTOCOL_VERSION: u32 = 2;
 
 /// Default TCP port for `mergeon-watch` and embedded Mergeon hosts.
 pub const DEFAULT_PORT: u16 = 7420;

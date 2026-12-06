@@ -136,13 +136,39 @@ pub(crate) fn parse_commit_log_output(output: &str) -> Result<Vec<Commit>, Strin
     Ok(commits)
 }
 
+fn sibling_detached_worktree_heads(repo_path: &Path) -> Vec<String> {
+    let dot_git = repo_path.join(".git");
+    if dot_git.is_dir() && !dot_git.join("worktrees").is_dir() {
+        return Vec::new();
+    }
+    let Ok(worktrees) = crate::worktrees::get_worktrees(repo_path) else {
+        return Vec::new();
+    };
+    let mut heads = Vec::new();
+    for wt in worktrees
+        .into_iter()
+        .filter(|w| !w.bare && !w.prunable && !w.is_current && w.detached)
+    {
+        if let Some(head) = wt.head
+            && !head.is_empty()
+            && head.bytes().all(|b| b.is_ascii_hexdigit())
+            && !head.bytes().all(|b| b == b'0')
+            && !heads.contains(&head)
+        {
+            heads.push(head);
+        }
+    }
+    heads
+}
+
 fn commit_log(repo_path: &Path, options: &CommitLogOptions) -> Inner<Vec<Commit>> {
     let git = exec::open(repo_path)?;
     let skip = options.skip.unwrap_or(0);
+    let sibling_heads = sibling_detached_worktree_heads(repo_path);
 
-    // Solo ramas locales, remotas, tags y HEAD (si existe): excluye refs
-    // sintéticas internas como `refs/t3/*`, `refs/stash`, `refs/notes/*`,
-    // `refs/original/*`, etc. (los stashes tienen su propia sección).
+    // Solo ramas locales, remotas, tags, HEAD actual y HEADs detached de
+    // worktrees hermanos activos: excluye refs sintéticas internas como
+    // `refs/t3/*`, `refs/stash`, `refs/notes/*`, `refs/original/*`, etc.
     let mut args = vec![
         "log".to_string(),
         "--branches".to_string(),
@@ -175,6 +201,8 @@ fn commit_log(repo_path: &Path, options: &CommitLogOptions) -> Inner<Vec<Commit>
 
     args.push("--end-of-options".to_string());
     args.push("HEAD".to_string());
+    args.extend(sibling_heads);
+    args.push("--".to_string());
 
     let output = exec::raw(&git, &args)?;
     Ok(parse_commit_log_output(&output)?)
@@ -326,6 +354,7 @@ fn search_commit_log(repo_path: &Path, options: &CommitSearchOptions) -> Inner<V
         args.push(branch);
     } else {
         args.push("HEAD".to_string());
+        args.extend(sibling_detached_worktree_heads(repo_path));
     }
     args.push("--".to_string());
     if !path.is_empty() {
@@ -1096,5 +1125,65 @@ mod tests {
         let with_detached = get_commits(&repo.path, &CommitLogOptions::default()).unwrap();
         assert!(with_detached.iter().any(|c| c.full_hash == detached_hash));
         assert!(!with_detached.iter().any(|c| c.full_hash == checkpoint_hash));
+
+        // Return main checkout to `main` and add a sibling linked worktree on detached HEAD:
+        // commits reachable only from the sibling detached HEAD must appear in history and search,
+        // while `refs/t3/*` and `refs/stash` remain hidden.
+        repo.git(&["checkout", "-q", "main"]);
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_dir = wt_parent.path().join("wt-detached");
+        repo.git(&[
+            "worktree",
+            "add",
+            "--detach",
+            wt_dir.to_str().unwrap(),
+            "main",
+        ]);
+        std::fs::write(wt_dir.join("wt.txt"), "from sibling detached worktree\n").unwrap();
+        let wt_status = std::process::Command::new("git")
+            .current_dir(&wt_dir)
+            .args(["add", "wt.txt"])
+            .status()
+            .unwrap();
+        assert!(wt_status.success());
+        let wt_commit_status = std::process::Command::new("git")
+            .current_dir(&wt_dir)
+            .args(["commit", "-m", "sibling detached worktree commit"])
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .unwrap();
+        assert!(wt_commit_status.success());
+        let wt_head = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&wt_dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let from_main = get_commits(&repo.path, &CommitLogOptions::default()).unwrap();
+        assert!(
+            from_main.iter().any(|c| c.full_hash == wt_head),
+            "sibling detached worktree commit must be included in commit history"
+        );
+        assert!(!from_main.iter().any(|c| c.full_hash == checkpoint_hash));
+
+        let search_wt = search_commits(
+            &repo.path,
+            &CommitSearchOptions {
+                text: Some("sibling detached worktree commit".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(search_wt.len(), 1);
+        assert_eq!(search_wt[0].full_hash, wt_head);
     }
 }

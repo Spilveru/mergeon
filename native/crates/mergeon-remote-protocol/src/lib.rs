@@ -16,7 +16,7 @@ pub use dto::{
     CommitFilesResponse, DEFAULT_PORT, DiffRequest, ExposureMode, HostInfoResponse,
     PROTOCOL_VERSION, PairExchangeRequest, PairExchangeResponse, PairedSessionSummary,
     RemoteRepoDescriptor, RenewSessionResponse, RepoListResponse, SseEnvelope, StreamTicketRequest,
-    StreamTicketResponse, WorktreeWorkingTreeRequest,
+    StreamTicketResponse, WORKTREE_PROTOCOL_VERSION, WorktreeWorkingTreeRequest,
 };
 pub use pairing::{PairingUri, generate_pairing_code, normalize_pairing_code};
 pub use tailscale::{

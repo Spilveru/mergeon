@@ -111,6 +111,7 @@ tar -xzf "mergeon-watch-$VERSION-linux-x86_64.tar.gz" -C ~/.local/bin
 Then, in Mergeon Desktop, open **Home → Pair machine…** and paste the link; the server's repositories appear under **Remote** in the Home sidebar.
 
 - **Exposure modes (`--mode`):** `mergeon` (default — repositories registered in Mergeon on that machine), `roots` (git repos discovered under one or more `--root <dir>`, up to `--max-depth`, default 3), or `all` (browse the host filesystem).
+- **Protocol version:** linked worktree inspection and live net branch diff require `mergeon-watch` v0.18+ (protocol v2); older daemons continue working for main-checkout observation until upgraded.
 - **Desktop as host:** another Mergeon Desktop can share its repositories without the daemon via **Settings → Remote Watch → Enable local read-only watch host**.
 - **Manage the daemon:** `mergeon-watch service status`, `mergeon-watch sessions`, `mergeon-watch revoke <session-id>`, `mergeon-watch service uninstall`, and `mergeon-watch --help`.
 - **Security:** the desktop only connects to Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`) or loopback hosts; pairing links are single-use and short-lived, the host stores only hashes of codes and tokens, and desktop credentials are kept encrypted via the OS keyring.
