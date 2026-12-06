@@ -5,6 +5,20 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+## [0.18.2] — 2026-12-06
+
+### Seguridad
+
+- **Lectura segura de archivos sin seguimiento (`build_untracked_diff`, #21):** bloqueo de rutas bajo `.git/`, validación por componente sin seguir enlaces simbólicos, apertura con `O_NOFOLLOW` más verificación post-apertura de inodo (`dev`/`ino`) y `realpath` dentro del worktree, y confirmación en servidor con `git ls-files --others --exclude-standard -z -- :(literal)<ruta>` (incluidos nombres válidos iniciados por `:`).
+
+### Corregido
+
+- **Protocolo Remote Watch v2 (#21):** subida de `PROTOCOL_VERSION` a `2` (`WORKTREE_PROTOCOL_VERSION`), refresco de `/v1/health` en conexión y reconexión SSE y rechazo explícito de inspección de worktrees enlazados / diff neto contra daemons `mergeon-watch` v1 para evitar mostrar el diff del checkout principal bajo la etiqueta de un worktree.
+- **Diff neto de rama (`branch_diff`, #21):** rechazo de referencias base inexistentes o con rangos (`..`, `@{`), filtrado de `origin/HEAD` colgando, soporte coherente de repos sin commits (`HEAD` unborn contra árbol vacío), error explícito en ramas huérfanas sin ancestro común, reconciliación de archivos borrados/renombrados y recreados sin seguimiento (conservando cambios de modo `100644`/`100755` y preservando líneas del cuerpo del parche como comentarios SQL `-- `), y tope de lectura `exec_capped` en detección de renombres.
+- **Watchers de worktrees y refresco en vivo en Live Canvas (#21):** sincronización de `is_current` en `baseline.worktrees` y `CanvasView` al recibir `WorkingTreeUpdated` (eliminando `GraphUpdated` redundantes cada 2,5 s), fingerprints en `spawn_blocking`, omisión del sondeo si no hay worktrees enlazados, huella del índice `.git/index` y de todos los archivos sucios para detectar ediciones in-place o solo staged con igual conteo de líneas, y coalescing + recarga forzada del diff drawer.
+- **Historial y búsqueda con worktrees detached (#21):** inclusión de los `HEAD` separados de worktrees hermanos activos en `get_commits` y `search_commits` (manteniendo ocultos `refs/stash` y `refs/t3/*`) y separador `--` en `commit_log`.
+- **UX de Live Canvas y galería (#21):** cierre del popover de worktrees al hacer clic en el fondo, paginación en bloques de 300 con pie fijo (*Showing X of Y files · Show +N*) en `BranchNet`, limpieza de ramas muertas en `OpenInTab` y directorio temporal único RAII en `canvas_gallery`.
+
 ## [0.18.1] — 2026-12-04
 
 ### Corregido

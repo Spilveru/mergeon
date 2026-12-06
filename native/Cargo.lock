@@ -4280,7 +4280,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -4313,7 +4313,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-app"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4340,7 +4340,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-backend"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -4361,7 +4361,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-git-ops"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "mergeon-gitcmd",
  "regex",
@@ -4372,7 +4372,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-git-query"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "mergeon-gitcmd",
  "regex",
@@ -4383,7 +4383,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-gitcmd"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "libc",
  "log",
@@ -4395,7 +4395,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-github"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "log",
  "regex",
@@ -4406,7 +4406,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-manifest-check"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "mergeon-updater",
  "tempfile",
@@ -4414,7 +4414,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-model"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "chrono",
  "log",
@@ -4427,7 +4427,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-observe"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "log",
@@ -4439,7 +4439,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-remote-client"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "log",
@@ -4457,7 +4457,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-remote-host"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4482,7 +4482,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-remote-protocol"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4498,7 +4498,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-runtime"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "ignore",
  "log",
@@ -4511,7 +4511,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-store"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "log",
@@ -4522,7 +4522,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-ui"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -4534,7 +4534,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-updater"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "base64 0.22.1",
  "log",
@@ -4549,7 +4549,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-view-canvas"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4565,7 +4565,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-view-changes"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -4591,7 +4591,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-view-commits"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -4618,7 +4618,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-view-diff"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -4630,7 +4630,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-view-home"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -4660,7 +4660,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-view-sidebar"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -4685,7 +4685,7 @@ dependencies = [
 
 [[package]]
 name = "mergeon-view-toolbar"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "chrono",
