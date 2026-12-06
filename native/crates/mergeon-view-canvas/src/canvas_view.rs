@@ -48,6 +48,8 @@ use crate::layout::{
     worktree_display_labels,
 };
 
+const BRANCH_NET_VISIBLE_PAGE_SIZE: usize = 300;
+
 /// Events emitted by [`CanvasView`] to its host shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CanvasViewEvent {
@@ -382,6 +384,7 @@ pub struct CanvasView {
     selected_base_ref: Option<String>,
     branch_diff_key: Option<(Option<String>, Option<String>)>,
     branch_diff_state: BranchDiffState,
+    branch_net_visible_limit: usize,
     commit_files_for: Option<String>,
     commit_files_state: CommitFilesState,
 
@@ -394,6 +397,8 @@ pub struct CanvasView {
     diff_generation: u64,
 
     focus_handle: FocusHandle,
+    worktree_tree_pending_refresh: bool,
+    branch_diff_pending_refresh: bool,
     _snapshot_task: Option<Task<()>>,
     _commit_files_task: Option<Task<()>>,
     _worktree_tree_task: Option<Task<()>>,
@@ -467,6 +472,7 @@ impl CanvasView {
             selected_base_ref: None,
             branch_diff_key: None,
             branch_diff_state: BranchDiffState::Idle,
+            branch_net_visible_limit: BRANCH_NET_VISIBLE_PAGE_SIZE,
             commit_files_for: None,
             commit_files_state: CommitFilesState::Idle,
             diff_drawer: None,
@@ -477,6 +483,8 @@ impl CanvasView {
             whole_file: false,
             diff_generation: 0,
             focus_handle,
+            worktree_tree_pending_refresh: false,
+            branch_diff_pending_refresh: false,
             _snapshot_task: None,
             _commit_files_task: None,
             _worktree_tree_task: None,
@@ -543,6 +551,13 @@ impl CanvasView {
                     effective_deltas.iter().map(|d| d.path.clone()).collect();
                 self.animator.on_working_tree_deltas(&effective_deltas, now);
                 self.snapshot.working_tree = working_tree;
+                for wt in &mut self.snapshot.worktrees {
+                    if wt.is_current {
+                        wt.dirty_files = self.snapshot.working_tree.files.len();
+                        wt.additions = self.snapshot.working_tree.total_additions;
+                        wt.deletions = self.snapshot.working_tree.total_deletions;
+                    }
+                }
                 self.snapshot.timestamp_ms = timestamp_ms;
                 self.rebuild_scene();
                 if !changed_paths.is_empty() {
@@ -1002,6 +1017,7 @@ impl CanvasView {
             self.selected_worktree = None;
             self.worktree_tree_for = None;
             self.worktree_tree_state = WorktreeTreeState::Idle;
+            self.worktree_tree_pending_refresh = false;
             self._worktree_tree_task = None;
         }
     }
@@ -1062,6 +1078,7 @@ impl CanvasView {
         if changed {
             // Reset explicit base when switching between worktrees so default base is picked cleanly.
             self.selected_base_ref = None;
+            self.branch_net_visible_limit = BRANCH_NET_VISIBLE_PAGE_SIZE;
         }
         if self.selected_worktree.is_some() {
             self.load_selected_worktree_tree(changed, cx);
@@ -1147,6 +1164,7 @@ impl CanvasView {
 
     fn set_branch_diff_base(&mut self, base_ref: String, cx: &mut Context<Self>) {
         self.selected_base_ref = Some(base_ref);
+        self.branch_net_visible_limit = BRANCH_NET_VISIBLE_PAGE_SIZE;
         self.load_branch_net_diff(true, cx);
         cx.notify();
     }
@@ -1165,6 +1183,12 @@ impl CanvasView {
         {
             return;
         }
+        // Coalesce burst refresh events while a load for the same worktree is already in flight.
+        if force && same_target && self._worktree_tree_task.is_some() {
+            self.worktree_tree_pending_refresh = true;
+            return;
+        }
+        self.worktree_tree_pending_refresh = false;
         self.worktree_tree_for = Some(wt_path.clone());
         if !same_target || !matches!(self.worktree_tree_state, WorktreeTreeState::Ready(_)) {
             self.worktree_tree_state = WorktreeTreeState::Loading;
@@ -1202,7 +1226,7 @@ impl CanvasView {
                             .as_ref()
                             .and_then(|(p, _)| tree.files.iter().find(|f| &f.path == p).cloned());
                         let should_refresh_drawer =
-                            open_match.is_some() && prev_entry != next_entry;
+                            open_match.is_some() && (force || prev_entry != next_entry);
 
                         this.worktree_tree_state = WorktreeTreeState::Ready(tree);
                         if should_refresh_drawer && let Some((path, staged)) = open_match {
@@ -1241,6 +1265,9 @@ impl CanvasView {
                     }
                 }
                 this._worktree_tree_task = None;
+                if std::mem::take(&mut this.worktree_tree_pending_refresh) {
+                    this.load_selected_worktree_tree(true, cx);
+                }
                 cx.notify();
             });
         }));
@@ -1262,6 +1289,12 @@ impl CanvasView {
         {
             return;
         }
+        // Coalesce burst refresh events while a net branch diff for the same key is already in flight.
+        if force && same_key && self._branch_diff_task.is_some() {
+            self.branch_diff_pending_refresh = true;
+            return;
+        }
+        self.branch_diff_pending_refresh = false;
         self.branch_diff_key = Some(key.clone());
         if !same_key || !matches!(self.branch_diff_state, BranchDiffState::Ready(_)) {
             self.branch_diff_state = BranchDiffState::Loading;
@@ -1301,7 +1334,7 @@ impl CanvasView {
                             .as_ref()
                             .and_then(|p| diff.files.iter().find(|f| &f.path == p).cloned());
                         let should_refresh_drawer =
-                            open_match.is_some() && prev_entry != next_entry;
+                            open_match.is_some() && (force || prev_entry != next_entry);
                         let base_name = diff.base_ref.clone();
 
                         this.branch_diff_state = BranchDiffState::Ready(diff);
@@ -1335,6 +1368,9 @@ impl CanvasView {
                     }
                 }
                 this._branch_diff_task = None;
+                if std::mem::take(&mut this.branch_diff_pending_refresh) {
+                    this.load_branch_net_diff(true, cx);
+                }
                 cx.notify();
             });
         }));
@@ -2025,6 +2061,9 @@ impl CanvasView {
                             if was_click && matches!(target, CanvasDragTarget::Pan) {
                                 if this.filter_popover_open {
                                     this.filter_popover_open = false;
+                                }
+                                if this.worktree_popover_open {
+                                    this.worktree_popover_open = false;
                                 }
                                 if this.highlighted_branch.is_some() {
                                     this.highlighted_branch = None;
@@ -6400,9 +6439,16 @@ impl CanvasView {
         };
 
         let base_for_rows = diff.base_ref.clone();
+        let total_files = diff.files.len();
+        let visible_limit = self
+            .branch_net_visible_limit
+            .max(BRANCH_NET_VISIBLE_PAGE_SIZE);
+        let hidden_count = total_files.saturating_sub(visible_limit);
+        let shown_count = total_files.min(visible_limit);
         let rows: Vec<AnyElement> = diff
             .files
             .iter()
+            .take(visible_limit)
             .map(|entry| {
                 let entry_clone = entry.clone();
                 let base_click = base_for_rows.clone();
@@ -6605,15 +6651,56 @@ impl CanvasView {
                     .child(format!("No net changes vs {}.", diff.base_ref))
                     .into_any_element()
             } else {
+                let next_batch = hidden_count.min(BRANCH_NET_VISIBLE_PAGE_SIZE);
                 div()
-                    .id("canvas-branch-diff-scroll")
-                    .p(px(8.0))
-                    .max_h(px(300.0))
-                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
-                    .children(rows)
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("canvas-branch-diff-scroll")
+                            .p(px(8.0))
+                            .max_h(px(300.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(rows),
+                    )
+                    .when(hidden_count > 0, |el| {
+                        el.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .border_t_1()
+                                .border_color(palette.border_hair)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(text::MICRO)
+                                        .text_color(palette.text_3)
+                                        .child(format!(
+                                            "Showing {shown_count} of {total_files} files"
+                                        )),
+                                )
+                                .child(
+                                    mergeon_ui::button("branch-net-show-more")
+                                        .outline()
+                                        .xs()
+                                        .label(format!("Show +{next_batch}"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.branch_net_visible_limit = this
+                                                .branch_net_visible_limit
+                                                .saturating_add(BRANCH_NET_VISIBLE_PAGE_SIZE);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
                     .into_any_element()
             })
             .into_any_element()
@@ -8690,7 +8777,24 @@ mod tests {
             matches!(&v.branch_diff_state, BranchDiffState::Ready(d) if d.base_ref == "develop")
         }));
 
-        // 3. Open Worktree Switcher popover, then switch to linked worktree.
+        // 3. Open Worktree Switcher popover, verify background click closes it,
+        // then reopen and switch to linked worktree.
+        cx.update_window(window, |_, window, cx| {
+            window.click("canvas-worktree-trigger", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(view.read_with(cx, |v, _| v.worktree_popover_open));
+
+        cx.update_window(window, |_, window, cx| {
+            let empty_spot = point(px(640.0), px(700.0));
+            let _ = window.dispatch_event(mouse_down(empty_spot), cx);
+            let _ = window.dispatch_event(mouse_up(empty_spot), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(!view.read_with(cx, |v, _| v.worktree_popover_open));
+
         cx.update_window(window, |_, window, cx| {
             window.click("canvas-worktree-trigger", cx);
             window.render_frame(cx);
@@ -8712,6 +8816,43 @@ mod tests {
                 v.selected_worktree.clone()
             )),
             (false, Some("/tmp/mergeon-agent-wt".to_string()))
+        );
+
+        // 4. Large BranchNet list caps visible rows and expands via "Show +N".
+        let large_files: Vec<NetBranchFileChange> = (0..(BRANCH_NET_VISIBLE_PAGE_SIZE + 25))
+            .map(|i| NetBranchFileChange {
+                path: format!("src/file_{i:04}.rs"),
+                status: "M".into(),
+                additions: 1,
+                deletions: 0,
+                untracked: false,
+                in_working_tree: false,
+            })
+            .collect();
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.branch_diff_state = BranchDiffState::Ready(NetBranchDiff {
+                    base_ref: "main".into(),
+                    merge_base: Some("abc1234".into()),
+                    current_branch: "feature/large".into(),
+                    commits_ahead: 1,
+                    files: large_files,
+                    total_additions: (BRANCH_NET_VISIBLE_PAGE_SIZE + 25) as u64,
+                    total_deletions: 0,
+                    available_bases: vec!["main".into()],
+                });
+                cx.notify();
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("branch-net-show-more", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.branch_net_visible_limit),
+            BRANCH_NET_VISIBLE_PAGE_SIZE * 2
         );
     }
 }

@@ -1,5 +1,6 @@
 //! Authenticated Tailscale Remote Watch HTTP client with Ed25519 DPoP & auto-renewal.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,8 +13,8 @@ use mergeon_remote_protocol::{
     ApiErrorResponse, BranchNetDiffRequest, BrowsePathRequest, BrowsePathResponse,
     ClientIdentityKey, CommitFilesResponse, DiffRequest, HostInfoResponse, PairExchangeRequest,
     PairExchangeResponse, PairingUri, RenewSessionResponse, RepoListResponse, SseEnvelope,
-    StreamTicketRequest, StreamTicketResponse, WorktreeWorkingTreeRequest, sign_dpop_proof,
-    validate_tailscale_url,
+    StreamTicketRequest, StreamTicketResponse, WORKTREE_PROTOCOL_VERSION,
+    WorktreeWorkingTreeRequest, sign_dpop_proof, validate_tailscale_url,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -128,6 +129,7 @@ struct ClientInner {
     base_url: Url,
     identity: ClientIdentityKey,
     credentials: Mutex<PairedHostCredentials>,
+    host_protocol_version: AtomicU32,
     agent: ureq::Agent,
     stream_agent: ureq::Agent,
 }
@@ -162,6 +164,7 @@ impl RemoteHostClient {
                 base_url,
                 identity,
                 credentials: Mutex::new(credentials),
+                host_protocol_version: AtomicU32::new(0),
                 agent: build_rpc_agent(),
                 stream_agent: build_stream_agent(),
             }),
@@ -200,7 +203,26 @@ impl RemoteHostClient {
             );
         }
 
-        serde_json::from_slice(&bytes).map_err(|e| anyhow!("Invalid health JSON: {e}"))
+        let info: HostInfoResponse =
+            serde_json::from_slice(&bytes).map_err(|e| anyhow!("Invalid health JSON: {e}"))?;
+        self.inner
+            .host_protocol_version
+            .store(info.protocol_version, Ordering::Relaxed);
+        Ok(info)
+    }
+
+    fn require_protocol_version(&self, min_version: u32, feature: &str) -> Result<()> {
+        let mut version = self.inner.host_protocol_version.load(Ordering::Relaxed);
+        if version == 0 {
+            version = self.health()?.protocol_version;
+        }
+        if version < min_version {
+            let label = self.credentials().label;
+            bail!(
+                "Remote host '{label}' runs protocol v{version}, which does not support {feature} (requires v{min_version}). Update `mergeon-watch` on the host."
+            );
+        }
+        Ok(())
     }
 
     /// Explicitly renews the session access token via `POST /v1/auth/renew`.
@@ -299,6 +321,20 @@ impl RemoteHostClient {
         target: &ObserveDiffTarget,
         options: &DiffOptions,
     ) -> Result<DiffPayload> {
+        match target {
+            ObserveDiffTarget::WorkingTree {
+                worktree: Some(_), ..
+            } => {
+                self.require_protocol_version(
+                    WORKTREE_PROTOCOL_VERSION,
+                    "linked worktree inspection",
+                )?;
+            }
+            ObserveDiffTarget::BranchNetFile { .. } => {
+                self.require_protocol_version(WORKTREE_PROTOCOL_VERSION, "net branch diff")?;
+            }
+            _ => {}
+        }
         let encoded_id = encode_path_segment(repo_id);
         let path_and_query = format!("/v1/repos/{encoded_id}/diff");
         let body = serde_json::to_vec(&DiffRequest {
@@ -315,6 +351,7 @@ impl RemoteHostClient {
         repo_id: &str,
         worktree: &str,
     ) -> Result<WorkingTreeSnapshot> {
+        self.require_protocol_version(WORKTREE_PROTOCOL_VERSION, "linked worktree inspection")?;
         let encoded_id = encode_path_segment(repo_id);
         let path_and_query = format!("/v1/repos/{encoded_id}/worktree/working-tree");
         let body = serde_json::to_vec(&WorktreeWorkingTreeRequest {
@@ -331,6 +368,7 @@ impl RemoteHostClient {
         base_ref: Option<&str>,
         worktree: Option<&str>,
     ) -> Result<NetBranchDiff> {
+        self.require_protocol_version(WORKTREE_PROTOCOL_VERSION, "net branch diff")?;
         let encoded_id = encode_path_segment(repo_id);
         let path_and_query = format!("/v1/repos/{encoded_id}/branch-diff");
         let body = serde_json::to_vec(&BranchNetDiffRequest {
@@ -501,5 +539,84 @@ fn extract_error_message(body: &[u8]) -> String {
         "empty error response".to_string()
     } else {
         trimmed.chars().take(240).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn rejects_worktree_and_branch_diff_calls_against_v1_daemon() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"protocolVersion":1,"hostId":"old-host","label":"Old Daemon","exposureMode":{"mode":"mergeonList"},"allowsBrowse":false}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let identity = ClientIdentityKey::generate().unwrap();
+        let client = RemoteHostClient::new(PairedHostCredentials {
+            host_id: "old-host".into(),
+            label: "Old Daemon".into(),
+            base_url: format!("http://{addr}"),
+            session_id: "sess-1".into(),
+            access_token: "tok-1".into(),
+            client_key_pkcs8_b64: identity.to_pkcs8_b64(),
+            session_expires_at: now_unix_secs() + 3600,
+            allows_browse: false,
+        })
+        .unwrap();
+
+        let err1 = client
+            .file_diff(
+                "repo-1",
+                &ObserveDiffTarget::WorkingTree {
+                    path: "a.txt".into(),
+                    staged: false,
+                    untracked: false,
+                    worktree: Some("/tmp/wt".into()),
+                },
+                &DiffOptions::default(),
+            )
+            .unwrap_err();
+        assert!(err1.to_string().contains("protocol v1"), "{err1}");
+        assert!(err1.to_string().contains("mergeon-watch"), "{err1}");
+
+        // Cached protocol version rejects subsequent v2 calls without hitting the server again.
+        let err2 = client
+            .worktree_working_tree("repo-1", "/tmp/wt")
+            .unwrap_err();
+        assert!(err2.to_string().contains("protocol v1"), "{err2}");
+
+        let err3 = client.branch_net_diff("repo-1", None, None).unwrap_err();
+        assert!(err3.to_string().contains("protocol v1"), "{err3}");
+
+        let err4 = client
+            .file_diff(
+                "repo-1",
+                &ObserveDiffTarget::BranchNetFile {
+                    base_ref: "main".into(),
+                    path: "a.txt".into(),
+                    untracked: false,
+                    worktree: None,
+                },
+                &DiffOptions::default(),
+            )
+            .unwrap_err();
+        assert!(err4.to_string().contains("protocol v1"), "{err4}");
+
+        server.join().unwrap();
     }
 }

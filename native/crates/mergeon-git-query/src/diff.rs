@@ -3,14 +3,15 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
 
 use mergeon_gitcmd::Git;
 
 use crate::error::{Inner, QueryResult, read};
 use crate::exec::{self, Capped};
-use crate::fs_util::{read_utf8, stat};
-use crate::paths::normalize_repository_file_path;
+use crate::fs_util::{node_error_message, realpath};
+use crate::paths::{PathError, normalize_repository_file_path};
 use crate::text::{js_trim, parse_count};
 
 /// Un parche más grande que esto no se manda al visor: congelaría la interfaz.
@@ -127,21 +128,196 @@ pub(crate) fn git_diff_payload<S: AsRef<str>>(git: &Git, args: &[S]) -> Inner<Di
     Ok(payload)
 }
 
-pub(crate) fn build_untracked_diff(repo_path: &Path, file_path: &str) -> Inner<DiffPayload> {
+fn has_git_metadata_segment(file_path: &str) -> bool {
+    file_path
+        .split('/')
+        .any(|segment| segment.eq_ignore_ascii_case(".git"))
+}
+
+pub(crate) fn is_git_untracked_file(git: &Git, file_path: &str) -> Inner<bool> {
+    let literal_spec = format!(":(literal){file_path}");
+    let output = exec::raw(
+        git,
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            &literal_spec,
+        ],
+    )?;
+    Ok(output.split('\0').any(|entry| entry == file_path))
+}
+
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    opts.custom_flags(0o400000); // O_NOFOLLOW
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    opts.custom_flags(0o100000); // O_NOFOLLOW
+    #[cfg(target_os = "macos")]
+    opts.custom_flags(0x0100); // O_NOFOLLOW
+    opts.open(path)
+}
+
+#[cfg(not(unix))]
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+fn verify_no_symlink_components(repo_path: &Path, file_path: &str) -> Inner<()> {
+    let mut cursor = repo_path.to_path_buf();
+    for segment in file_path.split('/') {
+        cursor.push(segment);
+        let meta = std::fs::symlink_metadata(&cursor)
+            .map_err(|error| node_error_message(&error, "stat", &cursor))?;
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to read symbolic link in untracked diff.".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) enum UntrackedFileRead {
+    Bytes {
+        bytes: Vec<u8>,
+        size: u64,
+        executable: bool,
+    },
+    TooLarge {
+        size: u64,
+    },
+}
+
+#[cfg(unix)]
+fn is_metadata_executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_metadata_executable(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+pub(crate) fn read_verified_untracked_file(
+    git: &Git,
+    repo_path: &Path,
+    file_path: &str,
+    max_bytes: u64,
+) -> Inner<UntrackedFileRead> {
+    if has_git_metadata_segment(file_path) {
+        return Err(PathError::OutsideRepository.into());
+    }
+
     let absolute_path = repo_path.join(file_path);
 
-    // Medir antes de leer: un untracked gigante no debe cargarse entero.
-    let size = stat(&absolute_path)?.len();
-    if size > MAX_DIFF_BYTES {
-        return Ok(DiffPayload {
-            diff: String::new(),
-            size,
-            too_large: true,
-            whole_file_fell_back: false,
+    // Comprobar la entrada final sin seguir enlaces simbólicos (conserva ENOENT
+    // si el archivo no existe).
+    let leaf_meta = std::fs::symlink_metadata(&absolute_path)
+        .map_err(|error| node_error_message(&error, "stat", &absolute_path))?;
+
+    // Ningún componente relativo dentro del worktree puede ser un enlace simbólico.
+    verify_no_symlink_components(repo_path, file_path)?;
+
+    if !leaf_meta.file_type().is_file() {
+        if leaf_meta.file_type().is_dir() {
+            return Err("EISDIR: illegal operation on a directory, read".into());
+        }
+        return Err("Refusing to read non-regular file in untracked diff.".into());
+    }
+
+    // Defensa en profundidad: tras resolver la ruta real, debe seguir dentro del worktree.
+    let canonical_root =
+        realpath(repo_path).map_err(|error| node_error_message(&error, "realpath", repo_path))?;
+    let canonical_target = realpath(&absolute_path)
+        .map_err(|error| node_error_message(&error, "realpath", &absolute_path))?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(PathError::OutsideRepository.into());
+    }
+
+    // Confirmar en el servidor que Git realmente clasifica la ruta como untracked
+    // (impide usar `untracked: true` para leer archivos ignorados o rastreados).
+    if !is_git_untracked_file(git, file_path)? {
+        return Err(format!("Path '{file_path}' is not an untracked file.").into());
+    }
+
+    let file = open_no_follow(&absolute_path)
+        .map_err(|error| node_error_message(&error, "open", &absolute_path))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|error| node_error_message(&error, "stat", &absolute_path))?;
+    if !opened_meta.file_type().is_file() {
+        return Err("Refusing to read non-regular file in untracked diff.".into());
+    }
+
+    // Cerrar la ventana TOCTOU: el descriptor abierto debe coincidir con el inodo
+    // ya verificado dentro del worktree y ningún componente puede haberse cambiado a symlink.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_meta.dev() != leaf_meta.dev() || opened_meta.ino() != leaf_meta.ino() {
+            return Err(PathError::OutsideRepository.into());
+        }
+    }
+    verify_no_symlink_components(repo_path, file_path)?;
+    let post_target = realpath(&absolute_path)
+        .map_err(|error| node_error_message(&error, "realpath", &absolute_path))?;
+    if !post_target.starts_with(&canonical_root) {
+        return Err(PathError::OutsideRepository.into());
+    }
+
+    let size = opened_meta.len();
+    let executable = is_metadata_executable(&opened_meta);
+    if size > max_bytes {
+        return Ok(UntrackedFileRead::TooLarge { size });
+    }
+
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| node_error_message(&error, "read", &absolute_path))?;
+    if bytes.len() as u64 > max_bytes {
+        return Ok(UntrackedFileRead::TooLarge {
+            size: bytes.len() as u64,
         });
     }
 
-    let content = read_utf8(&absolute_path)?;
+    Ok(UntrackedFileRead::Bytes {
+        bytes,
+        size,
+        executable,
+    })
+}
+
+pub(crate) fn build_untracked_diff(
+    git: &Git,
+    repo_path: &Path,
+    file_path: &str,
+) -> Inner<DiffPayload> {
+    let (bytes, size, executable) =
+        match read_verified_untracked_file(git, repo_path, file_path, MAX_DIFF_BYTES)? {
+            UntrackedFileRead::TooLarge { size } => {
+                return Ok(DiffPayload {
+                    diff: String::new(),
+                    size,
+                    too_large: true,
+                    whole_file_fell_back: false,
+                });
+            }
+            UntrackedFileRead::Bytes {
+                bytes,
+                size,
+                executable,
+            } => (bytes, size, executable),
+        };
+
+    let content = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = if content.is_empty() {
         Vec::new()
     } else {
@@ -152,10 +328,11 @@ pub(crate) fn build_untracked_diff(repo_path: &Path, file_path: &str) -> Inner<D
         .map(|line| format!("+{line}"))
         .collect::<Vec<_>>()
         .join("\n");
+    let mode = if executable { "100755" } else { "100644" };
 
     let diff = [
         format!("diff --git a/{file_path} b/{file_path}"),
-        "new file mode 100644".to_string(),
+        format!("new file mode {mode}"),
         "--- /dev/null".to_string(),
         format!("+++ b/{file_path}"),
         format!("@@ -0,0 +1,{} @@", lines.len()),
@@ -185,7 +362,7 @@ pub fn get_diff(
         let normalized_path = normalize_repository_file_path(repo_path, file_path)?;
 
         if is_untracked {
-            return build_untracked_diff(repo_path, &normalized_path);
+            return build_untracked_diff(&git, repo_path, &normalized_path);
         }
 
         // Si es staged, usar --cached, sino diff normal
@@ -898,5 +1075,50 @@ mod tests {
             !output_target.exists(),
             "git show must never interpret commit_hash as --output"
         );
+    }
+
+    #[test]
+    fn untracked_diff_rejects_git_metadata_ignored_tracked_and_symlinks() {
+        let repo = TestRepo::new();
+        repo.commit_file("tracked.txt", "secret-tracked\n", "init");
+        repo.write(".gitignore", ".env\n");
+        repo.write(".env", "API_KEY=super-secret\n");
+
+        let options = DiffOptions::default();
+
+        // `.git/config` must never be readable via `is_untracked: true`.
+        assert!(get_diff(&repo.path, ".git/config", false, true, &options).is_err());
+        assert!(get_diff(&repo.path, ".GIT/config", false, true, &options).is_err());
+
+        // Tracked and gitignored files must be rejected when requested as untracked.
+        assert!(get_diff(&repo.path, "tracked.txt", false, true, &options).is_err());
+        assert!(get_diff(&repo.path, ".env", false, true, &options).is_err());
+
+        // Symlink pointing outside the repository (and symlinked directory) must be rejected.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("host-secret.txt");
+            std::fs::write(&secret, "TOP_SECRET\n").unwrap();
+            std::os::unix::fs::symlink(&secret, repo.path.join("escape.txt")).unwrap();
+            assert!(get_diff(&repo.path, "escape.txt", false, true, &options).is_err());
+
+            std::os::unix::fs::symlink(outside.path(), repo.path.join("escape-dir")).unwrap();
+            assert!(
+                get_diff(
+                    &repo.path,
+                    "escape-dir/host-secret.txt",
+                    false,
+                    true,
+                    &options
+                )
+                .is_err()
+            );
+
+            // Leading `:` filename is valid on Unix and must not be parsed as git pathspec magic.
+            repo.write(":notes.txt", "colon filename\n");
+            let colon = get_diff(&repo.path, ":notes.txt", false, true, &options).unwrap();
+            assert!(colon.diff.contains("+colon filename"), "{}", colon.diff);
+        }
     }
 }

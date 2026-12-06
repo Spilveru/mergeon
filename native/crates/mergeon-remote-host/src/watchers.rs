@@ -1,10 +1,13 @@
 //! On-demand, reference-counted per-repository live watchers producing SSE envelopes.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::Result;
 use mergeon_observe::{
@@ -102,10 +105,15 @@ impl RepoWatcherHub {
         repo_path: PathBuf,
     ) -> Result<(SseEnvelope, RepoSubscription)> {
         let path_for_snap = repo_path.clone();
-        let initial_snapshot = tokio::task::spawn_blocking(move || {
-            read_local_snapshot(&path_for_snap, DEFAULT_OBSERVE_COMMIT_LIMIT)
-        })
-        .await??;
+        let (initial_snapshot, initial_head_fp, initial_refs_fp, initial_wt_fp) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let snap = read_local_snapshot(&path_for_snap, DEFAULT_OBSERVE_COMMIT_LIMIT)?;
+                let head_fp = get_head_fingerprint(&path_for_snap);
+                let refs_fp = get_refs_fingerprint(&path_for_snap);
+                let wt_fp = compute_linked_worktree_fingerprint(&snap.worktrees);
+                Ok((snap, head_fp, refs_fp, wt_fp))
+            })
+            .await??;
 
         let (rx, seq, initial_id) = {
             let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
@@ -132,7 +140,12 @@ impl RepoWatcherHub {
                     let _ = reason_sender.send(change.reason);
                 });
 
-                let initial_state = WatchBaseline::from_snapshot(&repo_path, &initial_snapshot);
+                let initial_state = WatchBaseline::from_parts(
+                    &initial_snapshot,
+                    initial_head_fp,
+                    initial_refs_fp,
+                    initial_wt_fp,
+                );
                 let task_tx = tx.clone();
                 let task_seq = Arc::clone(&seq);
                 let task_path = repo_path.clone();
@@ -229,6 +242,7 @@ impl RepoWatcherHub {
 struct WatchBaseline {
     working_tree: WorkingTreeSnapshot,
     worktrees: Vec<ObservedWorktree>,
+    linked_worktree_fingerprint: u64,
     head_hash: Option<String>,
     current_branch: String,
     head_fingerprint: Option<String>,
@@ -236,16 +250,145 @@ struct WatchBaseline {
 }
 
 impl WatchBaseline {
-    fn from_snapshot(repo_path: &Path, snapshot: &ObserveSnapshot) -> Self {
+    fn from_parts(
+        snapshot: &ObserveSnapshot,
+        head_fingerprint: Option<String>,
+        refs_fingerprint: Option<String>,
+        linked_worktree_fingerprint: u64,
+    ) -> Self {
         Self {
             working_tree: snapshot.working_tree.clone(),
             worktrees: snapshot.worktrees.clone(),
+            linked_worktree_fingerprint,
             head_hash: snapshot.head_hash.clone(),
             current_branch: snapshot.current_branch.clone(),
-            head_fingerprint: get_head_fingerprint(repo_path),
-            refs_fingerprint: get_refs_fingerprint(repo_path),
+            head_fingerprint,
+            refs_fingerprint,
         }
     }
+}
+
+const MAX_FINGERPRINT_CONTENT_FILES_PER_WT: usize = 64;
+const MAX_FINGERPRINT_BYTES_PER_FILE: u64 = 64 * 1024;
+const MAX_FINGERPRINT_INDEX_BYTES: u64 = 2 * 1024 * 1024;
+
+fn hash_file_meta_and_bounded_bytes(
+    path: &Path,
+    hash_bytes: bool,
+    max_bytes: u64,
+    hasher: &mut DefaultHasher,
+) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.file_type().is_file() {
+        return;
+    }
+    meta.len().hash(hasher);
+    if let Ok(modified) = meta.modified()
+        && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
+    {
+        dur.as_nanos().hash(hasher);
+    }
+    if hash_bytes && let Ok(file) = std::fs::File::open(path) {
+        let mut buf = Vec::new();
+        if file.take(max_bytes).read_to_end(&mut buf).is_ok() {
+            buf.hash(hasher);
+        }
+    }
+}
+
+fn resolve_worktree_git_dir(wt_root: &Path) -> Option<PathBuf> {
+    let dot_git = wt_root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let raw = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        Some(wt_root.join(path))
+    }
+}
+
+/// Computes a lightweight fingerprint across all linked (`!is_current`) worktrees
+/// including their Git index (staged blobs) and dirty file metadata/bounded content
+/// prefixes, so in-place or staged-only edits that preserve line counts still trigger
+/// live SSE invalidation.
+fn compute_linked_worktree_fingerprint(worktrees: &[ObservedWorktree]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for wt in worktrees.iter().filter(|w| !w.is_current) {
+        wt.path.hash(&mut hasher);
+        wt.branch.hash(&mut hasher);
+        wt.head_hash.hash(&mut hasher);
+        wt.dirty_files.hash(&mut hasher);
+        wt.additions.hash(&mut hasher);
+        wt.deletions.hash(&mut hasher);
+
+        let wt_root = Path::new(&wt.path);
+        // Hash the worktree's Git index so staged-only blob changes (even with identical
+        // line stats and working-tree copy) always invalidate the fingerprint.
+        if let Some(git_dir) = resolve_worktree_git_dir(wt_root) {
+            let index_path = git_dir.join("index");
+            let index_small = std::fs::symlink_metadata(&index_path)
+                .ok()
+                .is_some_and(|m| m.is_file() && m.len() <= MAX_FINGERPRINT_INDEX_BYTES);
+            hash_file_meta_and_bounded_bytes(
+                &index_path,
+                index_small,
+                MAX_FINGERPRINT_INDEX_BYTES,
+                &mut hasher,
+            );
+        }
+
+        if wt.dirty_files == 0 {
+            continue;
+        }
+        let Ok(tree) = read_local_working_tree(wt_root) else {
+            continue;
+        };
+        for (idx, entry) in tree.files.iter().enumerate() {
+            entry.path.hash(&mut hasher);
+            entry.status.hash(&mut hasher);
+            entry.staged.hash(&mut hasher);
+            entry.unstaged.hash(&mut hasher);
+            entry.untracked.hash(&mut hasher);
+            entry.additions.hash(&mut hasher);
+            entry.deletions.hash(&mut hasher);
+
+            let full = wt_root.join(&entry.path);
+            let hash_content = idx < MAX_FINGERPRINT_CONTENT_FILES_PER_WT;
+            hash_file_meta_and_bounded_bytes(
+                &full,
+                hash_content,
+                MAX_FINGERPRINT_BYTES_PER_FILE,
+                &mut hasher,
+            );
+        }
+    }
+    hasher.finish()
+}
+
+fn repo_may_have_linked_worktrees(repo_path: &Path, known: &[ObservedWorktree]) -> bool {
+    if known.iter().any(|w| !w.is_current) {
+        return true;
+    }
+    let wt_dir = repo_path.join(".git").join("worktrees");
+    std::fs::read_dir(wt_dir)
+        .ok()
+        .is_some_and(|mut entries| entries.next().is_some())
+}
+
+struct WorktreePollOutcome {
+    snapshot: ObserveSnapshot,
+    head_fp: Option<String>,
+    refs_fp: Option<String>,
+    linked_wt_fp: u64,
 }
 
 async fn run_repo_watch_loop(
@@ -257,9 +400,11 @@ async fn run_repo_watch_loop(
     seq: Arc<AtomicU64>,
 ) {
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Skip the immediate first tick so we don't spam a heartbeat right after Snapshot.
     heartbeat.tick().await;
     let mut worktree_poll = tokio::time::interval(WORKTREE_POLL_INTERVAL);
+    worktree_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     worktree_poll.tick().await;
 
     loop {
@@ -282,26 +427,47 @@ async fn run_repo_watch_loop(
                 let path = repo_path.clone();
                 let current_wt = baseline.working_tree.clone();
                 let prev_worktrees = baseline.worktrees.clone();
+                let prev_linked_fp = baseline.linked_worktree_fingerprint;
                 let probe = tokio::task::spawn_blocking(move || {
+                    if !repo_may_have_linked_worktrees(&path, &prev_worktrees) {
+                        return None;
+                    }
                     let next_worktrees = read_observed_worktrees(&path, &current_wt);
-                    if next_worktrees != prev_worktrees {
-                        read_local_snapshot(&path, DEFAULT_OBSERVE_COMMIT_LIMIT).ok()
+                    let next_linked_fp = compute_linked_worktree_fingerprint(&next_worktrees);
+                    let linked_changed = next_linked_fp != prev_linked_fp
+                        || next_worktrees
+                            .iter()
+                            .filter(|w| !w.is_current)
+                            .ne(prev_worktrees.iter().filter(|w| !w.is_current));
+                    if linked_changed {
+                        let snapshot = read_local_snapshot(&path, DEFAULT_OBSERVE_COMMIT_LIMIT).ok()?;
+                        let head_fp = get_head_fingerprint(&path);
+                        let refs_fp = get_refs_fingerprint(&path);
+                        let linked_wt_fp = compute_linked_worktree_fingerprint(&snapshot.worktrees);
+                        Some(WorktreePollOutcome {
+                            snapshot,
+                            head_fp,
+                            refs_fp,
+                            linked_wt_fp,
+                        })
                     } else {
                         None
                     }
                 })
                 .await;
-                if let Ok(Some(snapshot)) = probe {
+                if let Ok(Some(outcome)) = probe {
+                    let snapshot = outcome.snapshot;
                     let deltas = compute_working_tree_deltas(
                         &baseline.working_tree,
                         &snapshot.working_tree,
                     );
                     baseline.working_tree = snapshot.working_tree.clone();
                     baseline.worktrees = snapshot.worktrees.clone();
+                    baseline.linked_worktree_fingerprint = outcome.linked_wt_fp;
                     baseline.head_hash = snapshot.head_hash.clone();
                     baseline.current_branch = snapshot.current_branch.clone();
-                    baseline.head_fingerprint = get_head_fingerprint(&repo_path);
-                    baseline.refs_fingerprint = get_refs_fingerprint(&repo_path);
+                    baseline.head_fingerprint = outcome.head_fp;
+                    baseline.refs_fingerprint = outcome.refs_fp;
                     let id = seq.fetch_add(1, Ordering::Relaxed) + 1;
                     let _ = tx.send(SseEnvelope {
                         id,
@@ -343,12 +509,15 @@ async fn run_repo_watch_loop(
                         || next_refs_fp != prev_refs_fp;
 
                     if head_or_refs_changed {
-                        read_local_snapshot(&path, DEFAULT_OBSERVE_COMMIT_LIMIT)
-                            .map(|snap| RefreshOutcome::Full {
+                        read_local_snapshot(&path, DEFAULT_OBSERVE_COMMIT_LIMIT).map(|snap| {
+                            let linked_wt_fp = compute_linked_worktree_fingerprint(&snap.worktrees);
+                            RefreshOutcome::Full {
                                 snapshot: Box::new(snap),
                                 head_fp: next_head_fp,
                                 refs_fp: next_refs_fp,
-                            })
+                                linked_wt_fp,
+                            }
+                        })
                     } else {
                         read_local_working_tree(&path)
                             .map(|working_tree| RefreshOutcome::WorkingTree {
@@ -365,7 +534,12 @@ async fn run_repo_watch_loop(
                 };
 
                 match outcome {
-                    RefreshOutcome::Full { snapshot, head_fp, refs_fp } => {
+                    RefreshOutcome::Full {
+                        snapshot,
+                        head_fp,
+                        refs_fp,
+                        linked_wt_fp,
+                    } => {
                         let snapshot = *snapshot;
                         let deltas = compute_working_tree_deltas(
                             &baseline.working_tree,
@@ -374,6 +548,7 @@ async fn run_repo_watch_loop(
                         let graph_changed = snapshot.head_hash != baseline.head_hash
                             || snapshot.current_branch != baseline.current_branch
                             || snapshot.worktrees != baseline.worktrees
+                            || linked_wt_fp != baseline.linked_worktree_fingerprint
                             || head_fp != baseline.head_fingerprint
                             || refs_fp != baseline.refs_fingerprint;
                         let wt_changed =
@@ -381,6 +556,7 @@ async fn run_repo_watch_loop(
 
                         baseline.working_tree = snapshot.working_tree.clone();
                         baseline.worktrees = snapshot.worktrees.clone();
+                        baseline.linked_worktree_fingerprint = linked_wt_fp;
                         baseline.head_hash = snapshot.head_hash.clone();
                         baseline.current_branch = snapshot.current_branch.clone();
                         baseline.head_fingerprint = head_fp;
@@ -422,6 +598,13 @@ async fn run_repo_watch_loop(
 
                         if wt_changed {
                             baseline.working_tree = working_tree.clone();
+                            for wt in &mut baseline.worktrees {
+                                if wt.is_current {
+                                    wt.dirty_files = working_tree.files.len();
+                                    wt.additions = working_tree.total_additions;
+                                    wt.deletions = working_tree.total_deletions;
+                                }
+                            }
                             let id = seq.fetch_add(1, Ordering::Relaxed) + 1;
                             let _ = tx.send(SseEnvelope {
                                 id,
@@ -444,6 +627,7 @@ enum RefreshOutcome {
         snapshot: Box<ObserveSnapshot>,
         head_fp: Option<String>,
         refs_fp: Option<String>,
+        linked_wt_fp: u64,
     },
     WorkingTree {
         working_tree: WorkingTreeSnapshot,
@@ -500,5 +684,94 @@ mod tests {
 
         drop(sub2);
         assert_eq!(hub.active_watcher_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn main_checkout_edit_does_not_emit_spurious_graph_updated_on_worktree_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "Initial"]);
+
+        let hub = RepoWatcherHub::new(Handle::current());
+        let (_init, mut sub) = hub
+            .subscribe("repo-main-only".into(), root.to_path_buf())
+            .await
+            .unwrap();
+
+        std::fs::write(root.join("a.txt"), "hello\nworld\n").unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(3), sub.recv())
+            .await
+            .expect("should receive WorkingTreeUpdated")
+            .unwrap();
+        assert!(
+            matches!(first.event, ObserveEvent::WorkingTreeUpdated { .. }),
+            "expected WorkingTreeUpdated, got {:?}",
+            first.event
+        );
+
+        // Wait past WORKTREE_POLL_INTERVAL (2.5s) and verify no spurious GraphUpdated arrives.
+        let spurious = tokio::time::timeout(Duration::from_millis(3000), sub.recv()).await;
+        if let Ok(Ok(env)) = spurious {
+            assert!(
+                !matches!(env.event, ObserveEvent::GraphUpdated { .. }),
+                "unexpected spurious GraphUpdated after main checkout edit: {:?}",
+                env.event
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_worktree_same_line_count_edit_triggers_graph_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_dir = dir.path().join("main");
+        let wt_dir = dir.path().join("linked-wt");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        git(&main_dir, &["init", "-b", "main"]);
+        std::fs::write(main_dir.join("a.txt"), "alpha\n").unwrap();
+        git(&main_dir, &["add", "."]);
+        git(&main_dir, &["commit", "-m", "Initial"]);
+        git(
+            &main_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/wt",
+                wt_dir.to_str().unwrap(),
+            ],
+        );
+        // Make `a.txt` already dirty with +1/-1 before subscribing.
+        std::fs::write(wt_dir.join("a.txt"), "bravo\n").unwrap();
+
+        let hub = RepoWatcherHub::new(Handle::current());
+        let (_init, mut sub) = hub
+            .subscribe("repo-linked".into(), main_dir.clone())
+            .await
+            .unwrap();
+
+        // Replace in-place keeping the exact same line count (+1/-1) and file length.
+        std::fs::write(wt_dir.join("a.txt"), "delta\n").unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_graph_updated = false;
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, sub.recv()).await {
+                Ok(Ok(env)) if matches!(env.event, ObserveEvent::GraphUpdated { .. }) => {
+                    saw_graph_updated = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            saw_graph_updated,
+            "expected GraphUpdated SSE event after in-place same-line-count edit in linked worktree"
+        );
     }
 }
