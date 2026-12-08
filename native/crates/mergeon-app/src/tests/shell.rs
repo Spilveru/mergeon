@@ -432,6 +432,51 @@ async fn shortcuts_dispatch_the_same_actions_as_the_original(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+async fn cmd_w_closes_the_window_only_when_there_is_no_document(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let repo = TestRepo::new();
+    app.open(&repo, cx).await;
+    app.clear_events();
+
+    // Commits / Local Changes: no hay documento que cerrar.
+    app.model.update(cx, |model, cx| {
+        model.handle_keyboard_shortcut(ShortcutAction::CloseTab, cx)
+    });
+    cx.run_until_parked();
+
+    let events = app.events();
+    if cfg!(target_os = "macos") {
+        assert!(events.contains(&AppEvent::Window(WindowRequest::Close)));
+    } else {
+        assert!(!events.contains(&AppEvent::Window(WindowRequest::Close)));
+    }
+    assert_eq!(
+        app.model
+            .read_with(cx, |model, _| model.open_repositories().len()),
+        1
+    );
+
+    // Con un documento abierto el atajo lo cierra a él y la ventana sigue.
+    let path = repo.id();
+    app.model.update(cx, |model, cx| {
+        model.open_workspace_file(&path, &FileTabDescriptor::working("README.md"), false, cx);
+    });
+    app.clear_events();
+    app.model.update(cx, |model, cx| {
+        model.handle_keyboard_shortcut(ShortcutAction::CloseTab, cx)
+    });
+    cx.run_until_parked();
+
+    assert!(app.model.read_with(cx, |model, _| {
+        model.repository_workspace(&path).tabs.is_empty()
+    }));
+    assert!(
+        !app.events()
+            .contains(&AppEvent::Window(WindowRequest::Close))
+    );
+}
+
+#[gpui_kit::test]
 async fn cloning_from_github_needs_an_account_first(cx: &mut TestAppContext) {
     let app = TestApp::new(cx);
 
