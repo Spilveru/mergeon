@@ -102,6 +102,13 @@ fn run(action: ShortcutAction, cx: &mut App) {
     cx.defer(move |cx| run_now(action, cx));
 }
 
+/// Ejecuta una acción como si se hubiera pulsado su atajo, con las mismas
+/// guardas (diálogo abierto, campo de texto). Lo usan las entradas del menú
+/// que no pueden declarar su atajo como equivalente del sistema.
+pub(crate) fn dispatch(action: ShortcutAction, cx: &mut App) {
+    run(action, cx);
+}
+
 fn run_now(action: ShortcutAction, cx: &mut App) {
     let Some(binding) = binding_for(action) else {
         return;
@@ -110,7 +117,14 @@ fn run_now(action: ShortcutAction, cx: &mut App) {
         .active_window()
         .or_else(|| cx.windows().into_iter().next())
     else {
-        log::debug!("atajo {action:?} sin ventana");
+        // En macOS cerrar la última ventana no termina la app; el menú (y
+        // `⌘Q`) siguen ahí. Sin ventana no hay cáscara que apague el backend,
+        // pero salir es mejor que una entrada de menú muda.
+        if matches!(action, ShortcutAction::Quit) {
+            cx.quit();
+        } else {
+            log::debug!("atajo {action:?} sin ventana");
+        }
         return;
     };
     let allowed = window.update(cx, |_, window, cx| {

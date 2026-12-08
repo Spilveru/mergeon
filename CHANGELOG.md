@@ -5,6 +5,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+### Corregido
+
+- **Menú de la aplicación:** la app nativa no registraba ningún menú. macOS vuelve a mostrar su barra del sistema (*Mergeon*, *File*, *Edit*, *View*, *Repository*, *Window*, *Help*) y Windows/Linux pintan los mismos menús a la izquierda de las pestañas de la barra de título. Las entradas reutilizan los atajos existentes; las que chocan con el teclado de un campo de texto o con el buscador del diff (deshacer/rehacer, buscar commits, cambiar de vista con `⌥1`/`⌥2` y navegar documentos con `⌥←`/`⌥→`) no se declaran como equivalentes del sistema para no robarles la tecla.
+
 ## [0.18.2] — 2026-12-06
 
 ### Seguridad

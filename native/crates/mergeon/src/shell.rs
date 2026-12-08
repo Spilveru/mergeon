@@ -519,6 +519,13 @@ struct RemoteCanvasEntry {
     _pump: gpui_kit::Task<()>,
 }
 
+/// Un menú de la barra de título (Windows y Linux): su nombre y las filas ya
+/// construidas una vez, para no rehacerlas en cada fotograma.
+struct TitleBarMenu {
+    name: SharedString,
+    items: Rc<Vec<mergeon_ui::menu::MenuItem>>,
+}
+
 pub struct AppShell {
     model: Entity<AppModel>,
     shown: ShellState,
@@ -539,6 +546,10 @@ pub struct AppShell {
     scrolled_tab: Option<(usize, usize, bool, bool)>,
     /// Archivos de cada repositorio para "Go to file…".
     file_index: Entity<FileIndex>,
+    /// Menús de la ventana para Windows y Linux (`AppMenuBar` no encaja en la
+    /// barra de título estrecha; se pintan con los botones de `mergeon_ui`).
+    /// En macOS los lleva la barra del sistema y no se dibujan aquí.
+    app_menus: Vec<TitleBarMenu>,
     palette: Option<OpenPalette>,
     workspace_switcher: Option<OpenWorkspaceSwitcher>,
     _subscriptions: Vec<Subscription>,
@@ -619,6 +630,20 @@ impl AppShell {
             tab_scroll: ScrollHandle::new(),
             scrolled_tab: None,
             file_index: cx.new(|_| FileIndex::new()),
+            app_menus: if cfg!(target_os = "macos") {
+                Vec::new()
+            } else {
+                crate::menus::app_menus()
+                    .into_iter()
+                    .map(|menu| {
+                        let menu = menu.owned();
+                        TitleBarMenu {
+                            name: menu.name.clone(),
+                            items: Rc::new(crate::menus::ui_items(&menu.items)),
+                        }
+                    })
+                    .collect()
+            },
             palette: None,
             workspace_switcher: None,
             _subscriptions: subscriptions,
@@ -2166,6 +2191,30 @@ impl AppShell {
         }
     }
 
+    /// La barra de menús de Windows y Linux, a la izquierda de las pestañas.
+    /// En macOS devuelve `None`: el menú lo pinta el sistema.
+    fn render_app_menu_bar(&self) -> Option<gpui_kit::AnyElement> {
+        if cfg!(target_os = "macos") || self.app_menus.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(1.))
+                .children(self.app_menus.iter().enumerate().map(|(index, menu)| {
+                    let items = menu.items.clone();
+                    mergeon_ui::button(SharedString::from(format!("app-menu-{index}")))
+                        .ghost()
+                        .xs()
+                        .label(menu.name.clone())
+                        .dropdown_menu_items(move |_, _| (*items).clone())
+                }))
+                .into_any_element(),
+        )
+    }
+
     fn render_tab_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let repositories: Vec<RepositoryTabInfo> = self.shown.tabs.clone();
         let remote_tabs: Vec<OpenRemoteRepoTab> = self.shown.remote_tabs.clone();
@@ -2474,6 +2523,7 @@ impl AppShell {
                     .h_full()
                     .items_center()
                     .gap(px(4.))
+                    .children(self.render_app_menu_bar())
                     .child(home_tab)
                     .children(workspace_switcher)
                     .when(

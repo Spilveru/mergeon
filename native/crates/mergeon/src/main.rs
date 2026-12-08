@@ -3,6 +3,7 @@
 mod commands;
 mod file_index;
 mod logging;
+mod menus;
 mod palette;
 #[cfg(test)]
 mod palette_tests;
@@ -55,6 +56,10 @@ pub(crate) fn rebind_shortcuts(
     cx.clear_key_bindings();
     shortcuts::bind_keys(cx, overrides);
     bind_ui_and_view_keys(cx);
+    // Los equivalentes del menú nativo (macOS) se congelan al crearlo: al
+    // cambiar un atajo hay que volver a publicarlo o el menú seguiría
+    // mostrando (y ejecutando) el anterior.
+    menus::install(cx);
 }
 
 fn bind_ui_and_view_keys(cx: &mut gpui_kit::App) {
@@ -78,6 +83,8 @@ fn main() {
             // Windows; sin ella GPUI no publica ninguna).
             cx.set_app_identity("io.github.spilveru.Mergeon", "Mergeon");
             init_bindings(cx);
+            menus::init(cx);
+            menus::install(cx);
             test_mode::install_ui_doubles(cx);
             mergeon_app::startup::trace("ui initialized");
 
