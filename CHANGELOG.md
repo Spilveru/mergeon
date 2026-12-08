@@ -5,6 +5,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+### Corregido
+
+- **Reabrir la ventana desde el Dock (macOS):** tras cerrar la ventana, pulsar el ícono del Dock vuelve a abrir la ventana principal sobre la misma sesión (repositorios, pestañas y avisos siguen ahí) en lugar de no hacer nada; si la ventana solo estaba minimizada, se trae al frente.
+
 ## [0.18.2] — 2026-12-06
 
 ### Seguridad

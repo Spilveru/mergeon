@@ -67,95 +67,130 @@ fn bind_ui_and_view_keys(cx: &mut gpui_kit::App) {
     mergeon_view_changes::init(cx);
 }
 
+/// Abre la ventana principal y hace que los avisos, confirmaciones y prompts
+/// del modelo apunten a ella.
+///
+/// En macOS cerrar la ventana no termina la aplicación; el modelo sigue vivo
+/// con los repositorios abiertos. Al pulsar el ícono del Dock sin ventanas
+/// visibles se vuelve a llamar para crear otra ventana sobre la misma sesión.
+fn open_main_window(
+    cx: &mut gpui_kit::App,
+    pick_directory: crate::test_mode::PickDirectoryAnswer,
+) -> anyhow::Result<gpui_kit::AnyWindowHandle> {
+    let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+    let window_options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(960.), px(600.))),
+        window_decorations: Some(WindowDecorations::Client),
+        app_id: Some("io.github.spilveru.Mergeon".into()),
+        ..TitleBar::window_options()
+    };
+    let (window, _shell) = gpui_kit::open_window(window_options, cx, |window, cx| {
+        window.set_window_title("Mergeon");
+        cx.new(|cx| AppShell::new(window, cx))
+    })?;
+    AppModel::global(cx).update(cx, |model, cx| {
+        model.set_ui_host(Rc::new(ShellUiHost::new(window, pick_directory)), cx);
+    });
+    Ok(window)
+}
+
 fn main() {
     mergeon_app::startup::mark_origin();
     logging::init();
 
-    gpui_kit::application()
-        .with_assets(mergeon_ui::Assets)
-        .run(|cx| {
-            // Identidad para las notificaciones del sistema (AppUserModelID en
-            // Windows; sin ella GPUI no publica ninguna).
-            cx.set_app_identity("io.github.spilveru.Mergeon", "Mergeon");
-            init_bindings(cx);
-            test_mode::install_ui_doubles(cx);
-            mergeon_app::startup::trace("ui initialized");
+    let application = gpui_kit::application().with_assets(mergeon_ui::Assets);
+    // En macOS cerrar la ventana no termina la aplicación. Al pulsar el ícono
+    // del Dock sin ventanas visibles macOS pide reabrir: se crea otra ventana
+    // sobre el mismo modelo (con los repositorios y pestañas que siguen
+    // abiertos) o se trae al frente la que estuviera minimizada.
+    application.on_reopen(|cx| {
+        // Antes de que `run` cree el modelo, el arranque normal abrirá la
+        // ventana; este callback solo reabre una sesión ya iniciada.
+        if AppModel::try_global(cx).is_none() {
+            return;
+        }
+        let windows = cx.windows();
+        if let Some(window) = windows.first().copied() {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+            return;
+        }
+        match open_main_window(cx, test_mode::PickDirectoryAnswer::default()) {
+            Ok(_) => cx.activate(true),
+            Err(error) => log::error!("no se pudo reabrir la ventana: {error}"),
+        }
+    });
+    application.run(|cx| {
+        // Identidad para las notificaciones del sistema (AppUserModelID en
+        // Windows; sin ella GPUI no publica ninguna).
+        cx.set_app_identity("io.github.spilveru.Mergeon", "Mergeon");
+        init_bindings(cx);
+        test_mode::install_ui_doubles(cx);
+        mergeon_app::startup::trace("ui initialized");
 
-            let updater = Arc::new(AppUpdater::new(UpdaterConfig::for_current_process(
-                env!("CARGO_PKG_VERSION"),
-                is_packaged(),
-            )));
-            let mut options =
-                BackendOptions::new().updater(Arc::new(AppUpdaterBridge::new(updater.clone())));
-            // Perfil alternativo (desarrollo, capturas, pruebas manuales) sin tocar
-            // la configuración real del usuario.
-            if let Some(dir) = std::env::var_os("MERGEON_USER_DATA_DIR") {
-                let dir = std::path::PathBuf::from(dir);
-                if let Err(error) = std::fs::create_dir_all(&dir) {
-                    log::error!("no se pudo crear {}: {error}", dir.display());
-                }
-                options = options
-                    .store_path(dir.join("settings.json"))
-                    .without_electron_import();
+        let updater = Arc::new(AppUpdater::new(UpdaterConfig::for_current_process(
+            env!("CARGO_PKG_VERSION"),
+            is_packaged(),
+        )));
+        let mut options =
+            BackendOptions::new().updater(Arc::new(AppUpdaterBridge::new(updater.clone())));
+        // Perfil alternativo (desarrollo, capturas, pruebas manuales) sin tocar
+        // la configuración real del usuario.
+        if let Some(dir) = std::env::var_os("MERGEON_USER_DATA_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                log::error!("no se pudo crear {}: {error}", dir.display());
             }
-            let options = test_mode::configure_backend(options);
-            let (backend, events) = match backend_with_events(options) {
-                Ok(backend) => backend,
-                Err(error) => {
-                    log::error!("no se pudo iniciar el backend: {error}");
-                    cx.quit();
-                    return;
-                }
-            };
-            mergeon_app::startup::trace("backend ready");
-            let model = AppModel::init(backend, events, cx);
+            options = options
+                .store_path(dir.join("settings.json"))
+                .without_electron_import();
+        }
+        let options = test_mode::configure_backend(options);
+        let (backend, events) = match backend_with_events(options) {
+            Ok(backend) => backend,
+            Err(error) => {
+                log::error!("no se pudo iniciar el backend: {error}");
+                cx.quit();
+                return;
+            }
+        };
+        mergeon_app::startup::trace("backend ready");
+        let model = AppModel::init(backend, events, cx);
 
-            let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-            let window_options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(960.), px(600.))),
-                window_decorations: Some(WindowDecorations::Client),
-                app_id: Some("io.github.spilveru.Mergeon".into()),
-                ..TitleBar::window_options()
-            };
-            let (window, _shell) = match gpui_kit::open_window(window_options, cx, |window, cx| {
-                window.set_window_title("Mergeon");
-                cx.new(|cx| AppShell::new(window, cx))
-            }) {
-                Ok(opened) => opened,
-                Err(error) => {
-                    log::error!("no se pudo abrir la ventana: {error}");
-                    cx.quit();
-                    return;
-                }
-            };
+        let pick_directory = test_mode::PickDirectoryAnswer::default();
+        let window = match open_main_window(cx, pick_directory.clone()) {
+            Ok(window) => window,
+            Err(error) => {
+                log::error!("no se pudo abrir la ventana: {error}");
+                cx.quit();
+                return;
+            }
+        };
 
-            mergeon_app::startup::trace("window opened");
-            model.update(cx, |model, cx| {
-                let pick_directory = test_mode::PickDirectoryAnswer::default();
-                test_mode::start_control(window, pick_directory.clone(), cx);
-                model.set_ui_host(Rc::new(ShellUiHost::new(window, pick_directory)), cx);
-                let started = model.start(cx);
-                // `mergeon <ruta>...`: abre esos repositorios al arrancar.
-                let paths: Vec<String> = std::env::args().skip(1).collect();
-                cx.spawn(async move |this, cx| {
-                    started.await;
-                    for path in paths {
-                        let opened = this.update(cx, |model, cx| {
-                            model.open_repository_path(
-                                &path,
-                                "The selected directory is not a valid Git repository",
-                                cx,
-                            )
-                        });
-                        if let Ok(opened) = opened {
-                            let _ = opened.await;
-                        }
+        mergeon_app::startup::trace("window opened");
+        model.update(cx, |model, cx| {
+            test_mode::start_control(window, pick_directory, cx);
+            let started = model.start(cx);
+            // `mergeon <ruta>...`: abre esos repositorios al arrancar.
+            let paths: Vec<String> = std::env::args().skip(1).collect();
+            cx.spawn(async move |this, cx| {
+                started.await;
+                for path in paths {
+                    let opened = this.update(cx, |model, cx| {
+                        model.open_repository_path(
+                            &path,
+                            "The selected directory is not a valid Git repository",
+                            cx,
+                        )
+                    });
+                    if let Ok(opened) = opened {
+                        let _ = opened.await;
                     }
-                })
-                .detach();
-            });
-            updater.start();
-            cx.activate(true);
+                }
+            })
+            .detach();
         });
+        updater.start();
+        cx.activate(true);
+    });
 }
