@@ -78,6 +78,9 @@ pub enum DialogRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WindowRequest {
     Minimize,
+    /// Cierra la ventana actual, no la aplicación: en macOS queda en el Dock,
+    /// igual que con el botón rojo.
+    Close,
     Quit,
     ToggleDevTools,
     /// `reloadApplication` terminó de reiniciar el estado: las vistas deben
@@ -675,7 +678,9 @@ impl AppModel {
             ShortcutAction::OpenInEditor => self.open_active_in_editor(cx).detach(),
             ShortcutAction::OpenPreferences => self.open_settings("appearance", cx),
             ShortcutAction::OpenShortcutsHelp => self.open_settings("shortcuts", cx),
-            ShortcutAction::CloseTab => self.close_current_tab(cx),
+            ShortcutAction::CloseTab => {
+                self.close_current_tab(cx);
+            }
             ShortcutAction::CloseRepository => self.close_active_repository(cx),
             ShortcutAction::ReopenClosedRepository => {
                 self.reopen_closed_repository(cx).detach();
@@ -726,6 +731,15 @@ impl AppModel {
                     self.handle_push_direct(cx);
                 }
             }
+            // `mod+w` en macOS también cierra la ventana cuando no hay ningún
+            // documento que cerrar (Commits, Local Changes, Home, sin
+            // repositorio). La paleta y el menú usan `handle_shortcut` y
+            // siguen limitándose a los documentos.
+            ShortcutAction::CloseTab => {
+                if !self.close_current_tab(cx) && cfg!(target_os = "macos") {
+                    self.request_close_window(cx);
+                }
+            }
             other => self.handle_shortcut(other, cx),
         }
     }
@@ -733,6 +747,12 @@ impl AppModel {
     /// `window.api.app.minimize()`: lo ejecuta la cáscara al recibir el evento.
     pub fn request_minimize(&mut self, cx: &mut Context<Self>) {
         cx.emit(AppEvent::Window(WindowRequest::Minimize));
+    }
+
+    /// `window.close()`: cierra la ventana actual, no la aplicación. Lo
+    /// ejecuta la cáscara al recibir el evento.
+    pub fn request_close_window(&mut self, cx: &mut Context<Self>) {
+        cx.emit(AppEvent::Window(WindowRequest::Close));
     }
 
     /// `window.api.app.quit()`: lo ejecuta la cáscara al recibir el evento.

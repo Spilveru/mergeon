@@ -19,7 +19,9 @@ use gpui_kit::{
 use gpui_kit::{ParentElement as _, Styled as _};
 use mergeon_app::shell::DialogRequest;
 use mergeon_app::testing::{RecordingLauncher, RecordingUiHost, TestBackend};
-use mergeon_app::{ActionDialogMode, AddRepository, AppEvent, AppModel, RemoteAction};
+use mergeon_app::{
+    ActionDialogMode, AddRepository, AppEvent, AppModel, RemoteAction, WindowRequest,
+};
 use mergeon_model::command_palette::PaletteKind;
 use mergeon_model::keyboard_shortcuts::ShortcutAction;
 use mergeon_model::workspace_tabs::{FileTabDescriptor, WorkspaceSection};
@@ -1185,7 +1187,8 @@ async fn double_clicking_the_preview_tab_keeps_it_open(cx: &mut TestAppContext) 
 }
 
 /// `Ctrl+W` en Commits o Local Changes ya no cierra el repositorio; con un
-/// documento delante, lo cierra a él.
+/// documento delante, lo cierra a él. Sin documento, en macOS cierra la
+/// ventana.
 #[gpui_kit::test]
 async fn ctrl_w_only_closes_documents(cx: &mut TestAppContext) {
     let harness = Harness::new(cx, true);
@@ -1198,10 +1201,7 @@ async fn ctrl_w_only_closes_documents(cx: &mut TestAppContext) {
             .read_with(cx, |model, _| model.open_repositories().len())
     };
 
-    harness.in_window(cx, |window, cx| window.press("secondary-w", cx));
-    cx.run_until_parked();
-    assert_eq!(open(&harness, cx), 1);
-
+    // Con un documento delante, `mod+w` lo cierra a él, no el repositorio.
     harness.model.update(cx, |model, cx| {
         model.activate_workspace_tab(&path, mergeon_model::workspace_tabs::CHANGES_TAB, cx);
         model.open_workspace_file(&path, &FileTabDescriptor::working("README.md"), false, cx);
@@ -1211,6 +1211,20 @@ async fn ctrl_w_only_closes_documents(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(open(&harness, cx), 1);
     assert!(documents(&harness, cx).1.is_empty());
+
+    // Sin documento, en macOS `mod+w` cierra la ventana (el repositorio sigue
+    // abierto); en el resto de plataformas no hace nada.
+    harness.in_window(cx, |window, cx| window.press("secondary-w", cx));
+    cx.run_until_parked();
+    assert_eq!(open(&harness, cx), 1);
+    let events = harness.events.borrow();
+    if cfg!(target_os = "macos") {
+        assert!(events.contains(&AppEvent::Window(WindowRequest::Close)));
+        drop(events);
+        assert!(!cx.update(|cx| cx.windows().contains(&harness.window)));
+    } else {
+        assert!(!events.contains(&AppEvent::Window(WindowRequest::Close)));
+    }
 }
 
 /// La rama de la barra abre la paleta con solo las ramas.

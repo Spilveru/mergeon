@@ -148,24 +148,28 @@ impl AppModel {
     /// `mod+w`: cierra el documento que se está viendo. En Commits o Local
     /// Changes no hace nada (cerrar el repositorio es `mod+shift+w`: antes un
     /// `mod+w` de más se llevaba el repositorio entero). Con Settings a la
-    /// vista, su pestaña. En Home, nada.
-    pub fn close_current_tab(&mut self, cx: &mut Context<Self>) {
+    /// vista, su pestaña. En Home, nada. Devuelve si cerró algo: la pulsación
+    /// directa del atajo usa `false` para cerrar la ventana en macOS.
+    pub fn close_current_tab(&mut self, cx: &mut Context<Self>) -> bool {
         if self.show_preferences() {
             if self.settings_tab_open() {
                 self.close_settings_tab(cx);
+                return true;
             }
-            return;
+            return false;
         }
         let Some(path) = self
             .active_repository()
             .map(|repository| repository.path.clone())
         else {
-            return;
+            return false;
         };
         let active_tab = self.repository_workspace(&path).active_tab;
-        if !is_fixed_tab(&active_tab) {
-            self.close_workspace_tab(&path, &active_tab, cx);
+        if is_fixed_tab(&active_tab) {
+            return false;
         }
+        self.close_workspace_tab(&path, &active_tab, cx);
+        true
     }
 
     /// `mod+shift+w`: cierra el repositorio activo.
