@@ -5,6 +5,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+### Añadido
+
+- **`⌘W` cierra la ventana en macOS:** cuando no hay un documento que cerrar (Commits, Local Changes, Home o sin repositorio), `⌘W` cierra la ventana actual como el botón rojo; con un documento delante sigue cerrando ese documento.
+
 ## [0.18.2] — 2026-12-06
 
 ### Seguridad
