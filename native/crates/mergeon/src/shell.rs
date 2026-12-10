@@ -1445,6 +1445,7 @@ impl AppShell {
                 views::open_dialog(request, window, cx);
             }
             AppEvent::Window(WindowRequest::Minimize) => window.minimize_window(),
+            AppEvent::Window(WindowRequest::Close) => window.remove_window(),
             AppEvent::Window(WindowRequest::Quit) => {
                 let shutdown = self.model.update(cx, |model, cx| model.shutdown(cx));
                 cx.spawn(async move |_, cx| {

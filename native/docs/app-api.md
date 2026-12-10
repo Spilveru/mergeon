@@ -245,7 +245,7 @@ arrancar.
 | `CommitSelectionRequested { repo_id, hash }` | `show_commit_in_history` (sin original): la pestaña Commits ya está a la vista; la `CommitsView` de ese repositorio elige el commit y lo trae a la vista. |
 | `ShowDialog(DialogRequest)` | Un flujo pide abrir un diálogo: `Launcher`, `GitHubAccount`, `GitHubRepositoryPicker`, `Fetch`, `Pull`, `Push`, `CreateBranch { base_reference, base_label, has_local_changes }`, `OperationsLog`, `Reflog`. |
 | `ThemeChanged { dark }` | `applyTheme`: la cáscara aplica el tema (y la barra de título). |
-| `Window(WindowRequest)` | `Minimize`, `Quit`, `ToggleDevTools`, `Reloaded`. |
+| `Window(WindowRequest)` | `Minimize`, `Close`, `Quit`, `ToggleDevTools`, `Reloaded`. |
 
 Del backend llega además `BackendEvent::OperationProgress` (canal
 `git:operation-progress`), que el modelo aplica al aviso de progreso de su
@@ -548,7 +548,7 @@ las opciones (`model.git_auth_token()`).
 | `hydrateOpenedRepository`, `restoreWorkspaceSession`, `syncActiveRepositoryStatus`, `queueActiveRepositoryStatusSync`, `watchActiveRepositoryStatus`, `stopWatchingRepositoryStatus`, `handleStatusChanged`, `handleOperationEvent` | mismos nombres; `mergeStatusWatchReason` / `isHeadStatusWatchReason` son funciones de `shell` |
 | `handleNonGitRepositoryOpen`, `openRepositoryPath`, `showRepositoryOptions`, `openLocalRepository`, `openGitHubPicker`, `handleRepositoryCloned`, `handleOpenRepository` | mismos nombres |
 | `handleSequenceAction`, `handleCancelOperation`, `handleFetch/Pull/Push`, `promptForOriginRemote`, `runFetch`, `handleFetchSubmit`, `runAutoFetch`, `scheduleAutoFetch`, `handlePullSubmit`, `handlePushSubmit`, `handleStash`, `handleNewBranch`, `handleCreateBranchSubmit`, `handleOpenTerminal`, `handleOpenExplorer` | mismos nombres |
-| `useKeyboardShortcuts([...])` | `handle_shortcut(ShortcutAction, cx)`; `request_minimize`, `request_quit` |
+| `useKeyboardShortcuts([...])` | `handle_shortcut(ShortcutAction, cx)`; `request_minimize`, `request_close_window`, `request_quit` |
 | handlers `focus` / `blur` | `set_window_focused(bool, cx)` |
 | `useSingleFlight` | `run_single_flight`, `is_single_flight_running`, `run_repo_operation_single_flight` |
 | `useCheckoutFlow.runCheckout`, `useCreateBranchFlow.submitCreateBranch` | `run_checkout(repo, CheckoutRequest, cx)`, `submit_create_branch(repo, CreateBranchRequest, cx)` |
@@ -590,7 +590,8 @@ las opciones (`model.git_auth_token()`).
   pide confirmación si hay borrador de commit u operación en curso;
   `close_other_repositories`, `close_repositories_to_the_right`,
   `reopen_closed_repository`, `cycle_repository_tab`,
-  `select_repository_tab_number`, `close_current_tab` (`mod+w`),
+  `select_repository_tab_number`, `close_current_tab` (`mod+w`; en macOS,
+  sin documento que cerrar, `mod+w` cierra la ventana),
   `close_active_repository`, `move_repository_tab`. Al ocultar un repositorio
   se guarda la huella de sus refs y, si cambió al volver, se registra
   `external-head-change`.
