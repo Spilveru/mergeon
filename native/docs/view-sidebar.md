@@ -40,6 +40,9 @@ div().flex().child(sidebar.clone()).child(SidebarResizer::new(&sidebar)).child(c
   Tags, Stashes, Submodules. Cada una guarda su plegado en
   `settings.sidebarSections` (las nuevas, `pullRequests` y `worktrees`, como
   claves que el store conserva sin conocerlas).
+- En Remotes cada remoto (`remote:<nombre>`) se pliega con un clic, como una
+  carpeta de ramas (#25): `Sidebar::toggle_remote`, `collapsed_remotes`. Como el
+  plegado de carpetas, vive en memoria y se reinicia al cambiar de repositorio.
 - `Sidebar::new` usa `AppModel::global(cx)`, lee `settings.sidebarSections`
   (`load_sidebar_sections`) y el ancho guardado (`load_sidebar_width`), y carga las
   secciones que arrancan desplegadas. Tags, stashes y submódulos se leen siempre

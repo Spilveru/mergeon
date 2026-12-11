@@ -175,7 +175,8 @@ pub(crate) struct PendingCheckout {
 /// Una fila de la sección Remotes: un remoto, una carpeta de ramas o una rama.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RemoteRow {
-    Remote(usize),
+    /// Un remoto; plegado oculta todas sus ramas y carpetas.
+    Remote { remote: usize, expanded: bool },
     Folder {
         remote: usize,
         path: String,
@@ -500,6 +501,8 @@ pub struct Sidebar {
     pub(crate) collapsed_branch_folders: HashSet<String>,
     /// Carpetas plegadas en Remotes, por `(remoto, ruta)`.
     pub(crate) collapsed_remote_branch_folders: HashSet<(String, String)>,
+    /// Remotos plegados en Remotes, por nombre. Arrancan desplegados.
+    pub(crate) collapsed_remotes: HashSet<String>,
     branch_folder_version: u64,
     remote_folder_version: u64,
     branch_rows_cache: Option<BranchRowsCache>,
@@ -634,6 +637,7 @@ impl Sidebar {
             filter_cache: None,
             collapsed_branch_folders: HashSet::new(),
             collapsed_remote_branch_folders: HashSet::new(),
+            collapsed_remotes: HashSet::new(),
             branch_folder_version: 0,
             remote_folder_version: 0,
             branch_rows_cache: None,
@@ -929,8 +933,15 @@ impl Sidebar {
                     .zip(data.remote_trees.iter())
                     .enumerate()
                 {
-                    rows.push(RemoteRow::Remote(remote_ix));
                     let remote_name = remote.name.as_str();
+                    let expanded = !self.collapsed_remotes.contains(remote_name);
+                    rows.push(RemoteRow::Remote {
+                        remote: remote_ix,
+                        expanded,
+                    });
+                    if !expanded {
+                        continue;
+                    }
                     let collapsed = &self.collapsed_remote_branch_folders;
                     let flat = flatten_branch_tree(tree, |path| {
                         collapsed.is_empty()
@@ -969,7 +980,8 @@ impl Sidebar {
                 let row = f32::from(section::row_height(data.rem));
                 let gap = f32::from(data.rem) * 0.075;
                 let heights = RowHeights::from_extents(rows.iter().enumerate().map(|(ix, _)| {
-                    let ends_group = matches!(rows.get(ix + 1), None | Some(RemoteRow::Remote(_)));
+                    let ends_group =
+                        matches!(rows.get(ix + 1), None | Some(RemoteRow::Remote { .. }));
                     (row, if ends_group { gap } else { 0. })
                 }));
                 let rows: Rc<[RemoteRow]> = rows.into();
@@ -1151,6 +1163,7 @@ impl Sidebar {
         self.dragged_branch = None;
         self.collapsed_branch_folders.clear();
         self.collapsed_remote_branch_folders.clear();
+        self.collapsed_remotes.clear();
         self.branch_folder_version = self.branch_folder_version.wrapping_add(1);
         self.remote_folder_version = self.remote_folder_version.wrapping_add(1);
         self.branch_rows_cache = None;
@@ -1312,6 +1325,15 @@ impl Sidebar {
         let key = (remote.to_string(), path.to_string());
         if !self.collapsed_remote_branch_folders.remove(&key) {
             self.collapsed_remote_branch_folders.insert(key);
+        }
+        self.remote_folder_version = self.remote_folder_version.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// Pliega o despliega un remoto entero (sus ramas y carpetas).
+    pub(crate) fn toggle_remote(&mut self, remote: &str, cx: &mut Context<Self>) {
+        if !self.collapsed_remotes.remove(remote) {
+            self.collapsed_remotes.insert(remote.to_string());
         }
         self.remote_folder_version = self.remote_folder_version.wrapping_add(1);
         cx.notify();

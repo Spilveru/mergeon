@@ -5,6 +5,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+### Añadido
+
+- **Plegar un remoto en el sidebar (#25):** cada remoto de la sección *Remotes* lleva ahora la flecha de plegado de las carpetas: un clic en su fila oculta todas sus ramas y carpetas y deja solo el nombre y el conteo de ramas; otro clic las devuelve tal como estaban (las carpetas plegadas dentro del remoto se conservan). Las ramas del remoto quedan sangradas como las de una carpeta de *Branches*.
+
 ## [0.19.0] — 2026-12-10
 
 ### Añadido
