@@ -3027,6 +3027,41 @@ async fn checking_out_a_branch_inside_a_collapsed_folder_reveals_it(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+async fn collapses_a_remote_to_its_name_and_expands_it_back(cx: &mut TestAppContext) {
+    let repo = TestRepo::new();
+    repo.publish_to_origin();
+    repo.publish_remote_only_branch("feature/remote-a");
+    let h = Harness::open_with(&repo, sections(&["starred", "branches", "remotes"]), cx).await;
+
+    assert!(h.exists(cx, "remote-branch:origin/main"));
+    assert!(h.exists(cx, "remote-branch-folder:origin/feature"));
+    let branch_count = h.in_window(cx, |window, _| {
+        assert_eq!(window.find("remote:origin").expanded(), Some(true));
+        window.find("remote:origin").label().map(str::to_string)
+    });
+
+    // Plegar el remoto deja solo su fila, con el mismo conteo de ramas.
+    h.click(cx, "remote:origin");
+    assert!(h.exists(cx, "remote:origin"));
+    assert!(!h.exists(cx, "remote-branch:origin/main"));
+    assert!(!h.exists(cx, "remote-branch-folder:origin/feature"));
+    assert!(!h.exists(cx, "remote-branch:origin/feature/remote-a"));
+    h.in_window(cx, |window, _| {
+        assert_eq!(window.find("remote:origin").expanded(), Some(false));
+        assert_eq!(
+            window.find("remote:origin").label().map(str::to_string),
+            branch_count
+        );
+    });
+
+    // Desplegarlo devuelve sus ramas y carpetas tal como estaban.
+    h.click(cx, "remote:origin");
+    assert!(h.exists(cx, "remote-branch:origin/main"));
+    assert!(h.exists(cx, "remote-branch-folder:origin/feature"));
+    assert!(h.exists(cx, "remote-branch:origin/feature/remote-a"));
+}
+
+#[gpui_kit::test]
 async fn groups_remote_branches_into_collapsible_folders_and_preserves_actions(
     cx: &mut TestAppContext,
 ) {

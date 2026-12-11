@@ -66,7 +66,9 @@ impl Render for BranchDragPreview {
 }
 
 const BRANCH_BASE_INDENT_REMS: f32 = 1.25;
-const REMOTE_BRANCH_BASE_INDENT_REMS: f32 = 2.6;
+/// Las ramas de un remoto cuelgan de él como de una carpeta de Branches en
+/// el primer nivel: un nivel de carpeta más adentro que la fila del remoto.
+const REMOTE_BRANCH_BASE_INDENT_REMS: f32 = BRANCH_BASE_INDENT_REMS + FOLDER_DEPTH_INDENT_REMS;
 const FOLDER_DEPTH_INDENT_REMS: f32 = 0.85;
 
 fn branch_indent_rems(depth: usize) -> f32 {
@@ -782,21 +784,35 @@ impl Sidebar {
             .child(branches)
     }
 
-    /// La fila de un remoto: nombre, número de ramas y su menú.
+    /// La fila de un remoto: flecha para plegar sus ramas, nombre, número de
+    /// ramas y su menú. Se pliega como una carpeta de Branches (#25).
     fn render_remote_row(
         &self,
         snapshot: &RepoSnapshot,
         remote: usize,
+        expanded: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let palette = *cx.palette();
         let weak = cx.entity().downgrade();
         let remote = &snapshot.data.remotes[remote];
         let remote_name = remote.name.clone();
+        let branch_count = remote.branches.len();
         section::item(row_id("remote", &remote_name), cx)
+            .pl(rems(BRANCH_BASE_INDENT_REMS))
+            .cursor_pointer()
+            .hover(|style| style.bg(palette.sidebar_row_hover))
+            .on_click(cx.listener({
+                let remote_name = remote_name.clone();
+                move |this, _, _, cx| this.toggle_remote(&remote_name, cx)
+            }))
+            .child(section::chevron(expanded))
             .child(section::item_icon(Lucide::Cloud, IconTone::Muted))
             .child(section::item_name(remote_name.clone()).font_weight(FontWeight::SEMIBOLD))
-            .child(section::count(remote.branches.len(), cx))
+            .child(section::count(branch_count, cx))
             .test_support()
+            .aria_expanded(expanded)
+            .aria_label(format!("{remote_name} ({branch_count})"))
             .context_menu_items({
                 let sidebar = weak.clone();
                 move |_, cx| {
@@ -936,7 +952,9 @@ impl Sidebar {
         snapshot.remote_rows[range]
             .iter()
             .map(|row| match row {
-                RemoteRow::Remote(remote) => self.render_remote_row(snapshot, *remote, cx),
+                RemoteRow::Remote { remote, expanded } => {
+                    self.render_remote_row(snapshot, *remote, *expanded, cx)
+                }
                 RemoteRow::Folder {
                     remote,
                     path,
