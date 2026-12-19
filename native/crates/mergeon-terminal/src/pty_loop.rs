@@ -1,8 +1,9 @@
 // Adaptado de `alacritty_terminal::event_loop` (alacritty_terminal 0.26.0,
 // Copyright 2020 The Alacritty Project, Apache License 2.0).
 // Cambios de los colaboradores de Mergeon (también Apache-2.0): sin grabación
-// de ref-tests, hilo con nombre de `std`, y un `tap` que ve cada bloque de
-// bytes antes del parser (para las OSC que alacritty no atiende).
+// de ref-tests, hilo con nombre de `std`, y un `tap` que recibe cada bloque de
+// bytes y lo pasa al parser (para las OSC que alacritty no atiende y las
+// marcas de prompt, que necesitan el cursor a mitad de bloque).
 
 //! Hilo de E/S de la PTY: lee la salida del proceso, la pasa por el parser de
 //! alacritty con el `Term` bloqueado, y escribe en la PTY lo que llega por el
@@ -61,7 +62,7 @@ impl LoopSender {
     }
 }
 
-pub struct PtyLoop<U: EventListener, F: FnMut(&[u8])> {
+pub struct PtyLoop<U: EventListener, F: FnMut(&[u8], &mut Term<U>, &mut ansi::Processor)> {
     poll: Arc<Poller>,
     pty: tty::Pty,
     rx: PeekableReceiver,
@@ -74,7 +75,7 @@ pub struct PtyLoop<U: EventListener, F: FnMut(&[u8])> {
 impl<U, F> PtyLoop<U, F>
 where
     U: EventListener + Send + 'static,
-    F: FnMut(&[u8]) + Send + 'static,
+    F: FnMut(&[u8], &mut Term<U>, &mut ansi::Processor) + Send + 'static,
 {
     pub fn new(
         terminal: Arc<FairMutex<Term<U>>>,
@@ -145,8 +146,9 @@ where
                 }),
             };
 
-            (self.tap)(&buf[..unprocessed]);
-            state.parser.advance(&mut **terminal, &buf[..unprocessed]);
+            // El tap pasa los bytes a alacritty (en trozos, si necesita ver
+            // el cursor a mitad de bloque).
+            (self.tap)(&buf[..unprocessed], &mut **terminal, &mut state.parser);
 
             processed += unprocessed;
             unprocessed = 0;

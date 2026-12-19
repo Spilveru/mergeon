@@ -14,7 +14,9 @@ use gpui_kit::{
     Style, TextAlign, TextRun, UnderlineStyle, Window, fill, font, outline, point, px, relative,
     size,
 };
-use mergeon_terminal::{CursorShape, Flags, Run, Snapshot, TerminalSize};
+use mergeon_terminal::{
+    CommandStatus, CursorShape, Flags, Run, SearchHighlight, Snapshot, TerminalSize,
+};
 
 use crate::TerminalView;
 use crate::palette::TerminalPalette;
@@ -62,6 +64,8 @@ struct PaintedText {
 
 pub struct TerminalPrepaint {
     backgrounds: Vec<(Bounds<Pixels>, Hsla)>,
+    /// Marcas de comando en el margen (se pintan sin la máscara de la rejilla).
+    gutter: Vec<(Bounds<Pixels>, Hsla)>,
     texts: Vec<PaintedText>,
     cursor: Option<(Bounds<Pixels>, CursorShape, Option<PaintedText>)>,
     /// Texto en composición del IME: fondo y texto subrayado.
@@ -134,6 +138,7 @@ impl Element for TerminalElement {
 
         let mut prepaint = TerminalPrepaint {
             backgrounds: Vec::new(),
+            gutter: Vec::new(),
             texts: Vec::new(),
             cursor: None,
             marked: None,
@@ -202,6 +207,9 @@ impl Element for TerminalElement {
             }
         });
 
+        for (rect, color) in &prepaint.gutter {
+            window.paint_quad(fill(*rect, *color).corner_radii(px(1.5)));
+        }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (rect, color) in &prepaint.backgrounds {
                 window.paint_quad(fill(*rect, *color));
@@ -331,7 +339,11 @@ fn layout_snapshot(
             let background = if run.selected {
                 Some(palette.selection)
             } else {
-                palette.resolve(run.bg, true)
+                match run.search {
+                    SearchHighlight::Current => Some(palette.search_current),
+                    SearchHighlight::Match => Some(palette.search_match),
+                    SearchHighlight::None => palette.resolve(run.bg, true),
+                }
             };
             if let Some(color) = background {
                 out.backgrounds.push((rect, color));
@@ -359,6 +371,23 @@ fn layout_snapshot(
                 line: shaped,
             });
         }
+    }
+
+    // Marcas de comando (OSC 133) en el margen izquierdo, fuera de la rejilla.
+    for (line, status) in &snapshot.prompts {
+        let color = match status {
+            CommandStatus::Pending => palette.prompt_pending,
+            CommandStatus::Succeeded => palette.prompt_succeeded,
+            CommandStatus::Failed => palette.prompt_failed,
+        };
+        let origin = cell_origin(*line, 0);
+        out.gutter.push((
+            Bounds::new(
+                point(origin.x - px(6.), origin.y + px(2.)),
+                size(px(3.), metrics.line_height - px(4.)),
+            ),
+            color,
+        ));
     }
 
     if let Some(cursor) = snapshot.cursor {

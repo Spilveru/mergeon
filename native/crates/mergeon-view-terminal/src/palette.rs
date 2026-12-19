@@ -11,6 +11,13 @@ pub struct TerminalPalette {
     pub background: Hsla,
     pub cursor: Hsla,
     pub selection: Hsla,
+    /// Coincidencias de la búsqueda y la actual.
+    pub search_match: Hsla,
+    pub search_current: Hsla,
+    /// Marca de un comando en el margen: en curso, bien, con error.
+    pub prompt_pending: Hsla,
+    pub prompt_succeeded: Hsla,
+    pub prompt_failed: Hsla,
     ansi: [Hsla; 16],
 }
 
@@ -39,6 +46,11 @@ impl TerminalPalette {
             background: theme.background,
             cursor: theme.caret,
             selection: theme.selection,
+            search_match: theme.warning.opacity(0.4),
+            search_current: theme.warning.opacity(0.7),
+            prompt_pending: theme.muted_foreground.opacity(0.5),
+            prompt_succeeded: theme.success,
+            prompt_failed: theme.danger,
             ansi: table.map(hex),
         }
     }

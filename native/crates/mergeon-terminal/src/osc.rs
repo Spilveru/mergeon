@@ -54,7 +54,15 @@ impl OscScanner {
 
     /// Recorre `bytes` y llama a `on_signal` por cada secuencia reconocida.
     pub fn scan(&mut self, bytes: &[u8], mut on_signal: impl FnMut(OscSignal)) {
-        for &byte in bytes {
+        self.scan_with_offsets(bytes, |_, signal| on_signal(signal));
+    }
+
+    /// Como [`Self::scan`], con la posición en `bytes` justo después de cada
+    /// secuencia: hasta ahí hay que pasarle los bytes a alacritty para que el
+    /// cursor esté donde la emitió el programa (marcas de prompt).
+    pub fn scan_with_offsets(&mut self, bytes: &[u8], mut on_signal: impl FnMut(usize, OscSignal)) {
+        for (index, &byte) in bytes.iter().enumerate() {
+            let mut on_signal = |signal| on_signal(index + 1, signal);
             match self.state {
                 State::Ground => {
                     if byte == 0x1b {

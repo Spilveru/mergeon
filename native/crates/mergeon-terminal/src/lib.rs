@@ -15,7 +15,9 @@
 pub mod keys;
 pub mod mouse;
 pub mod osc;
+pub mod prompts;
 mod pty_loop;
+mod search;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -30,12 +32,15 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Osc52, Term};
 use alacritty_terminal::tty;
+use alacritty_terminal::vte::ansi::Processor;
 use anyhow::Context as _;
 
 pub use alacritty_terminal::term::TermMode;
 pub use alacritty_terminal::term::cell::Flags;
 pub use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 pub use osc::{OscSignal, PromptMark};
+pub use prompts::CommandStatus;
+pub use search::{SearchDirection, SearchHighlight};
 
 use crate::pty_loop::{LoopSender, Msg, PtyLoop};
 
@@ -252,6 +257,8 @@ pub struct Run {
     pub selected: bool,
     /// Un solo carácter ancho (CJK, emoji): ocupa dos celdas.
     pub wide: bool,
+    /// Coincide con la búsqueda en el scrollback.
+    pub search: SearchHighlight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,6 +278,8 @@ pub struct Snapshot {
     pub cursor: Option<CursorState>,
     pub display_offset: usize,
     pub mode: TermMode,
+    /// Filas visibles donde empieza un comando (OSC 133) y cómo terminó.
+    pub prompts: Vec<(usize, CommandStatus)>,
 }
 
 pub struct Terminal {
@@ -278,6 +287,7 @@ pub struct Terminal {
     shared: Arc<Shared>,
     io_thread: Option<JoinHandle<()>>,
     pid: Option<u32>,
+    search: Mutex<search::SearchState>,
     /// Copia del descriptor maestro de la PTY: dice qué grupo de procesos
     /// está en primer plano (`tcgetpgrp`).
     #[cfg(unix)]
@@ -358,16 +368,29 @@ impl Terminal {
         let master = pty.file().try_clone().ok();
 
         let mut scanner = osc::OscScanner::new();
+        let mut prompts = prompts::PromptTracker::default();
         let tap_shared = shared.clone();
-        let tap = move |bytes: &[u8]| {
-            scanner.scan(bytes, |signal| {
-                (tap_shared.on_event)(match signal {
+        let tap = move |bytes: &[u8], term: &mut Term<Listener>, parser: &mut Processor| {
+            let mut signals = Vec::new();
+            scanner.scan_with_offsets(bytes, |end, signal| signals.push((end, signal)));
+            let mut fed = 0;
+            for (end, signal) in signals {
+                let event = match signal {
                     OscSignal::Notification { title, body } => {
                         TerminalEvent::Notification { title, body }
                     }
-                    OscSignal::PromptMark(mark) => TerminalEvent::PromptMark(mark),
-                })
-            })
+                    OscSignal::PromptMark(mark) => {
+                        // Lo anterior a la marca pasa antes por alacritty: así
+                        // el cursor está donde el shell la emitió.
+                        parser.advance(term, &bytes[fed..end]);
+                        fed = end;
+                        prompts.apply(term, mark);
+                        TerminalEvent::PromptMark(mark)
+                    }
+                };
+                (tap_shared.on_event)(event);
+            }
+            parser.advance(term, &bytes[fed..]);
         };
 
         let io = PtyLoop::new(term.clone(), Listener(shared.clone()), pty, tap)
@@ -380,6 +403,7 @@ impl Terminal {
             shared,
             io_thread: Some(io_thread),
             pid,
+            search: Mutex::default(),
             #[cfg(unix)]
             master,
         })
@@ -491,14 +515,37 @@ impl Terminal {
         let display_offset = content.display_offset;
         let mode = content.mode;
         let selection = content.selection;
+        let matches = self
+            .search
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .visible_matches(&*term);
+        let highlight_at = |point: Point| {
+            matches
+                .iter()
+                .find(|(found, _)| found.contains(&point))
+                .map_or(SearchHighlight::None, |(_, current)| {
+                    if *current {
+                        SearchHighlight::Current
+                    } else {
+                        SearchHighlight::Match
+                    }
+                })
+        };
 
         let mut rows: Vec<Vec<Run>> = vec![Vec::new(); lines];
+        let mut prompts = Vec::new();
         for indexed in content.display_iter {
             let row = indexed.point.line.0 + display_offset as i32;
             if row < 0 || row as usize >= lines {
                 continue;
             }
             let cell = indexed.cell;
+            if indexed.point.column.0 == 0
+                && let Some(status) = prompts::status_of(cell)
+            {
+                prompts.push((row as usize, status));
+            }
             if cell
                 .flags
                 .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
@@ -512,6 +559,7 @@ impl Terminal {
             };
             let flags = cell.flags - Flags::INVERSE - Flags::WRAPLINE;
             let selected = selection.is_some_and(|range| range.contains(indexed.point));
+            let search = highlight_at(indexed.point);
             let wide = cell.flags.contains(Flags::WIDE_CHAR);
             let cells = if wide { 2 } else { 1 };
             let column = indexed.point.column.0;
@@ -525,6 +573,7 @@ impl Terminal {
                         && run.bg == bg
                         && run.flags == flags
                         && run.selected == selected
+                        && run.search == search
                         && run.column + run.cells == column
                 });
             if !extend {
@@ -537,6 +586,7 @@ impl Terminal {
                     flags,
                     selected,
                     wide,
+                    search,
                 });
             }
             let run = runs.last_mut().expect("tramo recién creado");
@@ -546,7 +596,8 @@ impl Terminal {
                 cell.c
             });
             if let Some(extra) = cell.zerowidth() {
-                run.text.extend(extra);
+                run.text
+                    .extend(extra.iter().filter(|c| !prompts::is_marker(**c)));
             }
             run.cells += cells;
         }
@@ -569,12 +620,70 @@ impl Terminal {
             cursor,
             display_offset,
             mode,
+            prompts,
         }
     }
 
     /// Texto seleccionado, si hay selección.
     pub fn selection_text(&self) -> Option<String> {
-        self.term.lock().selection_to_string()
+        self.term
+            .lock()
+            .selection_to_string()
+            .map(|text| text.chars().filter(|c| !prompts::is_marker(*c)).collect())
+    }
+
+    /// Busca `query` en el scrollback (vacía apaga la búsqueda) y deja a la
+    /// vista la coincidencia más reciente. `false` si no hay ninguna.
+    pub fn set_search(&self, query: &str) -> bool {
+        let mut term = self.term.lock();
+        let mut search = self
+            .search
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !search.set_query(query) {
+            return false;
+        }
+        !query.is_empty() && search.step(&mut *term, SearchDirection::Older)
+    }
+
+    /// La coincidencia siguiente (vuelve a empezar al llegar al final).
+    pub fn search_step(&self, direction: SearchDirection) -> bool {
+        let mut term = self.term.lock();
+        let mut search = self
+            .search
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        search.step(&mut *term, direction)
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.search
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_active()
+    }
+
+    /// Desplaza la vista para que el prompt anterior (o siguiente) quede
+    /// arriba. Hacia abajo, sin más prompts, vuelve al final. `false` si no se
+    /// movió (sin marcas OSC 133, o en la pantalla alternativa).
+    pub fn scroll_to_prompt(&self, up: bool) -> bool {
+        let mut term = self.term.lock();
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        let before = term.grid().display_offset();
+        let top = Line(-(before as i32));
+        let direction = if up {
+            prompts::Direction::Up
+        } else {
+            prompts::Direction::Down
+        };
+        match prompts::find(&*term, top, direction) {
+            Some(line) => term.scroll_display(Scroll::Delta(top.0 - line.0)),
+            None if !up => term.scroll_display(Scroll::Bottom),
+            None => return false,
+        }
+        term.grid().display_offset() != before
     }
 
     pub fn has_selection(&self) -> bool {
@@ -1043,6 +1152,107 @@ mod tests {
         assert_eq!(
             terminal.link_at(1, 1).as_deref(),
             Some("https://mergeon.dev")
+        );
+    }
+
+    /// Un shell con integración OSC 133: dos comandos, el primero con 30
+    /// líneas de salida (fuera de la pantalla de 10) y el segundo que falla.
+    const TWO_COMMANDS: &str = "printf 'p1 \\033]133;B\\007cmd1\\n\\033]133;C\\007'; \
+        i=1; while [ $i -le 30 ]; do echo line$i; i=$((i+1)); done; \
+        printf '\\033]133;D;0\\007\\033]133;A\\007p2 \\033]133;B\\007cmd2\\n\\033]133;C\\007boom\\n\\033]133;D;2\\007'";
+
+    fn row_text(snapshot: &Snapshot, row: usize) -> String {
+        snapshot.rows[row]
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn prompt_marks_follow_the_content_and_record_the_exit_status() {
+        let (terminal, rx) = spawn_sh(TWO_COMMANDS);
+        wait_for(&rx, |event| matches!(event, TerminalEvent::ChildExit(_)));
+
+        // El segundo prompt está a la vista y falló; las marcas no se pintan.
+        let snapshot = terminal.snapshot();
+        let (row, status) = snapshot.prompts[0];
+        assert_eq!(row_text(&snapshot, row), "p2 cmd2");
+        assert_eq!(status, CommandStatus::Failed);
+
+        // Al anterior: queda arriba, y terminó bien.
+        assert!(terminal.scroll_to_prompt(true));
+        let snapshot = terminal.snapshot();
+        assert_eq!(row_text(&snapshot, 0), "p1 cmd1");
+        assert_eq!(
+            snapshot.prompts.first(),
+            Some(&(0, CommandStatus::Succeeded))
+        );
+        assert!(!terminal.scroll_to_prompt(true), "no hay más arriba");
+
+        // Al siguiente y, sin más, al final.
+        assert!(terminal.scroll_to_prompt(false));
+        terminal.scroll_to_prompt(false);
+        assert_eq!(terminal.snapshot().display_offset, 0);
+
+        // Copiar la línea del prompt no lleva la marca.
+        let snapshot = terminal.snapshot();
+        let (row, _) = snapshot.prompts[0];
+        terminal.start_selection(row, 0, false, SelectionKind::Line);
+        assert_eq!(
+            terminal.selection_text().as_deref().map(str::trim_end),
+            Some("p2 cmd2")
+        );
+    }
+
+    #[test]
+    fn searches_the_scrollback_from_the_bottom_up() {
+        let (terminal, rx) = spawn_sh(TWO_COMMANDS);
+        wait_for(&rx, |event| matches!(event, TerminalEvent::ChildExit(_)));
+
+        let current_row = |terminal: &Terminal| {
+            let snapshot = terminal.snapshot();
+            (0..snapshot.lines)
+                .find(|row| {
+                    snapshot.rows[*row]
+                        .iter()
+                        .any(|run| run.search == SearchHighlight::Current)
+                })
+                .map(|row| row_text(&snapshot, row))
+        };
+
+        // "line2" está en line2 y line20…29: la más reciente primero.
+        assert!(terminal.set_search("line2"));
+        assert!(terminal.is_searching());
+        assert_eq!(current_row(&terminal).as_deref(), Some("line29"));
+        assert!(terminal.search_step(SearchDirection::Older));
+        assert_eq!(current_row(&terminal).as_deref(), Some("line28"));
+        assert!(terminal.search_step(SearchDirection::Newer));
+        assert_eq!(current_row(&terminal).as_deref(), Some("line29"));
+        // Las demás a la vista se marcan sin ser la actual.
+        let snapshot = terminal.snapshot();
+        assert!(
+            snapshot
+                .rows
+                .iter()
+                .flatten()
+                .any(|run| run.search == SearchHighlight::Match)
+        );
+
+        // Literal (un `.` no es comodín) y con mayúsculas, exacta.
+        assert!(!terminal.set_search("line.1"));
+        assert!(!terminal.set_search("LINE2"));
+        assert!(terminal.set_search("line1"));
+        assert!(!terminal.set_search(""), "vacía apaga la búsqueda");
+        assert!(!terminal.is_searching());
+        assert!(
+            terminal
+                .snapshot()
+                .rows
+                .iter()
+                .flatten()
+                .all(|run| run.search == SearchHighlight::None)
         );
     }
 }

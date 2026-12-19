@@ -20,17 +20,19 @@ use futures::channel::mpsc;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    Font, KeyBinding, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollWheelEvent, SharedString, Subscription, UTF16Selection,
-    Window, div, point, px,
+    App, Bounds, ClickEvent, ClipboardItem, Context, EntityInputHandler, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, Font, KeyBinding, KeyDownEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent, SharedString,
+    Subscription, UTF16Selection, Window, div, point, px,
 };
+use mergeon_agent::launch::ShellFlavor;
 use mergeon_terminal::keys::{self, KeyMode, Modifiers};
 use mergeon_terminal::mouse::{MouseAction, MouseButton as TermButton};
 use mergeon_terminal::{
-    DefaultColors, SelectionKind, Snapshot, TermMode, Terminal, TerminalEvent, TerminalOptions,
-    TerminalSize,
+    DefaultColors, SearchDirection, SelectionKind, Snapshot, TermMode, Terminal, TerminalEvent,
+    TerminalOptions, TerminalSize,
 };
+use mergeon_ui::{ActivePaletteExt as _, Lucide, icon};
 use std::ops::Range;
 
 pub use mergeon_agent;
@@ -58,6 +60,14 @@ gpui_kit::actions!(
         Copy,
         /// Pega en el terminal (con bracketed paste si el programa lo pidió).
         Paste,
+        /// Abre la búsqueda en el scrollback.
+        Find,
+        /// Sube hasta el comando anterior (marcas OSC 133 del shell).
+        PreviousPrompt,
+        /// Baja hasta el comando siguiente (o al final).
+        NextPrompt,
+        /// Divide el panel: un terminal nuevo al lado del actual.
+        SplitTerminal,
     ]
 );
 
@@ -69,12 +79,22 @@ pub fn init(cx: &mut App) {
         cx.bind_keys([
             KeyBinding::new("cmd-c", Copy, context),
             KeyBinding::new("cmd-v", Paste, context),
+            KeyBinding::new("cmd-f", Find, context),
+            KeyBinding::new("cmd-up", PreviousPrompt, context),
+            KeyBinding::new("cmd-down", NextPrompt, context),
+            KeyBinding::new("cmd-d", SplitTerminal, context),
         ]);
     } else {
+        // Ctrl+Shift+F es Fetch en el resto de la app; con el foco en el
+        // terminal busca, como en GNOME Terminal o Konsole.
         cx.bind_keys([
             KeyBinding::new("ctrl-shift-c", Copy, context),
             KeyBinding::new("ctrl-shift-v", Paste, context),
             KeyBinding::new("shift-insert", Paste, context),
+            KeyBinding::new("ctrl-shift-f", Find, context),
+            KeyBinding::new("ctrl-shift-up", PreviousPrompt, context),
+            KeyBinding::new("ctrl-shift-down", NextPrompt, context),
+            KeyBinding::new("ctrl-shift-d", SplitTerminal, context),
         ]);
     }
 }
@@ -118,6 +138,17 @@ pub struct TerminalView {
     /// Botón cuyo clic se informó al programa (modo ratón): su arrastre y su
     /// soltar también son del programa.
     reported_button: Option<TermButton>,
+    /// Búsqueda en el scrollback abierta: lo tecleado va a ella.
+    search: Option<SearchBar>,
+    /// Cómo citar las rutas que se sueltan sobre el terminal.
+    shell_flavor: ShellFlavor,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SearchBar {
+    query: String,
+    /// Hay coincidencias (o la búsqueda está vacía).
+    found: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -195,6 +226,126 @@ impl TerminalView {
             default_colors: None,
             selecting: None,
             reported_button: None,
+            search: None,
+            shell_flavor: ShellFlavor::for_program(None),
+        }
+    }
+
+    /// El shell de la pestaña, para citar las rutas que se sueltan.
+    pub fn set_shell_flavor(&mut self, flavor: ShellFlavor) {
+        self.shell_flavor = flavor;
+    }
+
+    /// La búsqueda abierta (su texto), si la hay.
+    pub fn search_query(&self) -> Option<&str> {
+        self.search.as_ref().map(|search| search.query.as_str())
+    }
+
+    fn find(&mut self, _: &Find, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal) = &self.terminal else {
+            return;
+        };
+        if self.search.is_none() {
+            // Con una línea seleccionada, se busca esa.
+            let query = terminal
+                .selection_text()
+                .filter(|text| !text.contains('\n') && text.trim().len() < 200)
+                .unwrap_or_default();
+            self.search = Some(SearchBar::default());
+            self.set_search_query(query, cx);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn set_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        let (Some(terminal), Some(search)) = (&self.terminal, self.search.as_mut()) else {
+            return;
+        };
+        search.found = terminal.set_search(&query) || query.is_empty();
+        search.query = query;
+        cx.notify();
+    }
+
+    fn search_step(&mut self, direction: SearchDirection, cx: &mut Context<Self>) {
+        let (Some(terminal), Some(search)) = (&self.terminal, self.search.as_mut()) else {
+            return;
+        };
+        if !search.query.is_empty() {
+            search.found = terminal.search_step(direction);
+        }
+        cx.notify();
+    }
+
+    fn close_search(&mut self, cx: &mut Context<Self>) {
+        if self.search.take().is_some()
+            && let Some(terminal) = &self.terminal
+        {
+            terminal.set_search("");
+            cx.notify();
+        }
+    }
+
+    /// Lo tecleado con la búsqueda abierta: Enter busca hacia arriba,
+    /// Shift+Enter hacia abajo, Escape cierra. `true` si la tecla era suya.
+    fn search_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let Some(query) = self.search.as_ref().map(|search| search.query.clone()) else {
+            return false;
+        };
+        let stroke = &event.keystroke;
+        match stroke.key.as_str() {
+            "escape" => self.close_search(cx),
+            "enter" if stroke.modifiers.shift => self.search_step(SearchDirection::Newer, cx),
+            "enter" => self.search_step(SearchDirection::Older, cx),
+            "backspace" => {
+                let mut query = query;
+                if stroke.modifiers.control || stroke.modifiers.alt || stroke.modifiers.platform {
+                    query.clear();
+                } else {
+                    query.pop();
+                }
+                self.set_search_query(query, cx);
+            }
+            // El texto llega por `replace_text_in_range`; las demás teclas no
+            // van al proceso mientras se busca.
+            _ => {
+                let text = self.marked_text.is_some()
+                    || event.prefer_character_input
+                    || keys::is_text_input(
+                        &stroke.key,
+                        stroke.key_char.as_deref(),
+                        modifiers(stroke.modifiers),
+                        MACOS,
+                    );
+                return !text;
+            }
+        }
+        true
+    }
+
+    fn previous_prompt(&mut self, _: &PreviousPrompt, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(terminal) = &self.terminal {
+            terminal.scroll_to_prompt(true);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn next_prompt(&mut self, _: &NextPrompt, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(terminal) = &self.terminal {
+            terminal.scroll_to_prompt(false);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// Archivos soltados desde el sistema: sus rutas, citadas para el shell,
+    /// como si se pegaran.
+    fn drop_paths(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        let text = quote_paths(paths.paths(), self.shell_flavor);
+        if !text.is_empty() {
+            window.focus(&self.focus_handle, cx);
+            self.paste_text(&format!("{text} "), cx);
         }
     }
 
@@ -291,6 +442,10 @@ impl TerminalView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.search_key(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let Some(terminal) = &self.terminal else {
             return;
         };
@@ -349,6 +504,12 @@ impl TerminalView {
     }
 
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(search) = &self.search {
+            let line = text.lines().next().unwrap_or_default();
+            let query = format!("{}{line}", search.query);
+            self.set_search_query(query, cx);
+            return;
+        }
         if let Some(terminal) = &self.terminal {
             terminal.scroll_to_bottom();
             terminal.paste(text);
@@ -557,6 +718,11 @@ impl TerminalView {
     }
 
     fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(search) = &self.search {
+            let query = format!("{}{text}", search.query);
+            self.set_search_query(query, cx);
+            return;
+        }
         if let Some(terminal) = &self.terminal {
             terminal.scroll_to_bottom();
             terminal.write(text.as_bytes().to_vec());
@@ -575,6 +741,15 @@ impl TerminalView {
     pub(crate) fn set_cursor_bounds(&mut self, bounds: Option<Bounds<Pixels>>) {
         self.cursor_bounds = bounds;
     }
+}
+
+/// Rutas citadas para el shell y separadas por espacios.
+fn quote_paths(paths: &[std::path::PathBuf], flavor: ShellFlavor) -> String {
+    paths
+        .iter()
+        .map(|path| flavor.quote(&path.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn modifiers(m: gpui_kit::Modifiers) -> Modifiers {
@@ -707,6 +882,86 @@ impl EntityInputHandler for TerminalView {
     }
 }
 
+impl TerminalView {
+    fn render_search(&self, search: SearchBar, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = cx.palette();
+        let empty = search.query.is_empty();
+        div()
+            .id("terminal-search")
+            .absolute()
+            .top(px(6.))
+            .right(px(12.))
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl_2()
+            .pr_1()
+            .h(px(28.))
+            .rounded_md()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.background)
+            .shadow_md()
+            .text_xs()
+            .text_color(palette.foreground)
+            // Los clics en la barra no empiezan una selección en el terminal.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                icon(Lucide::Search)
+                    .size_3p5()
+                    .text_color(palette.muted_foreground),
+            )
+            .child(
+                div()
+                    .min_w(px(140.))
+                    .max_w(px(260.))
+                    .truncate()
+                    .when(empty, |text| text.text_color(palette.muted_foreground))
+                    .child(if empty {
+                        "Find in terminal".to_string()
+                    } else {
+                        format!("{}\u{258f}", search.query)
+                    }),
+            )
+            .when(!search.found, |bar| {
+                bar.child(
+                    div()
+                        .id("terminal-search-none")
+                        .text_color(palette.destructive)
+                        .child("No results"),
+                )
+            })
+            .child(
+                mergeon_ui::button("terminal-search-older")
+                    .ghost()
+                    .xs()
+                    .icon(Lucide::ChevronUp)
+                    .tooltip("Previous match (Enter)")
+                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                        view.search_step(SearchDirection::Older, cx)
+                    })),
+            )
+            .child(
+                mergeon_ui::button("terminal-search-newer")
+                    .ghost()
+                    .xs()
+                    .icon(Lucide::ChevronDown)
+                    .tooltip("Next match (Shift+Enter)")
+                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                        view.search_step(SearchDirection::Newer, cx)
+                    })),
+            )
+            .child(
+                mergeon_ui::button("terminal-search-close")
+                    .ghost()
+                    .xs()
+                    .icon(Lucide::X)
+                    .tooltip("Close (Escape)")
+                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.close_search(cx))),
+            )
+    }
+}
+
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = TerminalPalette::from_theme(cx);
@@ -726,6 +981,13 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::send_keystroke))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::find))
+            .on_action(cx.listener(Self::previous_prompt))
+            .on_action(cx.listener(Self::next_prompt))
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+            .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
+                view.drop_paths(paths, window, cx)
+            }))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
@@ -738,7 +1000,12 @@ impl Render for TerminalView {
             .flex_1()
             .min_h_0()
             .child(TerminalElement::new(cx.entity(), focused));
-        let root = root.child(grid);
+        let root = root
+            .relative()
+            .child(grid)
+            .when_some(self.search.clone(), |root, search| {
+                root.child(self.render_search(search, cx))
+            });
         match self.exit_code {
             Some(code) => root
                 .child(
@@ -758,7 +1025,23 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod utf16_tests {
-    use super::utf16_to_bytes;
+    use super::{ShellFlavor, quote_paths, utf16_to_bytes};
+
+    #[test]
+    fn dropped_paths_are_quoted_for_the_shell() {
+        let paths = [
+            std::path::PathBuf::from("/tmp/a b.txt"),
+            std::path::PathBuf::from("/tmp/it's"),
+        ];
+        assert_eq!(
+            quote_paths(&paths, ShellFlavor::Posix),
+            r"'/tmp/a b.txt' '/tmp/it'\''s'"
+        );
+        assert_eq!(
+            quote_paths(&paths, ShellFlavor::PowerShell),
+            "'/tmp/a b.txt' '/tmp/it''s'"
+        );
+    }
 
     #[test]
     fn converts_utf16_ranges_to_bytes() {

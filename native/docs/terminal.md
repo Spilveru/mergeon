@@ -102,8 +102,8 @@ Pendiente tras la fase 1:
 
 - Detectar el proceso en primer plano en Windows; prueba de ConPTY real en el CI
   de Windows (`windows_tests`, escrita pero solo corre allí).
-- Ajustes del terminal (shell, tamaño de letra), búsqueda en el scrollback,
-  `ruta:línea` → pestaña de archivo, aviso al pegar varias líneas.
+- Ajustes del terminal (shell, tamaño de letra), `ruta:línea` → pestaña de
+  archivo, aviso al pegar varias líneas. (~~Búsqueda en el scrollback~~: fase 5.)
 - Las galerías necesitan ~9 s para el primer frame en Xvfb (compilación de
   shaders en debug): esperar eso antes de capturar.
 
@@ -277,6 +277,55 @@ Pendiente tras la fase 4:
   a la app; la de la app no informa al daemon).
 - Sin prueba de interfaz de la pestaña remota con un host real (requiere
   Tailscale); el flujo host → cliente está cubierto por el end-to-end.
+
+## Estado de la fase 5 (pulido, 2026-12-19)
+
+- **Búsqueda en el scrollback.** `Ctrl+Shift+F` (`⌘F` en macOS) con el foco en
+  el terminal abre una barra arriba a la derecha (con una línea seleccionada,
+  la busca). Busca texto literal en todo el historial con el motor de
+  alacritty (`RegexSearch` con el texto escapado; sin distinguir mayúsculas
+  salvo que la búsqueda tenga alguna), desde abajo: Enter va a la anterior,
+  Shift+Enter a la siguiente (y da la vuelta), Escape cierra. Las coincidencias
+  a la vista se marcan y la actual más fuerte; «No results» si no hay. Mientras
+  la barra está abierta, lo tecleado y lo pegado van a ella y no al shell. En
+  el resto de la app `Ctrl+Shift+F` sigue siendo Fetch.
+- **Marcas de comando (OSC 133).** Con un shell que las emite (fish 4, o bash
+  y zsh con integración de shell), cada comando lleva una raya en el margen
+  izquierdo: gris mientras corre, verde si salió con 0 y roja si falló.
+  `Ctrl+Shift+↑/↓` (`⌘↑/↓`) salta al comando anterior o siguiente (y, sin más,
+  al final). Las marcas viven en la rejilla: un carácter de ancho cero privado
+  en la columna 0 de la línea del prompt, que se mueve con el historial y el
+  reflujo y no se pinta, no se copia ni se busca. Para ubicarlas, el tap del
+  bucle de la PTY pasa los bytes a alacritty en trozos y aplica cada marca con
+  el cursor donde la emitió el shell.
+- **Arrastrar archivos.** Soltar archivos del sistema sobre un terminal pega
+  sus rutas citadas para el shell de la pestaña (POSIX, PowerShell o cmd),
+  separadas por espacios.
+- **Dividir el panel.** El botón de columnas de la cabecera o `Ctrl+Shift+D`
+  (`⌘D`) abre un terminal al lado del activo, en su misma carpeta (hasta
+  cuatro). Cada uno sigue siendo una pestaña (su estado de agente, su cierre);
+  la activa lleva una raya arriba, el clic en un terminal lo activa y elegir
+  una pestaña que no está a la vista ocupa el lugar de la activa. Cerrar uno lo
+  saca de la división y el foco pasa al vecino.
+- **Verificado en la app (Xvfb):** marcas verde y roja de un script con OSC
+  133, salto al comando anterior, búsqueda con la coincidencia actual y «No
+  results», `Ctrl+Shift+F` sin disparar Fetch y división con el foco en el
+  terminal nuevo. Tests: marcas (estado, salto, copia sin la marca) y búsqueda
+  (orden, literal, mayúsculas, apagado) con PTY real en `mergeon-terminal`;
+  prueba de interfaz del panel con división por atajo, máximo de cuatro,
+  búsqueda que no llega al shell y cierre de un terminal dividido; citado de
+  rutas soltadas.
+
+Pendiente tras la fase 5:
+
+- Bash y zsh no emiten OSC 133 sin integración de shell: Mergeon no la inyecta
+  (como VS Code) y por ahora no hay marcas con su configuración por defecto.
+- Los atajos del terminal no están en la chuleta de atajos (*Keyboard
+  shortcuts*, `Ctrl+/`): la búsqueda es `Ctrl+Shift+F` fuera de macOS y `⌘F` en macOS, y
+  la chuleta solo sabe de combos con `mod`.
+- La división no se guarda en la sesión ni se redimensiona arrastrando; las
+  rutas que se arrastran desde la propia app (sidebar, cambios) no se sueltan
+  en el terminal.
 
 ## Arquitectura
 

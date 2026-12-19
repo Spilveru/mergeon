@@ -41,6 +41,8 @@ pub const DEFAULT_HEIGHT: f32 = 280.;
 /// Fracción máxima de la ventana que puede ocupar el panel.
 const MAX_FRACTION: f32 = 0.7;
 const HEADER_HEIGHT: f32 = 32.;
+/// Cuántos terminales caben lado a lado.
+pub const MAX_PANES: usize = 4;
 /// Cada cuánto se mira si el agente de una pestaña con estado sigue vivo.
 const LIVENESS_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -143,6 +145,9 @@ pub struct TerminalPanel {
     env_remove: Vec<String>,
     tabs: Vec<Tab>,
     active: usize,
+    /// Pestañas (por id) a la vista lado a lado; vacío (o una) = solo la
+    /// activa. Si hay división, la activa siempre está entre ellas.
+    panes: Vec<usize>,
     next_id: usize,
     height: Pixels,
     resizing: Option<ResizeDrag>,
@@ -192,6 +197,7 @@ impl TerminalPanel {
             env_remove,
             tabs: Vec::new(),
             active: 0,
+            panes: Vec::new(),
             next_id: 1,
             height: height.unwrap_or(px(DEFAULT_HEIGHT)).max(px(MIN_HEIGHT)),
             resizing: None,
@@ -294,6 +300,88 @@ impl TerminalPanel {
         self.tabs.get(self.active).map(|tab| &tab.view)
     }
 
+    /// Ids de las pestañas a la vista, de izquierda a derecha.
+    pub fn visible_terminal_ids(&self) -> Vec<String> {
+        self.visible_tabs()
+            .iter()
+            .filter_map(|id| self.tabs.iter().find(|tab| tab.id == *id))
+            .map(|tab| tab.terminal_id.clone())
+            .collect()
+    }
+
+    fn visible_tabs(&self) -> Vec<usize> {
+        if self.panes.len() >= 2 {
+            self.panes.clone()
+        } else {
+            self.tabs
+                .get(self.active)
+                .map(|tab| vec![tab.id])
+                .unwrap_or_default()
+        }
+    }
+
+    /// Un terminal nuevo al lado del activo, en su misma carpeta (hasta
+    /// [`MAX_PANES`]). Devuelve el id de la pestaña nueva.
+    pub fn split(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        let current = self.tabs.get(self.active)?;
+        if self.panes.len() >= MAX_PANES {
+            return None;
+        }
+        let (current_id, cwd) = (current.id, current.cwd.clone());
+        if self.panes.len() < 2 {
+            self.panes = vec![current_id];
+        }
+        let position = self
+            .panes
+            .iter()
+            .position(|id| *id == current_id)
+            .map_or(self.panes.len(), |index| index + 1);
+        // Reserva el lugar: `open_tab_in` pone ahí la pestaña nueva.
+        self.panes.insert(position, current_id);
+        let terminal = self.open_tab_in(Launch::Shell, Some(cwd), window, cx);
+        Some(terminal)
+    }
+
+    /// Si hay división y la pestaña activa no está a la vista, ocupa el lugar
+    /// de `previous` (la que tenía el foco) o el último.
+    fn show_active(&mut self, previous: Option<usize>) {
+        if self.panes.len() < 2 {
+            return;
+        }
+        let Some(active) = self.tabs.get(self.active).map(|tab| tab.id) else {
+            return;
+        };
+        // `split` reserva el lugar de la pestaña nueva duplicando la anterior.
+        let reserved = previous
+            .filter(|previous| self.panes.iter().filter(|id| *id == previous).count() > 1)
+            .and_then(|previous| self.panes.iter().rposition(|id| *id == previous));
+        if let Some(slot) = reserved {
+            if self.panes.contains(&active) {
+                self.panes.remove(slot);
+            } else {
+                self.panes[slot] = active;
+            }
+            return;
+        }
+        if self.panes.contains(&active) {
+            return;
+        }
+        let slot = previous
+            .and_then(|previous| self.panes.iter().position(|id| *id == previous))
+            .unwrap_or(self.panes.len() - 1);
+        self.panes[slot] = active;
+    }
+
+    fn split_action(
+        &mut self,
+        _: &crate::SplitTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.split(window, cx);
+        cx.stop_propagation();
+    }
+
     /// Abre la primera pestaña si no hay ninguna.
     pub fn ensure_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.is_empty() {
@@ -334,9 +422,13 @@ impl TerminalPanel {
                 .env
                 .insert(ENV_SPOOL.to_string(), spool.to_string_lossy().into_owned());
         }
-        let view = cx.new(|cx| TerminalView::new(options, window, cx));
+        let flavor = ShellFlavor::for_program(self.program.as_deref());
+        let view = cx.new(|cx| {
+            let mut view = TerminalView::new(options, window, cx);
+            view.set_shell_flavor(flavor);
+            view
+        });
         if let Launch::Agent(kind) = launch {
-            let flavor = ShellFlavor::for_program(self.program.as_deref());
             let command = launch_command(kind, self.agent_env.claude_settings.as_deref(), flavor);
             // La PTY guarda lo escrito hasta que el shell lo lee.
             if let Some(terminal) = view.read(cx).terminal() {
@@ -356,7 +448,9 @@ impl TerminalPanel {
             view,
             _subscription: subscription,
         });
+        let previous = self.tabs.get(self.active).map(|tab| tab.id);
         self.active = self.tabs.len() - 1;
+        self.show_active(previous);
         self.focus_active(window, cx);
         cx.emit(TerminalPanelEvent::TabOpened(terminal_id.clone()));
         cx.notify();
@@ -398,6 +492,15 @@ impl TerminalPanel {
             TerminalViewEvent::Exited(_) => self.remove_tab(id, window, cx),
             TerminalViewEvent::TitleChanged(_) => cx.notify(),
             TerminalViewEvent::Focused => {
+                // Clic en otro terminal de la división: pasa a ser el activo.
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
+                    && index != self.active
+                {
+                    let previous = self.tabs.get(self.active).map(|tab| tab.id);
+                    self.active = index;
+                    self.show_active(previous);
+                    cx.notify();
+                }
                 if self
                     .statuses
                     .get(&terminal_id)
@@ -466,7 +569,9 @@ impl TerminalPanel {
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index < self.tabs.len() {
+            let previous = self.tabs.get(self.active).map(|tab| tab.id);
             self.active = index;
+            self.show_active(previous);
             self.focus_active(window, cx);
             cx.notify();
         }
@@ -519,12 +624,26 @@ impl TerminalPanel {
         let tab = self.tabs.remove(index);
         self.statuses.remove(&tab.terminal_id);
         cx.emit(TerminalPanelEvent::TerminalGone(tab.terminal_id));
+        let pane = self.panes.iter().position(|id| *id == tab.id);
+        self.panes.retain(|id| *id != tab.id);
+        if self.panes.len() < 2 {
+            self.panes.clear();
+        }
         if self.tabs.is_empty() {
             self.active = 0;
             cx.emit(TerminalPanelEvent::Hide);
         } else {
             if self.active > index || self.active >= self.tabs.len() {
                 self.active = self.active.saturating_sub(1);
+            }
+            // Se cerró un terminal de la división: el foco pasa al vecino.
+            if let Some(pane) = pane
+                && !self.panes.is_empty()
+            {
+                let neighbor = self.panes[pane.min(self.panes.len() - 1)];
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == neighbor) {
+                    self.active = index;
+                }
             }
             if had_focus {
                 self.focus_active(window, cx);
@@ -572,6 +691,7 @@ impl TerminalPanel {
     fn render_tab(&self, index: usize, tab: &Tab, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = cx.palette();
         let active = index == self.active;
+        let shown = self.panes.contains(&tab.id);
         let title: SharedString = tab.view.read(cx).title();
         let id = tab.id;
         let status = self.statuses.get(&tab.terminal_id);
@@ -595,7 +715,7 @@ impl TerminalPanel {
             .rounded_md()
             .text_xs()
             .cursor_pointer()
-            .text_color(if active {
+            .text_color(if active || shown {
                 palette.foreground
             } else {
                 palette.muted_foreground
@@ -664,7 +784,36 @@ impl Render for TerminalPanel {
             .enumerate()
             .map(|(index, tab)| self.render_tab(index, tab, cx).into_any_element())
             .collect::<Vec<_>>();
-        let active_view = self.tabs.get(self.active).map(|tab| tab.view.clone());
+        let visible = self.visible_tabs();
+        let split = visible.len() > 1;
+        let active_id = self.tabs.get(self.active).map(|tab| tab.id);
+        let panes = visible
+            .iter()
+            .enumerate()
+            .filter_map(|(position, id)| {
+                let tab = self.tabs.iter().find(|tab| tab.id == *id)?;
+                Some(
+                    div()
+                        .id(("terminal-pane", *id))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .when(position > 0, |pane| {
+                            pane.border_l_1().border_color(palette.border)
+                        })
+                        // En la división, una raya arriba dice cuál recibe el teclado.
+                        .when(split, |pane| {
+                            pane.border_t_2().border_color(if active_id == Some(*id) {
+                                palette.primary.opacity(0.7)
+                            } else {
+                                palette.background
+                            })
+                        })
+                        .child(tab.view.clone())
+                        .into_any_element(),
+                )
+            })
+            .collect::<Vec<_>>();
 
         div()
             .id("terminal-panel")
@@ -674,6 +823,7 @@ impl Render for TerminalPanel {
             .flex_shrink_0()
             .h(self.height)
             .w_full()
+            .on_action(cx.listener(Self::split_action))
             .border_t_1()
             .border_color(palette.border)
             .bg(palette.background)
@@ -735,6 +885,21 @@ impl Render for TerminalPanel {
                     })
                     .child(div().flex_1())
                     .child(
+                        mergeon_ui::button("terminal-split")
+                            .ghost()
+                            .xs()
+                            .icon(Lucide::Columns2)
+                            .tooltip(if cfg!(target_os = "macos") {
+                                "Split terminal (⌘D)"
+                            } else {
+                                "Split terminal (Ctrl+Shift+D)"
+                            })
+                            .disabled(self.panes.len() >= MAX_PANES)
+                            .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| {
+                                panel.split(window, cx);
+                            })),
+                    )
+                    .child(
                         mergeon_ui::button("terminal-hide")
                             .ghost()
                             .xs()
@@ -745,12 +910,7 @@ impl Render for TerminalPanel {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .when_some(active_view, |content, view| content.child(view)),
-            )
+            .child(div().flex().flex_1().min_h_0().children(panes))
             .child(
                 // El borde superior se arrastra para cambiar el alto. Va el último para
                 // quedar encima de la cabecera en el hit test.

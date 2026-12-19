@@ -310,3 +310,128 @@ async fn agent_tabs_carry_their_id_and_report_state(cx: &mut TestAppContext) {
             .contains(&TerminalPanelEvent::TerminalGone(codex_tab.clone()))
     });
 }
+
+/// Fase 5: dividir el panel, buscar en el scrollback (lo tecleado va a la
+/// búsqueda, no al shell) y cerrar un terminal de la división.
+#[gpui_kit::test]
+async fn split_panes_and_scrollback_search(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+
+    let (window, panel) = cx.update(|cx| {
+        mergeon_ui::init(cx);
+        mergeon_view_terminal::init(cx);
+        let path = dir.path().to_path_buf();
+        gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+            cx.new(|cx| {
+                let mut panel = TerminalPanel::new(path, None, Vec::new(), cx);
+                panel.set_shell(Some("/bin/sh".into()), Vec::new());
+                panel
+            })
+        })
+        .expect("ventana de prueba")
+    });
+    window
+        .update(cx, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.ensure_tab(window, cx));
+        })
+        .unwrap();
+    wait_for_screen(&panel, cx, "el prompt", |text| text.contains('$'));
+    let first = cx.update(|cx| panel.read(cx).terminal_ids()[0].clone());
+
+    // Dividir con el atajo: dos terminales a la vista, el nuevo activo.
+    let shortcut = if cfg!(target_os = "macos") {
+        "cmd-d"
+    } else {
+        "ctrl-shift-d"
+    };
+    window
+        .update(cx, |_, window, cx| window.press(shortcut, cx))
+        .unwrap();
+    cx.run_until_parked();
+    let (visible, ids) = cx.update(|cx| {
+        let panel = panel.read(cx);
+        (panel.visible_terminal_ids(), panel.terminal_ids())
+    });
+    assert_eq!(ids.len(), 2);
+    assert_eq!(visible, [first.clone(), ids[1].clone()]);
+    wait_for_screen(&panel, cx, "el prompt del nuevo", |text| text.contains('$'));
+
+    // Hasta cuatro.
+    window
+        .update(cx, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                assert!(panel.split(window, cx).is_some());
+                assert!(panel.split(window, cx).is_some());
+                assert!(panel.split(window, cx).is_none(), "no más de cuatro");
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).visible_terminal_ids().len()),
+        4
+    );
+
+    // Buscar: el texto va a la búsqueda y Enter no llega al shell.
+    window
+        .update(cx, |_, window, cx| {
+            window.input("printf 'alpha\\nbeta\\nalpha2\\n'", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+    wait_for_screen(&panel, cx, "la salida", |text| {
+        text.lines().any(|line| line.trim_end() == "alpha2")
+    });
+    let find = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-shift-f"
+    };
+    window
+        .update(cx, |_, window, cx| {
+            window.press(find, cx);
+            window.input("alpha", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (query, searching) = cx.update(|cx| {
+        let view = panel.read(cx).active_view().unwrap().read(cx);
+        (
+            view.search_query().map(str::to_string),
+            view.terminal().unwrap().is_searching(),
+        )
+    });
+    assert_eq!(query.as_deref(), Some("alpha"));
+    assert!(searching);
+    window
+        .update(cx, |_, window, cx| window.press("escape", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| {
+            panel
+                .read(cx)
+                .active_view()
+                .unwrap()
+                .read(cx)
+                .search_query()
+                .map(str::to_string)
+        }),
+        None
+    );
+    // Lo tecleado durante la búsqueda no llegó al shell.
+    assert!(!screen(&panel, cx).contains("$ alpha"));
+
+    // Salir del shell activo lo saca de la división.
+    window
+        .update(cx, |_, window, cx| {
+            window.input("exit", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+    wait_until(cx, "el cierre del terminal dividido", |cx| {
+        cx.update(|cx| panel.read(cx).visible_terminal_ids().len() == 3)
+    });
+    assert_eq!(cx.update(|cx| panel.read(cx).tab_count()), 3);
+}
