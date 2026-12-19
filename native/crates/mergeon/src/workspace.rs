@@ -31,7 +31,7 @@ use mergeon_view_canvas::{CanvasView, CanvasViewEvent};
 use mergeon_view_changes::{ChangesMode, ChangesView};
 use mergeon_view_commits::{CommitsView, CommitsViewEvent, HistoricalFileTabView};
 use mergeon_view_sidebar::{Sidebar, SidebarResizer};
-use mergeon_view_terminal::{TerminalPanel, TerminalPanelEvent};
+use mergeon_view_terminal::{AgentEnv, TabAgentStatus, TerminalPanel, TerminalPanelEvent};
 
 /// Variables del entorno de Mergeon que no llegan al shell del panel de
 /// terminal: las del AppImage (y su canal de actualizaciones) y las de git
@@ -242,6 +242,15 @@ impl RepositoryWorkspaceView {
                     _ => {}
                 },
             ),
+            // Estado de los agentes de las pestañas del terminal.
+            cx.observe_in(&model, window, |this: &mut Self, _, window, cx| {
+                this.sync_agent_statuses(window, cx)
+            }),
+            cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+                if let Some(panel) = &this.terminal {
+                    panel.update(cx, |panel, cx| panel.mark_active_seen(window, cx));
+                }
+            }),
         ];
         let this = cx.weak_entity();
         cx.defer(move |cx| {
@@ -373,7 +382,18 @@ impl RepositoryWorkspaceView {
             .map(|name| name.to_string())
             .collect();
         let height = height.map(|height| px(height as f32));
-        let panel = cx.new(|cx| TerminalPanel::new(path, height, env_remove, cx));
+        let agent_env = {
+            let model = self.model.read(cx);
+            AgentEnv {
+                spool: model.agent_spool_dir().map(Into::into),
+                claude_settings: model.claude_settings_path().map(Into::into),
+            }
+        };
+        let panel = cx.new(|cx| {
+            let mut panel = TerminalPanel::new(path, height, env_remove, cx);
+            panel.set_agent_env(agent_env);
+            panel
+        });
         let repo_path = path.to_string();
         let sub = cx.subscribe(
             &panel,
@@ -384,11 +404,49 @@ impl RepositoryWorkspaceView {
                 TerminalPanelEvent::Resized(height) => this.model.update(cx, |model, cx| {
                     model.set_terminal_height(&repo_path, f64::from(f32::from(*height)), cx)
                 }),
+                TerminalPanelEvent::AgentSignal(record) => this
+                    .model
+                    .update(cx, |model, cx| model.report_agent(record.clone(), cx)),
+                TerminalPanelEvent::Seen(terminal) => this
+                    .model
+                    .update(cx, |model, cx| model.mark_agent_terminal_seen(terminal, cx)),
+                TerminalPanelEvent::TerminalGone(terminal) => this
+                    .model
+                    .update(cx, |model, cx| model.end_agent_terminal(terminal, cx)),
             },
         );
         self._subscriptions.push(sub);
         self.terminal = Some(panel.clone());
         panel
+    }
+
+    /// Pasa al panel el estado de agente de cada una de sus pestañas.
+    fn sync_agent_statuses(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.terminal.clone() else {
+            return;
+        };
+        let model = self.model.read(cx);
+        let statuses: HashMap<String, TabAgentStatus> = panel
+            .read(cx)
+            .terminal_ids()
+            .into_iter()
+            .filter_map(|terminal| {
+                let status = model.agent_for_terminal(&terminal)?;
+                let record = status.record;
+                Some((
+                    terminal,
+                    TabAgentStatus {
+                        agent: record.agent,
+                        state: record.state,
+                        reason: record.reason,
+                        unseen: status.unseen,
+                    },
+                ))
+            })
+            .collect();
+        panel.update(cx, |panel, cx| {
+            panel.set_agent_statuses(statuses, window, cx)
+        });
     }
 
     /// Abre o cierra el panel según el estado del repositorio: al abrirlo

@@ -109,6 +109,51 @@ struct ProjectTab {
     closable: bool,
     /// Solo en las de repositorio: menú contextual y arrastre.
     repository: Option<RepositoryTabMenu>,
+    /// Un agente de sus terminales trabaja o pide atención.
+    agent: Option<RepositoryAgentMark>,
+}
+
+/// Lo que la pestaña de un repositorio muestra del agente más urgente de sus
+/// terminales.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RepositoryAgentMark {
+    state: mergeon_agent::AgentState,
+    /// "Claude Code needs your input: Permission: Bash".
+    text: String,
+}
+
+impl RepositoryAgentMark {
+    fn for_repository(model: &AppModel, path: &str) -> Option<Self> {
+        use mergeon_agent::AgentState;
+        let status = model.agent_attention_for_repository(path)?;
+        let record = status.record;
+        let doing = match record.state {
+            AgentState::Working => "is working",
+            AgentState::NeedsInput => "needs your input",
+            AgentState::Finished if status.unseen => "finished",
+            AgentState::Error if status.unseen => "stopped with an error",
+            _ => return None,
+        };
+        let agent = record.agent.label();
+        let text = match record.reason {
+            Some(reason) => format!("{agent} {doing}: {reason}"),
+            None => format!("{agent} {doing}"),
+        };
+        Some(Self {
+            state: record.state,
+            text,
+        })
+    }
+
+    fn color(&self, palette: &mergeon_ui::Palette) -> gpui_kit::Hsla {
+        use mergeon_agent::AgentState;
+        match self.state {
+            AgentState::NeedsInput => palette.warning.into(),
+            AgentState::Finished => palette.success.into(),
+            AgentState::Error => palette.destructive.into(),
+            AgentState::Working | AgentState::Idle => palette.info.into(),
+        }
+    }
 }
 
 /// Lo que la pestaña de un repositorio necesita para su menú y su arrastre.
@@ -130,6 +175,7 @@ struct RepositoryTabInfo {
     label: RepositoryTabLabel,
     mark: TabMark,
     busy: bool,
+    agent: Option<RepositoryAgentMark>,
 }
 
 /// Pestaña de repositorio que se está arrastrando.
@@ -441,6 +487,7 @@ impl ShellState {
                     },
                     busy: repo.mutation_queue.active.is_some()
                         || !repo.mutation_queue.queued.is_empty(),
+                    agent: RepositoryAgentMark::for_repository(model, &repo.path),
                 })
                 .collect(),
             open_repo_ids: model
@@ -1865,6 +1912,7 @@ impl AppShell {
             busy,
             closable,
             repository,
+            agent,
         } = tab;
         let palette = *cx.palette();
         let foreground = cx.theme().foreground;
@@ -1874,6 +1922,12 @@ impl AppShell {
         let group = SharedString::from(format!("{id}-group"));
         let title = match (title, mark.describe()) {
             (Some(title), Some(mark)) => Some(SharedString::from(format!("{title} · {mark}"))),
+            (title, _) => title,
+        };
+        let title = match (title, &agent) {
+            (Some(title), Some(agent)) => {
+                Some(SharedString::from(format!("{title} · {}", agent.text)))
+            }
             (title, _) => title,
         };
         // `AppIcon` del original: tono `active`/`muted` en repos, `default` en el resto.
@@ -1947,6 +2001,13 @@ impl AppShell {
                         )
                     }),
             )
+            .when_some(agent, |tab, agent| {
+                tab.child(
+                    mergeon_ui::icon(Lucide::Bot)
+                        .size(px(13.))
+                        .text_color(agent.color(&palette)),
+                )
+            })
             .when(mark != TabMark::None, |tab| {
                 let color: gpui_kit::Hsla = match mark {
                     TabMark::Conflict => palette.destructive.into(),
@@ -2283,6 +2344,7 @@ impl AppShell {
                 busy: false,
                 closable: false,
                 repository: None,
+                agent: None,
             },
             |this, cx| this.model.update(cx, |model, cx| model.show_home_tab(cx)),
             |_, _| {},
@@ -2328,6 +2390,7 @@ impl AppShell {
                         is_last: index + 1 == repository_count,
                         is_only: repository_count == 1,
                     }),
+                    agent: info.agent.clone(),
                 },
                 move |this, cx| {
                     let id = select_id.clone();
@@ -2371,6 +2434,7 @@ impl AppShell {
                     busy: false,
                     closable: true,
                     repository: None,
+                    agent: None,
                 },
                 move |this, cx| {
                     let tab_id = select_tab_id.clone();
@@ -2402,6 +2466,7 @@ impl AppShell {
                     busy: false,
                     closable: true,
                     repository: None,
+                    agent: None,
                 },
                 |this, cx| {
                     let section = this.model.read(cx).settings_section().to_string();

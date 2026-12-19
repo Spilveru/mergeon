@@ -4330,6 +4330,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "log",
+ "mergeon-agent",
  "mergeon-app",
  "mergeon-backend",
  "mergeon-gitcmd",
@@ -4356,6 +4357,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mergeon-agent"
+version = "0.20.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "mergeon-app"
 version = "0.20.1"
 dependencies = [
@@ -4364,6 +4374,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "log",
+ "mergeon-agent",
  "mergeon-backend",
  "mergeon-git-ops",
  "mergeon-git-query",
@@ -4747,6 +4758,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "log",
+ "mergeon-agent",
  "mergeon-terminal",
  "mergeon-ui",
  "tempfile",

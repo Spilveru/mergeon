@@ -6,8 +6,18 @@
 //! a la cáscara con [`TerminalPanelEvent`] para que guarde el alto y la
 //! visibilidad por repositorio. Cerrar una pestaña con un proceso en primer
 //! plano pide confirmación; cuando el shell termina, su pestaña se cierra sola.
+//!
+//! Fase 2: una pestaña puede abrir Claude Code o Codex ([`Launch`]). El shell
+//! de cada pestaña recibe el id de la pestaña y el spool de estado
+//! ([`mergeon_agent::ENV_TERMINAL`], [`mergeon_agent::ENV_SPOOL`]); el estado
+//! que la cáscara lee del spool vuelve con [`TerminalPanel::set_agent_statuses`]
+//! y se pinta como un punto en la pestaña. Lo que solo el panel ve (OSC 9 de
+//! Codex, Enter, el foco, el fin de la sesión) sale como [`TerminalPanelEvent`].
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -15,8 +25,11 @@ use gpui_kit::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Subscription, Window,
     canvas, div, px,
 };
+use mergeon_agent::launch::{ShellFlavor, launch_command};
+use mergeon_agent::{AgentKind, AgentRecord, AgentState, ENV_SPOOL, ENV_TERMINAL, codex};
 use mergeon_terminal::TerminalOptions;
 use mergeon_ui::dialog::{ConfirmOptions, ConfirmVariant, confirm};
+use mergeon_ui::menu::{MenuItem, MenuTriggerExt as _};
 use mergeon_ui::{ActivePaletteExt as _, Lucide, icon};
 
 use crate::{TerminalView, TerminalViewEvent};
@@ -28,6 +41,12 @@ pub const DEFAULT_HEIGHT: f32 = 280.;
 /// Fracción máxima de la ventana que puede ocupar el panel.
 const MAX_FRACTION: f32 = 0.7;
 const HEADER_HEIGHT: f32 = 32.;
+/// Cada cuánto se mira si el agente de una pestaña con estado sigue vivo.
+const LIVENESS_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Numeración de las pestañas de todo el proceso: cada panel (uno por
+/// repositorio) abre pestañas con ids distintos.
+static NEXT_TERMINAL: AtomicU64 = AtomicU64::new(1);
 
 /// Lo que la cáscara guarda o atiende.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,10 +55,72 @@ pub enum TerminalPanelEvent {
     Hide,
     /// Terminó un arrastre de redimensión: el alto nuevo.
     Resized(Pixels),
+    /// Estado de un agente que el panel ve directamente (Codex).
+    AgentSignal(AgentRecord),
+    /// Alguien miró la pestaña: sus avisos pendientes quedan vistos.
+    Seen(String),
+    /// La pestaña se cerró o su agente ya no corre: su estado sobra.
+    TerminalGone(String),
+}
+
+/// Qué abre una pestaña nueva.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Launch {
+    Shell,
+    Agent(AgentKind),
+}
+
+/// Lo que necesitan los terminales para informar del estado de sus agentes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentEnv {
+    /// Directorio del spool; sin él no hay estado.
+    pub spool: Option<PathBuf>,
+    /// Archivo de `claude --settings` con los hooks de Mergeon.
+    pub claude_settings: Option<PathBuf>,
+}
+
+/// El estado de agente que pinta una pestaña.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabAgentStatus {
+    pub agent: AgentKind,
+    pub state: AgentState,
+    pub reason: Option<String>,
+    /// Pide atención y nadie miró la pestaña desde entonces.
+    pub unseen: bool,
+}
+
+impl TabAgentStatus {
+    /// Color del punto, o ninguno si no hay nada que mostrar.
+    fn dot(&self, palette: &mergeon_ui::Palette) -> Option<gpui_kit::Rgba> {
+        match self.state {
+            AgentState::Working => Some(palette.info),
+            AgentState::NeedsInput => Some(palette.warning),
+            AgentState::Finished if self.unseen => Some(palette.success),
+            AgentState::Error if self.unseen => Some(palette.destructive),
+            _ => None,
+        }
+    }
+
+    fn describe(&self) -> String {
+        let state = match self.state {
+            AgentState::Idle => "Idle",
+            AgentState::Working => "Working",
+            AgentState::NeedsInput => "Needs your input",
+            AgentState::Finished => "Finished",
+            AgentState::Error => "Stopped with an error",
+        };
+        match &self.reason {
+            Some(reason) => format!("{} — {state}: {reason}", self.agent.label()),
+            None => format!("{} — {state}", self.agent.label()),
+        }
+    }
 }
 
 struct Tab {
     id: usize,
+    /// Id de la pestaña para los agentes ([`ENV_TERMINAL`]).
+    terminal_id: String,
+    launch: Launch,
     view: Entity<TerminalView>,
     _subscription: Subscription,
 }
@@ -62,6 +143,9 @@ pub struct TerminalPanel {
     height: Pixels,
     resizing: Option<ResizeDrag>,
     focus_handle: FocusHandle,
+    agent_env: AgentEnv,
+    /// Estado por id de pestaña, tal como lo manda la cáscara.
+    statuses: HashMap<String, TabAgentStatus>,
 }
 
 impl EventEmitter<TerminalPanelEvent> for TerminalPanel {}
@@ -85,6 +169,18 @@ impl TerminalPanel {
         env_remove: Vec<String>,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LIVENESS_INTERVAL).await;
+                if this
+                    .update(cx, |panel, cx| panel.check_liveness(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
             cwd: cwd.into(),
             program: None,
@@ -96,6 +192,82 @@ impl TerminalPanel {
             height: height.unwrap_or(px(DEFAULT_HEIGHT)).max(px(MIN_HEIGHT)),
             resizing: None,
             focus_handle: cx.focus_handle(),
+            agent_env: AgentEnv::default(),
+            statuses: HashMap::new(),
+        }
+    }
+
+    /// Spool y settings de Claude para las pestañas que se abran a partir de
+    /// ahora.
+    pub fn set_agent_env(&mut self, env: AgentEnv) {
+        self.agent_env = env;
+    }
+
+    /// Ids de las pestañas abiertas, en orden.
+    pub fn terminal_ids(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .map(|tab| tab.terminal_id.clone())
+            .collect()
+    }
+
+    /// El estado de agente de cada pestaña (por id). Si la pestaña activa
+    /// tiene el foco, sus avisos quedan vistos en el acto.
+    pub fn set_agent_statuses(
+        &mut self,
+        statuses: HashMap<String, TabAgentStatus>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if statuses == self.statuses {
+            return;
+        }
+        self.statuses = statuses;
+        self.mark_active_seen(window, cx);
+        cx.notify();
+    }
+
+    /// Si alguien mira la pestaña activa (tiene el foco y la ventana está
+    /// activa), sus avisos quedan vistos. La cáscara lo llama también al
+    /// volver a la ventana.
+    pub fn mark_active_seen(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active)
+            && self
+                .statuses
+                .get(&tab.terminal_id)
+                .is_some_and(|status| status.unseen)
+            && window.is_window_active()
+            && tab.view.focus_handle(cx).is_focused(window)
+        {
+            cx.emit(TerminalPanelEvent::Seen(tab.terminal_id.clone()));
+        }
+    }
+
+    pub fn agent_status(&self, terminal_id: &str) -> Option<&TabAgentStatus> {
+        self.statuses.get(terminal_id)
+    }
+
+    /// Una pestaña con estado cuyo shell ya no tiene nada en primer plano:
+    /// el agente salió sin avisar (se cayó, o se cerró con Ctrl+C dos veces
+    /// antes del hook de fin).
+    fn check_liveness(&mut self, cx: &mut Context<Self>) {
+        let gone: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|tab| self.statuses.contains_key(&tab.terminal_id))
+            .filter(|tab| {
+                tab.view
+                    .read(cx)
+                    .terminal()
+                    .and_then(|terminal| terminal.has_foreground_job())
+                    == Some(false)
+            })
+            .map(|tab| tab.terminal_id.clone())
+            .collect();
+        for terminal in gone {
+            self.statuses.remove(&terminal);
+            cx.emit(TerminalPanelEvent::TerminalGone(terminal));
+            cx.notify();
         }
     }
 
@@ -126,31 +298,117 @@ impl TerminalPanel {
     }
 
     pub fn add_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab(Launch::Shell, window, cx);
+    }
+
+    /// Abre una pestaña con el shell del usuario y, si es de un agente, le
+    /// escribe el comando que lo lanza.
+    pub fn open_tab(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
+        let terminal_id = mergeon_agent::terminal_id(NEXT_TERMINAL.fetch_add(1, Ordering::Relaxed));
         let mut options = TerminalOptions::new(self.cwd.clone());
         options.program = self.program.clone();
         options.args = self.args.clone();
         options.env_remove = self.env_remove.clone();
+        options
+            .env
+            .insert(ENV_TERMINAL.to_string(), terminal_id.clone());
+        if let Some(spool) = &self.agent_env.spool {
+            options
+                .env
+                .insert(ENV_SPOOL.to_string(), spool.to_string_lossy().into_owned());
+        }
         let view = cx.new(|cx| TerminalView::new(options, window, cx));
+        if let Launch::Agent(kind) = launch {
+            let flavor = ShellFlavor::for_program(self.program.as_deref());
+            let command = launch_command(kind, self.agent_env.claude_settings.as_deref(), flavor);
+            // La PTY guarda lo escrito hasta que el shell lo lee.
+            if let Some(terminal) = view.read(cx).terminal() {
+                terminal.write(format!("{command}\r").into_bytes());
+            }
+        }
         let id = self.next_id;
         self.next_id += 1;
-        let subscription =
-            cx.subscribe_in(
-                &view,
-                window,
-                move |panel, _, event, window, cx| match event {
-                    TerminalViewEvent::Exited(_) => panel.remove_tab(id, window, cx),
-                    TerminalViewEvent::TitleChanged(_) => cx.notify(),
-                    TerminalViewEvent::Notification { .. } | TerminalViewEvent::Bell => {}
-                },
-            );
+        let subscription = cx.subscribe_in(&view, window, move |panel, _, event, window, cx| {
+            panel.handle_view_event(id, event, window, cx)
+        });
         self.tabs.push(Tab {
             id,
+            terminal_id,
+            launch,
             view,
             _subscription: subscription,
         });
         self.active = self.tabs.len() - 1;
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    fn handle_view_event(
+        &mut self,
+        id: usize,
+        event: &TerminalViewEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        let terminal_id = tab.terminal_id.clone();
+        let codex_tab = tab.launch == Launch::Agent(AgentKind::Codex);
+        match event {
+            TerminalViewEvent::Exited(_) => self.remove_tab(id, window, cx),
+            TerminalViewEvent::TitleChanged(_) => cx.notify(),
+            TerminalViewEvent::Focused => {
+                if self
+                    .statuses
+                    .get(&terminal_id)
+                    .is_some_and(|status| status.unseen)
+                {
+                    cx.emit(TerminalPanelEvent::Seen(terminal_id));
+                }
+            }
+            TerminalViewEvent::Notification { title, body } if codex_tab => {
+                let (state, reason) = codex::classify(title.as_deref(), body);
+                self.emit_codex(terminal_id, state, reason, cx);
+            }
+            TerminalViewEvent::InputSubmitted if codex_tab => {
+                // Enter con Codex en primer plano: empieza (o sigue) un turno.
+                let running = tab
+                    .view
+                    .read(cx)
+                    .terminal()
+                    .and_then(|terminal| terminal.has_foreground_job())
+                    == Some(true);
+                let already = self
+                    .statuses
+                    .get(&terminal_id)
+                    .is_some_and(|status| status.state == AgentState::Working);
+                if running && !already {
+                    self.emit_codex(terminal_id, AgentState::Working, None, cx);
+                }
+            }
+            TerminalViewEvent::Notification { .. }
+            | TerminalViewEvent::InputSubmitted
+            | TerminalViewEvent::Bell => {}
+        }
+    }
+
+    fn emit_codex(
+        &self,
+        terminal_id: String,
+        state: AgentState,
+        reason: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(TerminalPanelEvent::AgentSignal(AgentRecord {
+            agent: AgentKind::Codex,
+            session: format!("codex-{terminal_id}"),
+            state,
+            reason,
+            cwd: self.cwd.to_string_lossy().into_owned(),
+            terminal: Some(terminal_id),
+            ts: mergeon_agent::now_ms(),
+        }));
     }
 
     pub fn focus_active(&self, window: &mut Window, cx: &mut App) {
@@ -218,7 +476,9 @@ impl TerminalPanel {
         };
         let had_focus = self.contains_focus(window, cx);
         // Soltar la vista suelta el terminal: su `Drop` cierra la PTY.
-        self.tabs.remove(index);
+        let tab = self.tabs.remove(index);
+        self.statuses.remove(&tab.terminal_id);
+        cx.emit(TerminalPanelEvent::TerminalGone(tab.terminal_id));
         if self.tabs.is_empty() {
             self.active = 0;
             cx.emit(TerminalPanelEvent::Hide);
@@ -274,6 +534,14 @@ impl TerminalPanel {
         let active = index == self.active;
         let title: SharedString = tab.view.read(cx).title();
         let id = tab.id;
+        let status = self.statuses.get(&tab.terminal_id);
+        let dot = status.and_then(|status| status.dot(palette));
+        let tooltip = status.map(TabAgentStatus::describe);
+        let tab_icon = match tab.launch {
+            Launch::Shell => Lucide::SquareTerminal,
+            Launch::Agent(AgentKind::Claude) => Lucide::Sparkles,
+            Launch::Agent(AgentKind::Codex) => Lucide::Bot,
+        };
         div()
             .id(("terminal-tab", id))
             .group("terminal-tab")
@@ -303,7 +571,27 @@ impl TerminalPanel {
                     panel.request_close(id, window, cx)
                 }),
             )
-            .child(icon(Lucide::SquareTerminal).size_3p5().flex_shrink_0())
+            .when_some(tooltip, |tab, text| tab.tooltip(mergeon_ui::tooltip(text)))
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(icon(tab_icon).size_3p5())
+                    .when_some(dot, |slot, color| {
+                        slot.child(
+                            div()
+                                .id(("terminal-tab-agent", id))
+                                .absolute()
+                                .top(px(-2.))
+                                .right(px(-3.))
+                                .size(px(7.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(palette.background)
+                                .bg(color),
+                        )
+                    }),
+            )
             .child(div().min_w_0().truncate().child(title))
             .child(
                 div()
@@ -379,6 +667,32 @@ impl Render for TerminalPanel {
                                 panel.add_tab(window, cx)
                             })),
                     )
+                    .child({
+                        let panel = cx.entity();
+                        mergeon_ui::button("terminal-new-agent")
+                            .ghost()
+                            .xs()
+                            .icon(Lucide::Bot)
+                            .tooltip("New agent terminal")
+                            .dropdown_menu_items(move |_, _| {
+                                [AgentKind::Claude, AgentKind::Codex]
+                                    .into_iter()
+                                    .map(|kind| {
+                                        let panel = panel.clone();
+                                        MenuItem::new(kind.label())
+                                            .icon(match kind {
+                                                AgentKind::Claude => Lucide::Sparkles,
+                                                AgentKind::Codex => Lucide::Bot,
+                                            })
+                                            .on_click(move |window, cx| {
+                                                panel.update(cx, |panel, cx| {
+                                                    panel.open_tab(Launch::Agent(kind), window, cx)
+                                                });
+                                            })
+                                    })
+                                    .collect()
+                            })
+                    })
                     .child(div().flex_1())
                     .child(
                         mergeon_ui::button("terminal-hide")

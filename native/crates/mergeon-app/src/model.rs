@@ -170,6 +170,8 @@ pub struct AppModel {
     pub(crate) credentials: crate::credentials::CredentialState,
     /// Remote Watch sobre Tailscale (host local, máquinas emparejadas y pestañas remotas).
     pub(crate) remote_watch: crate::remote_watch::RemoteWatchState,
+    /// Estado de los agentes de los terminales (spool de hooks y Codex).
+    pub(crate) agents: crate::agents::AgentStore,
     /// Hay un aviso a las vistas pendiente ([`AppModel::notify_soon`]).
     notify_pending: bool,
     _event_pump: Task<()>,
@@ -233,6 +235,7 @@ impl AppModel {
             undo: Default::default(),
             credentials: Default::default(),
             remote_watch: Default::default(),
+            agents: Default::default(),
             notify_pending: false,
             _event_pump: event_pump,
         }

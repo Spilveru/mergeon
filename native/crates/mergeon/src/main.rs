@@ -28,6 +28,38 @@ use mergeon_updater::{AppUpdater, UpdaterConfig};
 use crate::shell::AppShell;
 use crate::ui_host::ShellUiHost;
 
+/// Datos de la app: `MERGEON_USER_DATA_DIR` (perfil alternativo) o el
+/// directorio de siempre.
+pub(crate) fn user_data_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("MERGEON_USER_DATA_DIR")
+        && !dir.is_empty()
+    {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    mergeon_backend::default_user_data_dir()
+}
+
+/// Archivos de settings de Claude de otros binarios que no se reescriben en
+/// este tiempo se borran.
+const STALE_CLAUDE_SETTINGS: std::time::Duration =
+    std::time::Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Estado de agentes de los terminales: escribe el archivo de
+/// `claude --settings` con los hooks (este mismo binario con `--agent-hook`)
+/// y vigila el spool donde escriben (`<datos>/agents`).
+fn start_agents(model: &gpui_kit::Entity<AppModel>, cx: &mut gpui_kit::App) {
+    let Some(dir) = user_data_dir().map(|dir| dir.join("agents")) else {
+        return;
+    };
+    let settings = std::env::current_exe()
+        .and_then(|exe| mergeon_agent::claude::write_settings(&dir, &exe, STALE_CLAUDE_SETTINGS))
+        .inspect_err(|error| log::warn!("no se pudo escribir el settings de Claude: {error}"))
+        .ok();
+    model.update(cx, |model, cx| {
+        model.start_agent_spool(dir.join("spool"), settings, cx)
+    });
+}
+
 /// Un binario instalado se actualiza solo; uno de desarrollo, no.
 fn is_packaged() -> bool {
     !cfg!(debug_assertions) && std::env::var_os("MERGEON_DEV").is_none()
@@ -102,6 +134,15 @@ fn open_main_window(
 }
 
 fn main() {
+    // `mergeon --agent-hook claude`: la app hace de hook de Claude Code. Va
+    // antes que nada (logging, GPUI): debe ser rápido y no escribir en stdout.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == mergeon_agent::HOOK_FLAG)
+    {
+        std::process::exit(mergeon_agent::hook::run(&args[1..]));
+    }
     mergeon_app::startup::mark_origin();
     logging::init();
 
@@ -164,6 +205,7 @@ fn main() {
         };
         mergeon_app::startup::trace("backend ready");
         let model = AppModel::init(backend, events, cx);
+        start_agents(&model, cx);
 
         let pick_directory = test_mode::PickDirectoryAnswer::default();
         let window = match open_main_window(cx, pick_directory.clone()) {

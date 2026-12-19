@@ -22,8 +22,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     Font, KeyBinding, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollWheelEvent, SharedString, UTF16Selection, Window, div,
-    point, px,
+    MouseUpEvent, Pixels, Point, ScrollWheelEvent, SharedString, Subscription, UTF16Selection,
+    Window, div, point, px,
 };
 use mergeon_terminal::keys::{self, KeyMode, Modifiers};
 use mergeon_terminal::mouse::{MouseAction, MouseButton as TermButton};
@@ -33,8 +33,9 @@ use mergeon_terminal::{
 };
 use std::ops::Range;
 
+pub use mergeon_agent;
 pub use mergeon_terminal;
-pub use panel::{TerminalPanel, TerminalPanelEvent};
+pub use panel::{AgentEnv, Launch, TabAgentStatus, TerminalPanel, TerminalPanelEvent};
 
 use crate::element::{CellMetrics, TerminalElement, terminal_font};
 use crate::palette::TerminalPalette;
@@ -89,12 +90,17 @@ pub enum TerminalViewEvent {
     },
     Bell,
     Exited(Option<i32>),
+    /// Se mandó Enter al proceso (para el estado de Codex: empezó un turno).
+    InputSubmitted,
+    /// El terminal recibió el foco del teclado.
+    Focused,
 }
 
 pub struct TerminalView {
     terminal: Option<Terminal>,
     error: Option<SharedString>,
     focus_handle: FocusHandle,
+    _focus_subscriptions: [Subscription; 2],
     title: SharedString,
     exit_code: Option<Option<i32>>,
     metrics: Option<CellMetrics>,
@@ -128,7 +134,7 @@ impl Focusable for TerminalView {
 }
 
 impl TerminalView {
-    pub fn new(options: TerminalOptions, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(options: TerminalOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (tx, mut rx) = mpsc::unbounded::<TerminalEvent>();
         let spawned = Terminal::spawn(options, move |event| {
             let _ = tx.unbounded_send(event);
@@ -161,10 +167,24 @@ impl TerminalView {
         })
         .detach();
 
+        // Reporte de foco (`CSI ? 1004 h`): vim, Claude Code y otros lo usan
+        // para saber si alguien está mirando.
+        let focus_handle = cx.focus_handle();
+        let focus_subscriptions = [
+            cx.on_focus(&focus_handle, window, |view: &mut Self, _, cx| {
+                view.report_focus(true);
+                cx.emit(TerminalViewEvent::Focused);
+            }),
+            cx.on_blur(&focus_handle, window, |view: &mut Self, _, _| {
+                view.report_focus(false);
+            }),
+        ];
+
         Self {
             terminal,
             error,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
+            _focus_subscriptions: focus_subscriptions,
             title: "Terminal".into(),
             exit_code: None,
             metrics: None,
@@ -189,6 +209,18 @@ impl TerminalView {
 
     pub fn terminal(&self) -> Option<&Terminal> {
         self.terminal.as_ref()
+    }
+
+    fn report_focus(&self, focused: bool) {
+        if let Some(terminal) = &self.terminal
+            && terminal.mode().contains(TermMode::FOCUS_IN_OUT)
+        {
+            terminal.write(if focused {
+                &b"\x1b[I"[..]
+            } else {
+                &b"\x1b[O"[..]
+            });
+        }
     }
 
     fn handle_events(&mut self, events: Vec<TerminalEvent>, cx: &mut Context<Self>) {
@@ -281,6 +313,9 @@ impl TerminalView {
             terminal.scroll_to_bottom();
             terminal.write(bytes);
             cx.stop_propagation();
+            if stroke.key == "enter" && stroke.modifiers.number_of_modifiers() == 0 {
+                cx.emit(TerminalViewEvent::InputSubmitted);
+            }
         }
     }
 

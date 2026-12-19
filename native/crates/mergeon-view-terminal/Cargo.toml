@@ -9,6 +9,7 @@ publish.workspace = true
 futures = "0.3"
 gpui-kit.workspace = true
 log.workspace = true
+mergeon-agent.workspace = true
 mergeon-terminal.workspace = true
 mergeon-ui.workspace = true
 

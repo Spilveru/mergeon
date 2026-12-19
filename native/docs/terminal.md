@@ -107,6 +107,68 @@ Pendiente tras la fase 1:
 - Las galerías necesitan ~9 s para el primer frame en Xvfb (compilación de
   shaders en debug): esperar eso antes de capturar.
 
+## Estado de la fase 2 (estado local del agente, 2026-12-19)
+
+- **Sin binario aparte.** El hook es el propio ejecutable de la app:
+  `mergeon --agent-hook claude` se atiende al principio de `main`, antes de
+  GPUI, así que no cambia el empaquetado en ningún sistema. Lee el JSON del
+  hook por stdin, escribe `<spool>/<session_id>.json` de forma atómica
+  (temporal + `rename`, directorio `0700` y archivo `0600` en Unix) y sale con
+  código 0 sin escribir nada en stdout. Medido: ~5 ms por llamada en debug.
+  Sin `MERGEON_AGENT_SPOOL` (fuera de un terminal de Mergeon), no hace nada.
+- **`mergeon-agent`** (sin GPUI): `AgentState`/`AgentRecord`, traducción de los
+  hooks de Claude Code (`claude::interpret`), clasificación del OSC 9 de Codex
+  (`codex::classify`), spool, el settings de `claude --settings` y el comando
+  de cada lanzador citado según el shell (POSIX, PowerShell, cmd).
+- **Settings por binario.** Al arrancar, la app escribe
+  `<datos>/agents/claude-settings-<hash de la ruta del ejecutable>.json` con
+  los hooks de la tabla de abajo; los de otros binarios sin reescribir en 30
+  días se borran (el AppImage cambia de ruta en cada arranque). El spool es
+  `<datos>/agents/spool`.
+- **Lanzadores.** El botón del robot, junto al `+`, abre una pestaña
+  «Claude Code» o «Codex»: el shell del usuario, con el comando escrito como si
+  se tecleara (`claude --settings '<archivo>'`, `codex -c tui.notifications=true
+  -c tui.notification_method=osc9 -c tui.notification_condition=always`). Al
+  salir del agente queda el shell. Cada shell recibe `MERGEON_TERMINAL_ID`
+  (`<pid>-<n>`) y `MERGEON_AGENT_SPOOL`; Claude Code se los pasa a sus hooks.
+- **Estado en la app.** `AppModel` sondea el spool cada 400 ms (huella barata:
+  nombre, tamaño y mtime; sin `notify`) y solo cuenta las pestañas de su
+  proceso. Codex no tiene hooks: el panel traduce su OSC 9 («Approval
+  requested…» → te necesita; el resto → terminó) y Enter con Codex en primer
+  plano → trabaja. Lo que pide atención queda «sin ver» hasta enfocar su
+  pestaña con la ventana activa.
+- **Fin de sesión.** `SessionEnd` borra el registro; cerrar la pestaña o que
+  salga su shell también. Si una pestaña con estado se queda sin nada en primer
+  plano (el agente se cayó o salió sin `SessionEnd`), su estado se borra a los
+  ~2 s. Esto sustituye al `ppid` del plan.
+- **Dónde se ve.** Punto en la pestaña del terminal (azul trabaja, ámbar te
+  necesita, verde terminó sin ver, rojo error sin ver) con el motivo en el
+  tooltip; robot del mismo color en la pestaña del repositorio con el estado más
+  urgente de sus sesiones; notificación del sistema al pedir atención con la
+  ventana sin foco (respeta el ajuste de notificaciones). Los terminales
+  reportan el foco a los programas que lo piden (`CSI ? 1004 h`).
+- **Verificado:** con Claude Code 2.1.346 real en la app (Xvfb): el lanzador
+  arranca Claude con el settings, `SessionStart` deja `idle` con el id de la
+  pestaña y `/exit` borra el registro; un `PermissionRequest` pinta el punto
+  ámbar. Tests: 22 de `mergeon-agent` más una sesión entera hook por hook con
+  payloads reales (`tests/fixtures/claude`, 14 eventos, comprueba que el prompt,
+  la salida y la respuesta nunca llegan al spool), 3 de `AppModel` (spool,
+  pestañas ajenas, visto, cierre, Codex, pestaña del repo, notificación sin
+  foco) y uno de interfaz del panel (variables del shell, comando del lanzador
+  citado, OSC 9 de Codex, agente que desaparece, cierre).
+
+Pendiente tras la fase 2:
+
+- Un `claude` tecleado a mano en una pestaña no informa (no lleva
+  `--settings`): llega con la instalación global de hooks de la fase 4.
+- Windows: falta probar los hooks de verdad (Claude Code los corre con Git
+  Bash; la ruta va con `/`) y detectar el primer plano, que también usa el
+  aviso de agente desaparecido.
+- Codex queda «trabajando» si se pulsa Enter sin mandar un turno (no hay
+  señal de que no empezó).
+- Paleta («Nueva terminal de Claude Code», «Ir al agente que espera») y el
+  resto de la fase 3.
+
 ## Arquitectura
 
 ```
@@ -114,11 +176,11 @@ mergeon (cáscara)        panel inferior en RepositoryWorkspaceView, atajos, pal
    │
 mergeon-view-terminal    TerminalView + TerminalElement + mapeo de teclas (GPUI)
    │
-mergeon-app              TerminalRegistry (sesiones por repo) + AgentStatusStore
+mergeon-app              estado de los agentes en AppModel (spool + Codex)
    │
 mergeon-terminal         PTY, hilo lector, Term, escáner OSC, resize, input (sin GPUI)
-mergeon-agent            AgentStatus, máquina de estados, parser de hooks, spool,
-                         binario `mergeon-hook` (sin GPUI)
+mergeon-agent            AgentState, traducción de hooks, spool, lanzadores, el
+                         hook de `mergeon --agent-hook claude` (sin GPUI)
    │
 mergeon-remote-host      lee el spool del host → ObserveEvent::AgentsUpdated (protocolo v3)
 ```
@@ -146,10 +208,11 @@ mergeon-remote-host      lee el spool del host → ObserveEvent::AgentsUpdated (
 
 ## Estado del agente
 
-**`mergeon-hook`** (binario diminuto empaquetado junto a `mergeon` y
-`mergeon-watch`): recibe el evento por argumento y el JSON del hook por stdin
-(`session_id`, `cwd`, `hook_event_name`…) y escribe de forma atómica
-`<spool>/<session_id>.json` con `{agent, state, reason, cwd, terminal_id?, ppid, ts}`.
+**`mergeon --agent-hook claude`** (el ejecutable de la app, que atiende el
+hook antes de arrancar GPUI): recibe el JSON del hook por stdin (`session_id`,
+`cwd`, `hook_event_name`…) y escribe de forma atómica
+`<spool>/<session_id>.json` con `{agent, session, state, reason, cwd, terminal, ts}`.
+Fase 2: este reemplaza al binario `mergeon-hook` del plan original.
 
 Reglas duras:
 
@@ -157,28 +220,29 @@ Reglas duras:
   el stdout al contexto del modelo.
 - Siempre código 0 y menos de 10 ms (`PostToolUse` corre en cada herramienta).
 - Sin spool configurado, sale sin hacer nada.
-- `ppid` (el proceso del agente) permite detectar sesiones muertas aunque no
-  llegue `SessionEnd`.
+- Una sesión muerta sin `SessionEnd` se detecta porque su pestaña ya no tiene
+  nada en primer plano (en vez del `ppid` del plan original).
 
 | Evento de Claude Code | Estado |
 |---|---|
 | `SessionStart` | Idle |
 | `UserPromptSubmit`, `PostToolUse`, `PostToolUseFailure` | Working |
-| `PermissionRequest`, `PreToolUse` (`AskUserQuestion`, `ExitPlanMode`), `Notification` (`permission_prompt`, `elicitation_dialog`) | NeedsInput(motivo) |
+| `PermissionRequest`, `PreToolUse` (`AskUserQuestion`, `ExitPlanMode`), `Notification` (`permission_prompt`, `elicitation_dialog`, `elicitation_url_dialog`, `agent_needs_input`) | NeedsInput(motivo) |
 | `Stop` | Finished (sin ver hasta enfocar el terminal) |
 | `StopFailure` | Error |
-| `SessionEnd`, `ppid` muerto, salida de la PTY | se elimina |
+| `SessionStart` con `source: compact`, `Notification` `idle_prompt`, otras herramientas | sin cambio |
+| `SessionEnd`, pestaña sin primer plano, salida de la PTY | se elimina |
 
-Verificar los nombres de eventos contra la versión de Claude Code instalada
-antes de la fase 2; el parser tolera eventos desconocidos.
+Los nombres de eventos se comprobaron contra Claude Code 2.1.346; el parser
+tolera eventos desconocidos.
 
 - **Codex:** el lanzador agrega `-c tui.notifications=true` (emite OSC 9, que
   el escáner traduce). Fuera del terminal de Mergeon, `notify` de `config.toml`
   puede llamar al helper.
 - **Otros agentes:** OSC 9/777 y bell como respaldo genérico.
 
-`AgentStatusStore` (en `mergeon-app`) vigila el spool con `notify`, resuelve cada
-`cwd` a su repo o worktree y publica en `AppModel`.
+`AppModel` (en `mergeon-app`, `agents.rs`) sondea el spool cada 400 ms,
+resuelve cada `cwd` a su repositorio y publica el estado a las vistas.
 
 ## Dónde se ve
 
@@ -215,7 +279,7 @@ antes de la fase 2; el parser tolera eventos desconocidos.
 |---|---|---|
 | 0. Spike | `mergeon-terminal` + galería: shell real renderizada en GPUI, con teclado | `htop`, `vim` y `claude` sin artefactos; compila en CI Linux, macOS y Windows |
 | 1. Terminal MVP | Panel inferior, pestañas, tema, selección/pegado, scroll, resize, IME, links, ajustes; los 3 sistemas | `yes \| head -1000000` sin congelar la UI; tests de teclas y PTY real |
-| 2. Estado local | `mergeon-agent`, `mergeon-hook`, lanzadores, puntos, notificaciones, OSC 9 de Codex | Fixtures de cada hook; helper < 10 ms sin stdout; funciona en Windows |
+| 2. Estado local | `mergeon-agent`, `mergeon --agent-hook`, lanzadores, puntos, notificaciones, OSC 9 de Codex | Fixtures de cada hook; helper < 10 ms sin stdout; funciona en Windows |
 | 3. Integración | Worktree + agente, puntos en Canvas y sidebar, paleta, refresco al `Stop` | Flujo "nuevo worktree → Claude → permiso → revisar diff" |
 | 4. Remoto | `hooks install`, spool en el daemon, protocolo v3, UI remota | Cliente v2 intacto; filtro por exposición con test |
 | 5. Pulido | Splits, OSC 133, arrastrar archivos, búsqueda en scrollback | — |

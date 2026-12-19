@@ -7,6 +7,7 @@
 
 mod support;
 
+mod agents;
 mod app;
 mod checkout_flow;
 mod create_branch_flow;
