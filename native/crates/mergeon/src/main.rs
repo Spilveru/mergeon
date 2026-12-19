@@ -55,7 +55,15 @@ fn start_agents(model: &gpui_kit::Entity<AppModel>, cx: &mut gpui_kit::App) {
         .and_then(|exe| mergeon_agent::claude::write_settings(&dir, &exe, STALE_CLAUDE_SETTINGS))
         .inspect_err(|error| log::warn!("no se pudo escribir el settings de Claude: {error}"))
         .ok();
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(std::path::PathBuf::from);
+    let user_settings = mergeon_agent::install::claude_settings_path(home.as_deref(), |name| {
+        std::env::var_os(name)
+    });
     model.update(cx, |model, cx| {
+        model.set_claude_user_settings(user_settings);
         model.start_agent_spool(dir.join("spool"), settings, cx)
     });
 }

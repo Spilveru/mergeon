@@ -364,6 +364,8 @@ fn palette_action_uses_repository(action: &PaletteAction) -> bool {
                 | Command::PairRemoteMachine
                 | Command::OpenRemoteWatchSettings
                 | Command::GoToWaitingAgent
+                | Command::InstallClaudeHooks
+                | Command::UninstallClaudeHooks
                 | Command::Pick(Picker::Workspace)
                 | Command::Shortcut(
                     A::OpenRepository
@@ -1651,7 +1653,14 @@ impl AppShell {
                                 working_tree,
                                 ..
                             } => Some((Some(current_branch.clone()), !working_tree.is_clean())),
-                            ObserveEvent::Heartbeat { .. } => None,
+                            ObserveEvent::Heartbeat { .. } | ObserveEvent::AgentsUpdated { .. } => {
+                                None
+                            }
+                        };
+                        let agents_update = match &event {
+                            ObserveEvent::Snapshot { snapshot } => Some(snapshot.agents.clone()),
+                            ObserveEvent::AgentsUpdated { agents, .. } => Some(agents.clone()),
+                            _ => None,
                         };
                         if canvas_weak
                             .update(cx, |canvas, cx| canvas.apply_event(event, cx))
@@ -1662,6 +1671,11 @@ impl AppShell {
                         if let Some((branch, is_dirty)) = status_update {
                             model.update(cx, |model, cx| {
                                 model.update_remote_tab_status(&tab_id, branch, is_dirty, cx);
+                            });
+                        }
+                        if let Some(agents) = agents_update {
+                            model.update(cx, |model, cx| {
+                                model.update_remote_tab_agents(&tab_id, agents, cx);
                             });
                         }
                     }
@@ -2422,7 +2436,10 @@ impl AppShell {
                     busy: false,
                     closable: true,
                     repository: None,
-                    agent: None,
+                    agent: remote_tab.agent_mark().map(|mark| RepositoryAgentMark {
+                        state: mark.state,
+                        text: mark.text,
+                    }),
                 },
                 move |this, cx| {
                     let tab_id = select_tab_id.clone();

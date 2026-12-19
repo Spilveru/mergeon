@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 pub mod claude;
 pub mod codex;
 pub mod hook;
+pub mod install;
 pub mod launch;
 pub mod spool;
 

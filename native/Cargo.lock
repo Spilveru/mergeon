@@ -4486,6 +4486,7 @@ version = "0.20.1"
 dependencies = [
  "anyhow",
  "log",
+ "mergeon-agent",
  "mergeon-git-query",
  "serde",
  "serde_json",
@@ -4498,6 +4499,7 @@ version = "0.20.1"
 dependencies = [
  "anyhow",
  "log",
+ "mergeon-agent",
  "mergeon-git-query",
  "mergeon-observe",
  "mergeon-remote-host",
@@ -4522,6 +4524,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "log",
+ "mergeon-agent",
  "mergeon-git-query",
  "mergeon-observe",
  "mergeon-remote-protocol",

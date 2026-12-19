@@ -539,7 +539,12 @@ impl CanvasView {
 
     pub fn apply_event(&mut self, event: ObserveEvent, cx: &mut Context<Self>) {
         match event {
-            ObserveEvent::Snapshot { snapshot } => self.apply_snapshot(snapshot, cx),
+            ObserveEvent::Snapshot { snapshot } => {
+                // Remoto: los agentes vienen del spool del host.
+                self.set_remote_agents(&snapshot.agents, cx);
+                self.apply_snapshot(snapshot, cx)
+            }
+            ObserveEvent::AgentsUpdated { agents, .. } => self.set_remote_agents(&agents, cx),
             ObserveEvent::WorkingTreeUpdated {
                 working_tree,
                 deltas,
@@ -3008,6 +3013,16 @@ impl CanvasView {
             self.agent_marks = marks;
             cx.notify();
         }
+    }
+
+    /// Los agentes que manda un host remoto. Allí no hay pestaña que mirar:
+    /// un turno terminado se muestra hasta que el agente cambie de estado.
+    fn set_remote_agents(&mut self, agents: &[mergeon_agent::AgentRecord], cx: &mut Context<Self>) {
+        let marks = agents
+            .iter()
+            .filter_map(|record| mergeon_agent::AgentMark::new(record, true))
+            .collect();
+        self.set_agent_marks(marks, cx);
     }
 
     /// La sesión más urgente del worktree: las que corren dentro de su
@@ -7871,6 +7886,7 @@ mod tests {
                 },
             ],
             timestamp_ms: 1000,
+            agents: Vec::new(),
         }
     }
 
@@ -8535,6 +8551,7 @@ mod tests {
                 },
             ],
             timestamp_ms: 2000,
+            agents: Vec::new(),
         }
     }
 

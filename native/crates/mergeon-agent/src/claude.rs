@@ -114,19 +114,17 @@ pub fn interpret(input: &Value) -> HookOutcome {
 /// `--agent-hook claude`. La ruta va entre comillas (macOS la tiene con
 /// espacios); en Windows los hooks corren en Git Bash, que entiende `/`.
 pub fn hook_command(exe: &Path) -> String {
-    let path = exe.to_string_lossy();
+    format!("{} {} claude", quote_hook_path(exe), crate::HOOK_FLAG)
+}
+
+/// Una ruta citada para la línea de comandos de un hook (Claude Code los
+/// corre con `sh`, también en Windows con Git Bash: ahí con `/`).
+pub(crate) fn quote_hook_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
     if cfg!(windows) {
-        format!(
-            "\"{}\" {} claude",
-            path.replace('\\', "/"),
-            crate::HOOK_FLAG
-        )
+        format!("\"{}\"", path.replace('\\', "/"))
     } else {
-        format!(
-            "'{}' {} claude",
-            path.replace('\'', r"'\''"),
-            crate::HOOK_FLAG
-        )
+        format!("'{}'", path.replace('\'', r"'\''"))
     }
 }
 

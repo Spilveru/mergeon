@@ -122,6 +122,8 @@ pub fn read_local_snapshot(repo_path: &Path, commit_limit: u32) -> anyhow::Resul
         working_tree,
         worktrees,
         timestamp_ms: now_timestamp_ms(),
+        // El host los agrega desde su spool.
+        agents: Vec::new(),
     })
 }
 

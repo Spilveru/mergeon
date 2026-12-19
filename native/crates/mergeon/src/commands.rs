@@ -77,6 +77,11 @@ pub enum Command {
     /// Lleva a la pestaña de terminal del agente que más reclama atención
     /// (en el repositorio que sea).
     GoToWaitingAgent,
+    /// Agrega los hooks de Mergeon al `settings.json` de Claude Code (con
+    /// confirmación y copia previa).
+    InstallClaudeHooks,
+    /// Los quita.
+    UninstallClaudeHooks,
 }
 
 /// Los comandos de la paleta que son una entrada de menú del sidebar.
@@ -374,6 +379,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         Lucide::BellRing,
         Command::GoToWaitingAgent,
     ),
+    spec(
+        "install-claude-code-hooks",
+        "Install Claude Code hooks…",
+        APPLICATION,
+        Lucide::Sparkles,
+        Command::InstallClaudeHooks,
+    ),
+    spec(
+        "uninstall-claude-code-hooks",
+        "Uninstall Claude Code hooks",
+        APPLICATION,
+        Lucide::Sparkles,
+        Command::UninstallClaudeHooks,
+    ),
     shortcut(
         "operation-log",
         "Operation log",
@@ -590,6 +609,8 @@ pub struct CommandContext {
     pub has_active_workspace: bool,
     /// Un agente de un terminal espera (te necesita, o terminó sin verse).
     pub has_waiting_agent: bool,
+    /// Los hooks de Mergeon están en el `settings.json` de Claude Code.
+    pub has_global_claude_hooks: bool,
 }
 
 impl CommandContext {
@@ -611,6 +632,7 @@ impl CommandContext {
             workspace_count: model.workspaces().len(),
             has_active_workspace: model.active_workspace_id().is_some(),
             has_waiting_agent: model.waiting_agent().is_some(),
+            has_global_claude_hooks: model.global_claude_hooks_installed(),
         }
     }
 }
@@ -680,6 +702,8 @@ impl CommandSpec {
             | Command::Scope(PaletteScope::Files) => needs_repository(),
             Command::PairRemoteMachine | Command::OpenRemoteWatchSettings => true,
             Command::GoToWaitingAgent => context.has_waiting_agent,
+            Command::InstallClaudeHooks => !context.has_global_claude_hooks,
+            Command::UninstallClaudeHooks => context.has_global_claude_hooks,
             Command::Shortcut(A::NextRepositoryTab | A::PreviousRepositoryTab) => {
                 context.repository_count > 0
             }
@@ -774,6 +798,8 @@ pub fn run(command: Command, model: &Entity<AppModel>, cx: &mut App) {
                 model.notify_info("No agent is waiting for you.", cx);
             }
         }
+        Command::InstallClaudeHooks => model.install_global_claude_hooks(cx).detach(),
+        Command::UninstallClaudeHooks => model.uninstall_global_claude_hooks(cx).detach(),
         Command::ShowInFolder => model.handle_open_explorer(cx).detach(),
         Command::ToggleTheme => model.toggle_theme(cx).detach(),
         Command::GoHome => model.show_home_tab(cx),
@@ -908,6 +934,7 @@ mod tests {
             workspace_count: 0,
             has_active_workspace: false,
             has_waiting_agent: false,
+            has_global_claude_hooks: false,
         };
         let idle = CommandContext {
             repository_idle: true,
@@ -922,6 +949,14 @@ mod tests {
             has_waiting_agent: true,
             ..none
         }));
+        assert!(find("install-claude-code-hooks").available(none));
+        assert!(!find("uninstall-claude-code-hooks").available(none));
+        let hooked = CommandContext {
+            has_global_claude_hooks: true,
+            ..none
+        };
+        assert!(!find("install-claude-code-hooks").available(hooked));
+        assert!(find("uninstall-claude-code-hooks").available(hooked));
         assert!(!find("fetch").available(none));
         assert!(!find("fetch").available(busy));
         assert!(find("fetch").available(idle));

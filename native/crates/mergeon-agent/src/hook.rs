@@ -7,7 +7,7 @@
 
 use std::ffi::OsString;
 use std::io::{IsTerminal as _, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -51,6 +51,12 @@ impl Input {
 /// Punto de entrada desde `main`: los argumentos que siguen a `--agent-hook`.
 /// Devuelve el código de salida (siempre 0).
 pub fn run(args: &[OsString]) -> i32 {
+    run_with_own_spool(args, None)
+}
+
+/// [`run`] para `mergeon-watch`: el registro va siempre a su spool (`own`)
+/// y además, dentro de un terminal de Mergeon, al de la app.
+pub fn run_with_own_spool(args: &[OsString], own: Option<&Path>) -> i32 {
     // Un pánico no debe escribir nada ni cambiar el código de salida.
     std::panic::set_hook(Box::new(|_| {}));
     let _ = std::panic::catch_unwind(|| {
@@ -63,9 +69,35 @@ pub fn run(args: &[OsString]) -> i32 {
         if stdin.is_terminal() {
             return;
         }
-        handle(agent, stdin.lock(), |name| std::env::var_os(name));
+        let mut bytes = Vec::new();
+        if stdin.lock().read_to_end(&mut bytes).is_err() {
+            return;
+        }
+        handle_with_own_spool(agent, &bytes, own, |name| std::env::var_os(name));
     });
     0
+}
+
+/// Lo que hace [`run_with_own_spool`] con la entrada ya leída y el entorno
+/// inyectado (tests). El registro del spool propio va sin pestaña: esa es
+/// un dato de la app.
+pub fn handle_with_own_spool(
+    agent: &str,
+    input: &[u8],
+    own: Option<&Path>,
+    env: impl Fn(&str) -> Option<OsString>,
+) {
+    if let Some(own) = own {
+        handle(agent, input, |name| match name {
+            ENV_SPOOL => Some(own.as_os_str().to_owned()),
+            ENV_TERMINAL => None,
+            _ => env(name),
+        });
+    }
+    let app_spool = env(ENV_SPOOL).filter(|dir| !dir.is_empty());
+    if own.is_none() || app_spool.as_deref() != own.map(Path::as_os_str) {
+        handle(agent, input, env);
+    }
 }
 
 /// Lo mismo que [`run`], con la entrada y el entorno inyectados (tests).
@@ -164,5 +196,33 @@ mod tests {
             env_for(dir.path()),
         );
         assert!(spool::read_all(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn own_spool_gets_every_session_and_the_app_spool_only_its_terminals() {
+        let own = tempfile::tempdir().unwrap();
+        let app = tempfile::tempdir().unwrap();
+        let payload =
+            json!({ "session_id": "s-9", "cwd": "/repo", "hook_event_name": "Stop" }).to_string();
+
+        // Fuera de un terminal de Mergeon: solo el spool de mergeon-watch.
+        handle_with_own_spool("claude", payload.as_bytes(), Some(own.path()), |_| None);
+        let record = spool::read(own.path(), "s-9").unwrap();
+        assert_eq!(record.state, AgentState::Finished);
+        assert_eq!(record.terminal, None);
+        assert!(spool::read_all(app.path()).is_empty());
+
+        // Dentro: los dos, y el de la app con su pestaña.
+        handle_with_own_spool(
+            "claude",
+            payload.as_bytes(),
+            Some(own.path()),
+            env_for(app.path()),
+        );
+        assert_eq!(spool::read(own.path(), "s-9").unwrap().terminal, None);
+        assert_eq!(
+            spool::read(app.path(), "s-9").unwrap().terminal.as_deref(),
+            Some("4242-3")
+        );
     }
 }

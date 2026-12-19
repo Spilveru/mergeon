@@ -318,3 +318,123 @@ async fn going_to_the_waiting_agent_selects_its_repository_and_tab(cx: &mut Test
         );
     });
 }
+
+#[gpui_kit::test]
+async fn global_claude_hooks_install_after_confirming_and_uninstall(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join(".claude").join("settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, r#"{"model":"opus"}"#).unwrap();
+    let launch = home.path().join("launch-settings.json");
+    app.model.update(cx, |model, cx| {
+        model.set_claude_user_settings(Some(settings.clone()));
+        model.start_agent_spool(home.path().join("spool"), Some(launch.clone()), cx);
+    });
+    assert!(
+        !app.model
+            .read_with(cx, |model, _| model.global_claude_hooks_installed())
+    );
+
+    // Cancelar no toca nada.
+    app.host.answer_confirm(false);
+    app.model
+        .update(cx, |model, cx| model.install_global_claude_hooks(cx))
+        .await;
+    assert_eq!(app.host.confirms().len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        r#"{"model":"opus"}"#
+    );
+
+    app.host.answer_confirm(true);
+    app.model
+        .update(cx, |model, cx| model.install_global_claude_hooks(cx))
+        .await;
+    cx.run_until_parked();
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert!(text.contains("--agent-hook"), "{text}");
+    assert!(
+        text.contains("MERGEON_AGENT_SPOOL"),
+        "solo dentro de Mergeon: {text}"
+    );
+    assert!(text.contains("opus"));
+    app.model.read_with(cx, |model, _| {
+        assert!(model.global_claude_hooks_installed());
+        // Con los globales, la pestaña «Claude Code» no repite los hooks.
+        assert_eq!(model.claude_settings_path(), None);
+    });
+
+    app.model
+        .update(cx, |model, cx| model.uninstall_global_claude_hooks(cx))
+        .await;
+    cx.run_until_parked();
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert!(!text.contains("--agent-hook"), "{text}");
+    app.model.read_with(cx, |model, _| {
+        assert!(!model.global_claude_hooks_installed());
+        assert_eq!(model.claude_settings_path(), Some(launch.as_path()));
+    });
+}
+
+#[gpui_kit::test]
+async fn remote_tabs_follow_the_host_agents_and_notify_without_focus(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    cx.update(|cx| cx.set_app_identity("io.github.spilveru.Mergeon", "Mergeon"));
+    app.model.update(cx, |model, cx| {
+        model.open_remote_repository(
+            "host-1",
+            mergeon_remote_protocol::RemoteRepoDescriptor {
+                id: "repo-1".into(),
+                name: "api".into(),
+                path: "/srv/api".into(),
+                current_branch: "main".into(),
+                is_dirty: false,
+                last_commit_message: None,
+                last_commit_date: None,
+                additions: 0,
+                deletions: 0,
+            },
+            cx,
+        );
+        model.set_window_focused(false, cx);
+    });
+    let tab_id = crate::OpenRemoteRepoTab::make_id("host-1", "repo-1");
+    let remote = |session: &str, state: AgentState, ts: u64| AgentRecord {
+        terminal: None,
+        ..record(session, state, "", "/srv/api", ts)
+    };
+
+    app.model.update(cx, |model, cx| {
+        model.update_remote_tab_agents(&tab_id, vec![remote("r", AgentState::Working, 1)], cx);
+    });
+    let mark = app
+        .model
+        .read_with(cx, |model, _| model.open_remote_tabs()[0].agent_mark());
+    assert_eq!(mark.map(|m| m.state), Some(AgentState::Working));
+    assert!(cx.shown_system_notifications().is_empty());
+
+    // Pedir permiso avisa una vez (repetir el mismo estado, no).
+    for _ in 0..2 {
+        app.model.update(cx, |model, cx| {
+            model.update_remote_tab_agents(
+                &tab_id,
+                vec![remote("r", AgentState::NeedsInput, 2)],
+                cx,
+            );
+        });
+    }
+    let shown = cx.shown_system_notifications();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(shown[0].title.as_ref(), "Claude Code needs your input");
+    assert_eq!(shown[0].body.as_ref(), "api (host-1): Permission: Bash");
+
+    // Un host v2 no manda agentes: la marca se va.
+    app.model.update(cx, |model, cx| {
+        model.update_remote_tab_agents(&tab_id, Vec::new(), cx);
+    });
+    let mark = app
+        .model
+        .read_with(cx, |model, _| model.open_remote_tabs()[0].agent_mark());
+    assert_eq!(mark, None);
+}

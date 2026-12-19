@@ -9,6 +9,7 @@ pub mod local;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use mergeon_agent::AgentRecord;
 use mergeon_git_query::{
     BranchesOverview, Commit, DiffOptions, DiffPayload, FileChange, LineStats, StructuredStatus,
     WorkingTreeStats,
@@ -149,6 +150,11 @@ pub struct ObserveSnapshot {
     #[serde(default)]
     pub worktrees: Vec<ObservedWorktree>,
     pub timestamp_ms: u64,
+    /// Agent sessions (Claude Code, Codex) running in the repository or its
+    /// worktrees, as the host's spool reports them (protocol v3). Never the
+    /// prompt: only state and a short reason. Older hosts omit it.
+    #[serde(default)]
+    pub agents: Vec<AgentRecord>,
 }
 
 /// Streaming read-only events emitted by local or remote observers.
@@ -175,6 +181,12 @@ pub enum ObserveEvent {
         timestamp_ms: u64,
     },
     Heartbeat {
+        timestamp_ms: u64,
+    },
+    /// The agent sessions of the repository changed (protocol v3; v2 clients
+    /// drop the frame).
+    AgentsUpdated {
+        agents: Vec<AgentRecord>,
         timestamp_ms: u64,
     },
 }
@@ -467,5 +479,44 @@ mod tests {
                 .iter()
                 .all(|d| d.kind == FileDeltaKind::RemovedFromDirty)
         );
+    }
+
+    /// Protocolo v3 frente a v2: un host v2 no manda `agents` (el cliente v3
+    /// lo lee vacío) y un cliente v2 no conoce `agentsUpdated` (su lector de
+    /// SSE descarta el sobre que no entiende y sigue con el stream).
+    #[test]
+    fn agent_status_keeps_v2_peers_working() {
+        let mut v2 = serde_json::to_value(ObserveSnapshot::default()).unwrap();
+        v2.as_object_mut().unwrap().remove("agents");
+        let decoded: ObserveSnapshot = serde_json::from_value(v2).unwrap();
+        assert!(decoded.agents.is_empty());
+
+        let record = AgentRecord {
+            agent: mergeon_agent::AgentKind::Claude,
+            session: "s1".into(),
+            state: mergeon_agent::AgentState::NeedsInput,
+            reason: Some("Permission: Bash".into()),
+            cwd: "/repo".into(),
+            terminal: None,
+            ts: 1,
+        };
+        let event = serde_json::to_value(ObserveEvent::AgentsUpdated {
+            agents: vec![record.clone()],
+            timestamp_ms: 2,
+        })
+        .unwrap();
+        assert_eq!(event["type"], "agentsUpdated");
+        assert_eq!(event["agents"][0]["state"], serde_json::json!(record.state));
+        assert!(event["agents"][0].get("terminal").is_none());
+
+        // Lo que ve un cliente v2: un tipo que no está entre sus variantes.
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "camelCase")]
+        #[allow(dead_code)]
+        enum V2Event {
+            Snapshot { snapshot: serde_json::Value },
+            Heartbeat { timestamp_ms: u64 },
+        }
+        assert!(serde_json::from_value::<V2Event>(event).is_err());
     }
 }

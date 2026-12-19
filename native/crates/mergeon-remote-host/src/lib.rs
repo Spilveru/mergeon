@@ -3,6 +3,7 @@
 //! By design, this crate NEVER depends on `mergeon-git-ops` and exposes strictly
 //! read-only observation endpoints authenticated via Tailscale + Ed25519 DPoP.
 
+pub mod agents;
 pub mod auth;
 pub mod discovery;
 pub mod server;

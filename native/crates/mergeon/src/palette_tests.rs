@@ -329,6 +329,8 @@ async fn every_registered_command_runs_its_action(cx: &mut TestAppContext) {
                     | Command::DeleteWorkspace
                     // Necesita un agente esperando (test en `mergeon-app`).
                     | Command::GoToWaitingAgent
+                    // Necesita los hooks instalados (test en `mergeon-app`).
+                    | Command::UninstallClaudeHooks
                     // Necesitan algo en la pila (su test: `undo_and_redo_commands_follow_the_history`).
                     | Command::Shortcut(ShortcutAction::Undo | ShortcutAction::Redo)
             )

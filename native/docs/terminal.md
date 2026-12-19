@@ -159,8 +159,8 @@ Pendiente tras la fase 1:
 
 Pendiente tras la fase 2:
 
-- Un `claude` tecleado a mano en una pestaña no informa (no lleva
-  `--settings`): llega con la instalación global de hooks de la fase 4.
+- ~~Un `claude` tecleado a mano en una pestaña no informa~~: con los hooks
+  globales de la fase 4, sí.
 - Windows: falta probar los hooks de verdad (Claude Code los corre con Git
   Bash; la ruta va con `/`) y detectar el primer plano, que también usa el
   aviso de agente desaparecido.
@@ -218,6 +218,65 @@ Pendiente tras la fase 3:
   (la paleta sí: «Go to waiting agent»).
 - Las tarjetas del Canvas no tienen menú contextual; el terminal en un worktree
   se abre desde el sidebar.
+
+## Estado de la fase 4 (remoto y hooks globales, 2026-12-19)
+
+- **Protocolo v3.** `ObserveSnapshot::agents` (con `#[serde(default)]`: un host
+  v2 se lee con la lista vacía) y `ObserveEvent::AgentsUpdated { agents,
+  timestamp_ms }`; `PROTOCOL_VERSION = 3`. Un cliente v2 ignora el campo y su
+  lector de SSE descarta el evento que no entiende sin cortar el stream (test
+  en `mergeon-observe`). Los registros viajan sin `terminal` (dato local) y,
+  como siempre, sin prompt.
+- **Host.** `HostConfig::agent_spool`: el `RepoWatcherHub` agrega las sesiones
+  al snapshot inicial, al de recuperación tras un lag y a `GET .../snapshot`, y
+  cada repositorio vigilado revisa el spool cada segundo (huella de archivos,
+  worktrees y minuto) y manda `AgentsUpdated` cuando cambia su lista. **Filtro
+  por exposición:** solo cuentan las sesiones cuyo `cwd` (canónico) está dentro
+  del repositorio o de uno de sus worktrees, y un repositorio solo se vigila si
+  el catálogo lo expone; nada de carpetas sueltas ni de repos fuera de las
+  raíces (tests en `mergeon-remote-host::agents` y en el end-to-end, que
+  además ve aparecer la sesión de un repo al pasar a `BrowseAll`). Sesiones sin
+  cambios en 12 h no se mandan.
+- **`mergeon-watch`.** `hooks install|uninstall|status [--state-dir]` escribe
+  los hooks en `~/.claude/settings.json` (o `$CLAUDE_CONFIG_DIR`) con copia
+  previa; el hook es `mergeon-watch --agent-hook claude [--state-dir …]` y
+  escribe en `<state-dir>/agents/spool` (por defecto
+  `~/.config/Mergeon/remote-watch/agents/spool`, junto al resto del estado del
+  daemon, no en `~/.local/state`). Dentro de un terminal de la app escribe
+  además en el spool de la app, así que una sola instalación sirve para las
+  dos. `serve --no-agent-status` no manda estado (también en la unidad de
+  systemd); el arranque dice si los hooks están instalados.
+- **Host embebido de la app:** usa el spool de la app (sesiones de sus
+  terminales).
+- **Cliente.** La pestaña remota de la barra de título lleva el robot del
+  agente más urgente (misma regla `AgentMark`; en remoto no hay «visto»: un fin
+  se muestra hasta que la sesión cambia) y las tarjetas de worktree del Live
+  Canvas remoto también. Con la ventana sin foco, una sesión remota que pasa a
+  pedir atención manda una notificación del sistema («api (vps): Permission:
+  Bash»).
+- **Hooks globales en la app.** Paleta: «Install Claude Code hooks…» (con
+  confirmación que explica la copia previa) y «Uninstall Claude Code hooks».
+  El comando es `[ -z "$MERGEON_AGENT_SPOOL" ] || '<app>' --agent-hook claude`:
+  fuera de un terminal de Mergeon no lanza nada. Entradas reconocidas por
+  `--agent-hook`: instalar dos veces no duplica, desinstalar solo quita lo
+  nuestro y un `settings.json` que no se entiende no se toca. Con los hooks
+  globales, las pestañas «Claude Code» nuevas ya no pasan `--settings`.
+- **Verificado:** `mergeon-watch hooks install/status/uninstall` con un HOME
+  temporal (idempotente, copia previa, el hook propio del usuario intacto, un
+  `PermissionRequest` por stdin queda en el spool); tests de host (filtro,
+  snapshot), end-to-end (snapshot y `AgentsUpdated` solo del repo expuesto),
+  compatibilidad v2, CLI, `AppModel` (instalar tras confirmar y desinstalar;
+  pestaña remota y su notificación).
+
+Pendiente tras la fase 4:
+
+- Codex en el host no informa: su estado sale del OSC 9 que lee el panel de la
+  app, y un daemon no tiene terminal.
+- La app y `mergeon-watch` comparten la marca `--agent-hook`: instalar desde
+  una reemplaza la instalación de la otra (la de `mergeon-watch` ya informa
+  a la app; la de la app no informa al daemon).
+- Sin prueba de interfaz de la pestaña remota con un host real (requiere
+  Tailscale); el flujo host → cliente está cubierto por el end-to-end.
 
 ## Arquitectura
 
@@ -309,10 +368,12 @@ resuelve cada `cwd` a su repositorio y publica el estado a las vistas.
 
 ## Remote Watch (protocolo v3)
 
-- `mergeon-watch hooks install [--claude] [--codex]` instala los hooks en el
-  host con el spool en `~/.local/state/mergeon-watch/agents/`.
-- El daemon vigila el spool, filtra por `ExposureMode` (solo repos ya expuestos)
-  y emite `ObserveEvent::AgentsUpdated { agents }`, también en el snapshot.
+- `mergeon-watch hooks install [--state-dir <dir>]` instala los hooks de
+  Claude Code en el host con el spool en `<state-dir>/agents/spool` (ver el
+  estado de la fase 4).
+- El daemon vigila el spool, filtra por exposición (solo repos ya expuestos y
+  sus worktrees) y emite `ObserveEvent::AgentsUpdated { agents }`, también en
+  el snapshot.
 - `PROTOCOL_VERSION = 3`; un cliente v2 lo ignora.
 - `reason` truncado a ~120 caracteres, nunca el prompt; `--no-agent-status`
   lo desactiva en el daemon.

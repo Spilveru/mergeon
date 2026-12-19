@@ -14,10 +14,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::{Context, SharedString, SystemNotification, Task};
-use mergeon_agent::{AgentKind, AgentMark, AgentRecord, AgentState, is_own_terminal, spool};
+use mergeon_agent::{
+    AgentKind, AgentMark, AgentRecord, AgentState, install, is_own_terminal, spool,
+};
+use mergeon_model::dialogs::ConfirmOptions;
 
 use crate::repository_sync::SyncRequest;
 use crate::shell::StatusSyncReason;
+use crate::tasks::flow;
 use crate::{AppEvent, AppModel};
 
 /// Cada cuánto se mira el spool.
@@ -29,6 +33,10 @@ const STALE_RECORD: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub struct AgentStore {
     spool: Option<PathBuf>,
     claude_settings: Option<PathBuf>,
+    /// El `settings.json` del usuario de Claude Code (hooks globales).
+    claude_user_settings: Option<PathBuf>,
+    /// Tiene hooks de Mergeon (de la app o de `mergeon-watch`).
+    global_hooks: bool,
     from_spool: Vec<AgentRecord>,
     /// Estados deducidos en la app (Codex), por sesión.
     local: HashMap<String, AgentRecord>,
@@ -126,9 +134,116 @@ impl AppModel {
         self.agents.spool.as_deref()
     }
 
-    /// El archivo de `claude --settings` con los hooks de Mergeon.
+    /// El archivo de `claude --settings` con los hooks de Mergeon que usa
+    /// una pestaña «Claude Code». Con los hooks globales instalados no hace
+    /// falta (y cada hook correría dos veces).
     pub fn claude_settings_path(&self) -> Option<&Path> {
+        if self.agents.global_hooks {
+            return None;
+        }
         self.agents.claude_settings.as_deref()
+    }
+
+    /// Dónde están los hooks globales de Claude Code (lo pone la cáscara al
+    /// arrancar; sin él, instalarlos avisa que no se encontró el archivo).
+    pub fn set_claude_user_settings(&mut self, path: Option<PathBuf>) {
+        self.agents.global_hooks = path.as_deref().is_some_and(install::claude_hooks_installed);
+        self.agents.claude_user_settings = path;
+    }
+
+    /// Los hooks de Mergeon están en el `settings.json` del usuario.
+    pub fn global_claude_hooks_installed(&self) -> bool {
+        self.agents.global_hooks
+    }
+
+    /// «Install Claude Code hooks…»: tras confirmar, agrega los hooks de
+    /// Mergeon al `settings.json` del usuario (con copia previa). Solo
+    /// informan dentro de un terminal de Mergeon.
+    pub fn install_global_claude_hooks(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let Some(path) = self.agents.claude_user_settings.clone() else {
+            self.notify_info("Could not find the Claude Code settings file.", cx);
+            return Task::ready(());
+        };
+        let confirm = self.confirm(
+            ConfirmOptions {
+                title: Some("Install Claude Code hooks?".to_string()),
+                description: Some(format!(
+                    "Mergeon adds its hooks to {} and saves a backup of the file next to it. \
+                     The hooks only report from Mergeon terminals (outside them they do nothing), \
+                     so a claude you start by hand also shows its status. \
+                     Uninstall them from the command palette at any time.",
+                    path.display()
+                )),
+                confirm_text: Some("Install".to_string()),
+                cancel_text: Some("Cancel".to_string()),
+                ..Default::default()
+            },
+            cx,
+        );
+        flow(cx, async move |this, cx| {
+            if !confirm.await {
+                return;
+            }
+            let target = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let exe = std::env::current_exe()?;
+                    install::install_claude_hooks(&target, &install::guarded_hook_command(&exe))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.global_hooks_changed(&path, "Installed", result, cx)
+            });
+        })
+    }
+
+    /// «Uninstall Claude Code hooks»: quita los hooks de Mergeon del
+    /// `settings.json` del usuario (con copia previa).
+    pub fn uninstall_global_claude_hooks(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let Some(path) = self.agents.claude_user_settings.clone() else {
+            self.notify_info("Could not find the Claude Code settings file.", cx);
+            return Task::ready(());
+        };
+        flow(cx, async move |this, cx| {
+            let target = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { install::uninstall_claude_hooks(&target) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.global_hooks_changed(&path, "Removed", result, cx)
+            });
+        })
+    }
+
+    fn global_hooks_changed(
+        &mut self,
+        path: &Path,
+        verb: &str,
+        result: std::io::Result<install::InstallOutcome>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(outcome) => {
+                self.agents.global_hooks = install::claude_hooks_installed(path);
+                let mut message = if outcome.changed {
+                    format!("{verb} the Claude Code hooks in {}.", path.display())
+                } else if self.agents.global_hooks {
+                    "The Claude Code hooks were already installed.".to_string()
+                } else {
+                    "The Claude Code hooks were not installed.".to_string()
+                };
+                if let Some(backup) = outcome.backup {
+                    message.push_str(&format!(" Backup: {}", backup.display()));
+                }
+                self.notify_info(&message, cx);
+                cx.notify();
+            }
+            Err(error) => {
+                self.notify_error(&format!("Could not update {}: {error}", path.display()), cx);
+            }
+        }
     }
 
     fn poll_agent_spool(&mut self, cx: &mut Context<Self>) {
