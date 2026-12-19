@@ -1,0 +1,16 @@
+[package]
+name = "mergeon-view-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures = "0.3"
+gpui-kit.workspace = true
+log.workspace = true
+mergeon-terminal.workspace = true
+
+[dev-dependencies]
+mergeon-ui.workspace = true
+gpui-kit = { workspace = true, features = ["test-support"] }

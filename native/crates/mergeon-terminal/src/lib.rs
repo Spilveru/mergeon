@@ -1,0 +1,672 @@
+//! Terminal de Mergeon sin GPUI: un proceso en una PTY, su emulación VT
+//! (`alacritty_terminal`) y lo que la vista necesita para pintarla.
+//!
+//! - [`Terminal::spawn`] lanza el shell (o un programa) en una PTY y un hilo de
+//!   E/S propio ([`pty_loop`]) que, además de alimentar a alacritty, deja ver
+//!   las OSC de notificación y de prompt que alacritty ignora ([`osc`]).
+//! - Los eventos llegan por un callback que corre **en el hilo de la PTY, con
+//!   el terminal bloqueado**: no debe llamar a métodos de [`Terminal`]; solo
+//!   reenviar (p. ej. a un canal hacia el hilo de UI).
+//! - [`Terminal::snapshot`] copia la pantalla visible en filas de tramos con el
+//!   mismo estilo, que es lo que pinta la vista.
+//!
+//! Plan completo en `native/docs/terminal.md`.
+
+pub mod keys;
+pub mod osc;
+mod pty_loop;
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::{Config, Osc52, Term};
+use alacritty_terminal::tty;
+use anyhow::Context as _;
+
+pub use alacritty_terminal::term::TermMode;
+pub use alacritty_terminal::term::cell::Flags;
+pub use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
+pub use osc::{OscSignal, PromptMark};
+
+use crate::pty_loop::{LoopSender, Msg, PtyLoop};
+
+/// Tamaño de la rejilla y de la celda (en píxeles, para `TIOCGWINSZ`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSize {
+    pub columns: u16,
+    pub lines: u16,
+    pub cell_width: u16,
+    pub cell_height: u16,
+}
+
+impl TerminalSize {
+    fn window_size(self) -> WindowSize {
+        WindowSize {
+            num_lines: self.lines.max(1),
+            num_cols: self.columns.max(2),
+            cell_width: self.cell_width.max(1),
+            cell_height: self.cell_height.max(1),
+        }
+    }
+}
+
+impl Default for TerminalSize {
+    fn default() -> Self {
+        Self {
+            columns: 80,
+            lines: 24,
+            cell_width: 8,
+            cell_height: 16,
+        }
+    }
+}
+
+struct GridSize {
+    columns: usize,
+    lines: usize,
+}
+
+impl Dimensions for GridSize {
+    fn total_lines(&self) -> usize {
+        self.lines
+    }
+    fn screen_lines(&self) -> usize {
+        self.lines
+    }
+    fn columns(&self) -> usize {
+        self.columns
+    }
+}
+
+impl From<TerminalSize> for GridSize {
+    fn from(size: TerminalSize) -> Self {
+        let window = size.window_size();
+        Self {
+            columns: window.num_cols as usize,
+            lines: window.num_lines as usize,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TerminalOptions {
+    /// Programa a lanzar; `None` = el shell del usuario (login en macOS).
+    pub program: Option<String>,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    /// Variables extra (se suman a `TERM`, `COLORTERM` y `TERM_PROGRAM`).
+    pub env: HashMap<String, String>,
+    /// Variables del proceso de Mergeon que el hijo no debe heredar.
+    pub env_remove: Vec<String>,
+    pub size: TerminalSize,
+    /// Líneas de historial.
+    pub scrollback: usize,
+}
+
+impl TerminalOptions {
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            program: None,
+            args: Vec::new(),
+            cwd: cwd.into(),
+            env: HashMap::new(),
+            env_remove: Vec::new(),
+            size: TerminalSize::default(),
+            scrollback: 10_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalEvent {
+    /// Hay contenido nuevo que pintar.
+    Wakeup,
+    /// Título (OSC 0/2), ya limpio de caracteres de control.
+    Title(String),
+    ResetTitle,
+    Bell,
+    /// OSC 9 / 777.
+    Notification {
+        title: Option<String>,
+        body: String,
+    },
+    /// OSC 133.
+    PromptMark(PromptMark),
+    /// El proceso pidió copiar texto (OSC 52). La vista decide si lo acepta.
+    ClipboardStore(String),
+    /// El proceso terminó (código de salida si lo hay).
+    ChildExit(Option<i32>),
+}
+
+type EventSink = dyn Fn(TerminalEvent) + Send + Sync;
+
+/// Colores por defecto que se responden a OSC 10/11 (consultas de fondo y
+/// primer plano: las usan vim, Claude Code y otros para elegir tema).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultColors {
+    pub foreground: Rgb,
+    pub background: Rgb,
+}
+
+impl Default for DefaultColors {
+    fn default() -> Self {
+        Self {
+            foreground: Rgb {
+                r: 0xe6,
+                g: 0xe6,
+                b: 0xe6,
+            },
+            background: Rgb {
+                r: 0x1e,
+                g: 0x1e,
+                b: 0x1e,
+            },
+        }
+    }
+}
+
+struct Shared {
+    sender: OnceLock<LoopSender>,
+    size: Mutex<WindowSize>,
+    colors: Mutex<DefaultColors>,
+    on_event: Box<EventSink>,
+}
+
+impl Shared {
+    fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        let bytes = bytes.into();
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(sender) = self.sender.get() {
+            let _ = sender.send(Msg::Input(bytes));
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Listener(Arc<Shared>);
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        let shared = &self.0;
+        let emit = |event| (shared.on_event)(event);
+        match event {
+            Event::Wakeup => emit(TerminalEvent::Wakeup),
+            Event::Title(title) => emit(TerminalEvent::Title(osc::clean_text(&title))),
+            Event::ResetTitle => emit(TerminalEvent::ResetTitle),
+            Event::Bell => emit(TerminalEvent::Bell),
+            Event::ClipboardStore(_, text) => emit(TerminalEvent::ClipboardStore(text)),
+            // Un proceso nunca lee el portapapeles (Osc52::OnlyCopy lo impide
+            // también en alacritty; esto es la segunda barrera).
+            Event::ClipboardLoad(..) => {}
+            Event::ColorRequest(index, format) => {
+                let colors = *shared.colors.lock().unwrap();
+                // 256 = primer plano, 257 = fondo (NamedColor::Foreground/Background).
+                let rgb = match index {
+                    256 => Some(colors.foreground),
+                    257 => Some(colors.background),
+                    _ => None,
+                };
+                if let Some(rgb) = rgb {
+                    shared.write(format(rgb).into_bytes());
+                }
+            }
+            Event::PtyWrite(text) => shared.write(text.into_bytes()),
+            Event::TextAreaSizeRequest(format) => {
+                let size = *shared.size.lock().unwrap();
+                shared.write(format(size).into_bytes());
+            }
+            Event::ChildExit(status) => emit(TerminalEvent::ChildExit(status.code())),
+            Event::MouseCursorDirty | Event::CursorBlinkingChange | Event::Exit => {}
+        }
+    }
+}
+
+/// Un tramo de celdas contiguas con el mismo estilo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    /// Columna de la primera celda.
+    pub column: usize,
+    /// Celdas que ocupa (un carácter ancho ocupa dos).
+    pub cells: usize,
+    pub text: String,
+    /// Ya con `INVERSE` aplicado.
+    pub fg: Color,
+    pub bg: Color,
+    pub flags: Flags,
+    pub selected: bool,
+    /// Un solo carácter ancho (CJK, emoji): ocupa dos celdas.
+    pub wide: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorState {
+    pub line: usize,
+    pub column: usize,
+    pub shape: CursorShape,
+}
+
+/// Pantalla visible copiada del terminal.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub columns: usize,
+    pub lines: usize,
+    pub rows: Vec<Vec<Run>>,
+    /// `None` si está oculto o fuera de la vista (historial desplazado).
+    pub cursor: Option<CursorState>,
+    pub display_offset: usize,
+    pub mode: TermMode,
+}
+
+pub struct Terminal {
+    term: Arc<FairMutex<Term<Listener>>>,
+    shared: Arc<Shared>,
+    io_thread: Option<JoinHandle<()>>,
+    pid: Option<u32>,
+}
+
+impl Terminal {
+    /// Lanza el proceso. `on_event` corre en el hilo de la PTY con el terminal
+    /// bloqueado: solo debe reenviar el evento.
+    pub fn spawn(
+        options: TerminalOptions,
+        on_event: impl Fn(TerminalEvent) + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
+        let window_size = options.size.window_size();
+        let shared = Arc::new(Shared {
+            sender: OnceLock::new(),
+            size: Mutex::new(window_size),
+            colors: Mutex::new(DefaultColors::default()),
+            on_event: Box::new(on_event),
+        });
+
+        let config = Config {
+            scrolling_history: options.scrollback,
+            osc52: Osc52::OnlyCopy,
+            ..Config::default()
+        };
+        let term = Term::new(
+            config,
+            &GridSize::from(options.size),
+            Listener(shared.clone()),
+        );
+        let term = Arc::new(FairMutex::new(term));
+
+        let mut env = options.env;
+        env.entry("TERM".into())
+            .or_insert_with(|| "xterm-256color".into());
+        env.entry("COLORTERM".into())
+            .or_insert_with(|| "truecolor".into());
+        env.entry("TERM_PROGRAM".into())
+            .or_insert_with(|| "Mergeon".into());
+        // alacritty solo puede *añadir* variables; para quitar, se dejan vacías.
+        for name in &options.env_remove {
+            env.entry(name.clone()).or_default();
+        }
+
+        let pty_options = tty::Options {
+            shell: options
+                .program
+                .map(|program| tty::Shell::new(program, options.args)),
+            working_directory: Some(options.cwd),
+            drain_on_exit: true,
+            env,
+            #[cfg(target_os = "windows")]
+            escape_args: true,
+        };
+        let pty = tty::new(&pty_options, window_size, 0).context("no se pudo abrir la PTY")?;
+        #[cfg(unix)]
+        let pid = Some(pty.child().id());
+        #[cfg(not(unix))]
+        let pid = None;
+
+        let mut scanner = osc::OscScanner::new();
+        let tap_shared = shared.clone();
+        let tap = move |bytes: &[u8]| {
+            scanner.scan(bytes, |signal| {
+                (tap_shared.on_event)(match signal {
+                    OscSignal::Notification { title, body } => {
+                        TerminalEvent::Notification { title, body }
+                    }
+                    OscSignal::PromptMark(mark) => TerminalEvent::PromptMark(mark),
+                })
+            })
+        };
+
+        let io = PtyLoop::new(term.clone(), Listener(shared.clone()), pty, tap)
+            .context("no se pudo crear el bucle de la PTY")?;
+        let _ = shared.sender.set(io.sender());
+        let io_thread = io.spawn().context("no se pudo lanzar el hilo de la PTY")?;
+
+        Ok(Self {
+            term,
+            shared,
+            io_thread: Some(io_thread),
+            pid,
+        })
+    }
+
+    /// PID del proceso hijo (solo Unix).
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// Escribe bytes en la PTY (teclado).
+    pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        self.shared.write(bytes);
+    }
+
+    /// Pega texto respetando el bracketed paste si el programa lo pidió.
+    pub fn paste(&self, text: &str) {
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        if bracketed {
+            // Un `ESC [201~` dentro del texto cerraría el pegado antes de tiempo.
+            let clean = text.replace("\x1b[201~", "");
+            self.write(format!("\x1b[200~{clean}\x1b[201~").into_bytes());
+        } else {
+            self.write(text.replace("\r\n", "\r").replace('\n', "\r").into_bytes());
+        }
+    }
+
+    pub fn resize(&self, size: TerminalSize) {
+        let window_size = size.window_size();
+        {
+            let mut current = self.shared.size.lock().unwrap();
+            if current.num_cols == window_size.num_cols
+                && current.num_lines == window_size.num_lines
+                && current.cell_width == window_size.cell_width
+                && current.cell_height == window_size.cell_height
+            {
+                return;
+            }
+            *current = window_size;
+        }
+        self.term.lock().resize(GridSize::from(size));
+        if let Some(sender) = self.shared.sender.get() {
+            let _ = sender.send(Msg::Resize(window_size));
+        }
+    }
+
+    pub fn size(&self) -> TerminalSize {
+        let size = *self.shared.size.lock().unwrap();
+        TerminalSize {
+            columns: size.num_cols,
+            lines: size.num_lines,
+            cell_width: size.cell_width,
+            cell_height: size.cell_height,
+        }
+    }
+
+    /// Colores que se responden a OSC 10/11; la vista los fija desde su tema.
+    pub fn set_default_colors(&self, colors: DefaultColors) {
+        *self.shared.colors.lock().unwrap() = colors;
+    }
+
+    /// Desplaza el historial: positivo hacia arriba (más antiguo).
+    pub fn scroll(&self, lines: i32) {
+        self.term.lock().scroll_display(Scroll::Delta(lines));
+    }
+
+    pub fn scroll_to_bottom(&self) {
+        self.term.lock().scroll_display(Scroll::Bottom);
+    }
+
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
+    }
+
+    /// Texto de una fila visible (para tests y búsquedas simples).
+    pub fn line_text(&self, line: usize) -> String {
+        let snapshot = self.snapshot();
+        snapshot
+            .rows
+            .get(line)
+            .map(|runs| runs.iter().map(|run| run.text.as_str()).collect::<String>())
+            .unwrap_or_default()
+            .trim_end()
+            .to_string()
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let term = self.term.lock();
+        let content = term.renderable_content();
+        let columns = term.columns();
+        let lines = term.screen_lines();
+        let display_offset = content.display_offset;
+        let mode = content.mode;
+        let selection = content.selection;
+
+        let mut rows: Vec<Vec<Run>> = vec![Vec::new(); lines];
+        for indexed in content.display_iter {
+            let row = indexed.point.line.0 + display_offset as i32;
+            if row < 0 || row as usize >= lines {
+                continue;
+            }
+            let cell = indexed.cell;
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let (fg, bg) = if cell.flags.contains(Flags::INVERSE) {
+                (cell.bg, cell.fg)
+            } else {
+                (cell.fg, cell.bg)
+            };
+            let flags = cell.flags - Flags::INVERSE - Flags::WRAPLINE;
+            let selected = selection.is_some_and(|range| range.contains(indexed.point));
+            let wide = cell.flags.contains(Flags::WIDE_CHAR);
+            let cells = if wide { 2 } else { 1 };
+            let column = indexed.point.column.0;
+
+            let runs = &mut rows[row as usize];
+            // Un carácter ancho va en su propio tramo: la vista le da dos celdas.
+            let extend = !wide
+                && runs.last().is_some_and(|run| {
+                    !run.wide
+                        && run.fg == fg
+                        && run.bg == bg
+                        && run.flags == flags
+                        && run.selected == selected
+                        && run.column + run.cells == column
+                });
+            if !extend {
+                runs.push(Run {
+                    column,
+                    cells: 0,
+                    text: String::new(),
+                    fg,
+                    bg,
+                    flags,
+                    selected,
+                    wide,
+                });
+            }
+            let run = runs.last_mut().expect("tramo recién creado");
+            run.text.push(if flags.contains(Flags::HIDDEN) {
+                ' '
+            } else {
+                cell.c
+            });
+            if let Some(extra) = cell.zerowidth() {
+                run.text.extend(extra);
+            }
+            run.cells += cells;
+        }
+
+        let cursor_point = content.cursor.point;
+        let cursor_row = cursor_point.line.0 + display_offset as i32;
+        let cursor = (content.cursor.shape != CursorShape::Hidden
+            && cursor_row >= 0
+            && (cursor_row as usize) < lines)
+            .then_some(CursorState {
+                line: cursor_row as usize,
+                column: cursor_point.column.0,
+                shape: content.cursor.shape,
+            });
+
+        Snapshot {
+            columns,
+            lines,
+            rows,
+            cursor,
+            display_offset,
+            mode,
+        }
+    }
+
+    /// Texto seleccionado, si hay selección.
+    pub fn selection_text(&self) -> Option<String> {
+        self.term.lock().selection_to_string()
+    }
+
+    /// Celda visible → punto del grid (teniendo en cuenta el historial).
+    pub fn grid_point(&self, line: usize, column: usize) -> Point {
+        let term = self.term.lock();
+        let offset = term.grid().display_offset() as i32;
+        Point::new(Line(line as i32 - offset), Column(column))
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        if let Some(sender) = self.shared.sender.get() {
+            let _ = sender.send(Msg::Shutdown);
+        }
+        // Soltar el hilo cierra la PTY: en Unix alacritty manda SIGHUP al hijo.
+        if let Some(handle) = self.io_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn spawn_sh(script: &str) -> (Terminal, mpsc::Receiver<TerminalEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let mut options = TerminalOptions::new(std::env::temp_dir());
+        options.program = Some("/bin/sh".into());
+        options.args = vec!["-c".into(), script.into()];
+        options.size = TerminalSize {
+            columns: 40,
+            lines: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let terminal = Terminal::spawn(options, move |event| {
+            let _ = tx.lock().unwrap().send(event);
+        })
+        .expect("spawn");
+        (terminal, rx)
+    }
+
+    fn wait_for(
+        rx: &mpsc::Receiver<TerminalEvent>,
+        mut pred: impl FnMut(&TerminalEvent) -> bool,
+    ) -> Vec<TerminalEvent> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while Instant::now() < deadline {
+            if let Ok(event) = rx.recv_timeout(Duration::from_millis(100)) {
+                let done = pred(&event);
+                seen.push(event);
+                if done {
+                    return seen;
+                }
+            }
+        }
+        panic!("evento no llegó; vistos: {seen:?}");
+    }
+
+    #[test]
+    fn runs_a_program_and_reports_its_exit() {
+        let (terminal, rx) = spawn_sh("printf 'hola mergeon'; exit 3");
+        wait_for(&rx, |event| matches!(event, TerminalEvent::ChildExit(_)));
+        assert_eq!(terminal.line_text(0), "hola mergeon");
+    }
+
+    #[test]
+    fn exit_code_is_reported() {
+        let (_terminal, rx) = spawn_sh("exit 3");
+        let events = wait_for(&rx, |event| matches!(event, TerminalEvent::ChildExit(_)));
+        assert_eq!(events.last(), Some(&TerminalEvent::ChildExit(Some(3))));
+    }
+
+    #[test]
+    fn surfaces_osc_notifications_and_titles() {
+        let (_terminal, rx) = spawn_sh(
+            "printf '\\033]0;mi\\033[31mtitulo\\007'; printf '\\033]9;Codex: turno terminado\\007'; sleep 0.2",
+        );
+        let events = wait_for(&rx, |event| {
+            matches!(event, TerminalEvent::Notification { .. })
+        });
+        assert!(events.contains(&TerminalEvent::Notification {
+            title: None,
+            body: "Codex: turno terminado".into()
+        }));
+    }
+
+    #[test]
+    fn keyboard_input_reaches_the_process() {
+        let (terminal, rx) = spawn_sh("read line; printf \"<%s>\" \"$line\"; sleep 0.2");
+        terminal.write(b"abc\r".as_slice());
+        wait_for(&rx, |event| matches!(event, TerminalEvent::ChildExit(_)));
+        let screen: String = (0..10).map(|line| terminal.line_text(line)).collect();
+        assert!(screen.contains("<abc>"), "pantalla: {screen:?}");
+    }
+
+    #[test]
+    fn resize_is_seen_by_the_process() {
+        let (terminal, rx) = spawn_sh("sleep 0.3; stty size");
+        terminal.resize(TerminalSize {
+            columns: 60,
+            lines: 12,
+            cell_width: 8,
+            cell_height: 16,
+        });
+        wait_for(&rx, |event| matches!(event, TerminalEvent::ChildExit(_)));
+        let screen: String = (0..12).map(|line| terminal.line_text(line)).collect();
+        assert!(screen.contains("12 60"), "pantalla: {screen:?}");
+    }
+
+    #[test]
+    fn snapshot_groups_styled_runs() {
+        let (terminal, rx) = spawn_sh("printf 'a\\033[1;31mbc\\033[0md'");
+        wait_for(&rx, |event| matches!(event, TerminalEvent::ChildExit(_)));
+        let snapshot = terminal.snapshot();
+        let row = &snapshot.rows[0];
+        assert_eq!(row[0].text, "a");
+        assert_eq!(row[1].text, "bc");
+        assert!(row[1].flags.contains(Flags::BOLD));
+        assert_eq!(row[1].fg, Color::Named(NamedColor::Red));
+        assert!(row[2].text.starts_with('d'));
+        assert_eq!(row[2].column, 3);
+    }
+
+    #[test]
+    fn wide_characters_get_their_own_two_cell_run() {
+        let (terminal, rx) = spawn_sh("printf 'a漢b'");
+        wait_for(&rx, |event| matches!(event, TerminalEvent::ChildExit(_)));
+        let row = &terminal.snapshot().rows[0];
+        assert_eq!((row[0].text.as_str(), row[0].cells), ("a", 1));
+        assert_eq!(
+            (row[1].text.as_str(), row[1].cells, row[1].wide),
+            ("漢", 2, true)
+        );
+        assert_eq!(row[2].column, 3);
+    }
+}

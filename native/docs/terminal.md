@@ -1,0 +1,179 @@
+# Terminal integrado con estado del agente
+
+Plan y decisiones del terminal de Mergeon: un panel inferior por repositorio
+con shells y agentes (Claude Code, Codex), y un indicador por sesión que dice si
+el agente **trabaja**, **te necesita** o **terminó**, visible también en la
+pestaña del repo, en los worktrees del Live Canvas y por Remote Watch.
+
+## Decisiones vigentes (2026-12-19)
+
+| Tema | Decisión |
+|---|---|
+| Ubicación | **Panel inferior** por repositorio, con su tira de pestañas; `Ctrl+`` lo muestra u oculta. No es una cuarta pestaña fija. |
+| Plataformas | **Linux, macOS y Windows desde la fase 1.** El canal de estado no usa scripts de shell (helper en Rust), así que funciona igual en los tres. |
+| Hooks de Claude Code | Por defecto, **`claude --settings <archivo>`** por sesión, sin tocar la configuración del usuario. Opcional, con botón explícito: **instalar hooks globales** en `~/.claude/settings.json` (respaldo previo, entradas marcadas, idempotente, con desinstalación). Los hooks globales no hacen nada fuera de Mergeon. |
+| Emulación VT | `alacritty_terminal` 0.26 (crates.io, Apache-2.0): PTY en Unix y ConPTY en Windows. |
+| Render | `Element` propio de GPUI. Se pueden portar `terminal_element.rs` y `mappings/keys.rs` de Zed (GPL-3.0-or-later, compatible) con cabecera de atribución y entrada en `THIRD-PARTY-NOTICES.md`. Los crates de Zed no se usan tal cual: dependen de `workspace`/`project` y de gpui por git. |
+| Lectura de la PTY | Hilo lector propio (no el `EventLoop` de alacritty): permite interceptar OSC 9/777/133 antes de alacritty y pintar a lo sumo una vez por frame. |
+| Remote Watch | Sigue siendo **solo lectura**: por la red viaja el *estado* del agente, nunca input ni salida de un terminal. |
+
+Fuera de alcance: sesiones que sobrevivan al cierre (no es tmux), leer
+transcripts del agente, exponer una PTY por la red.
+
+## Estado de la fase 0 (spike, 2026-12-19)
+
+Hecho en la rama `feat/terminal-panel`:
+
+- **`mergeon-terminal`** (sin GPUI): `Terminal::spawn` (PTY + `Term`), escritura,
+  pegado con bracketed paste, resize, scroll, `snapshot()` en tramos por estilo
+  (caracteres anchos en su propio tramo de dos celdas), `keys::key_to_bytes`
+  (xterm, DECCKM, modificadores) y `osc::OscScanner` (OSC 9/777/133). 20 tests,
+  incluidos PTY real: salida, código de salida, teclado, resize visto por
+  `stty size`, OSC 9 y estilos.
+- **Hilo lector:** `pty_loop.rs` es el `EventLoop` de alacritty 0.26 adaptado
+  (Apache-2.0, atribución en la cabecera y en `THIRD-PARTY-NOTICES.md`) con un
+  `tap` que ve los bytes antes del parser. Decisión cerrada: así se mantiene el
+  manejo de PTY/ConPTY de alacritty en los tres sistemas y se interceptan las
+  OSC que alacritty ignora.
+- **`mergeon-view-terminal`**: `TerminalView` + `TerminalElement` (fondos, texto
+  con ancho forzado por celda, cursor bloque/barra/subrayado/hueco, negrita,
+  cursiva, subrayados, tachado, DIM) y paleta ANSI clara/oscura. Galería
+  `examples/terminal_gallery.rs`.
+- **Verificado en Linux (Xvfb + xdotool):** colores ANSI/256/truecolor, `git log
+  --graph --color`, `vi`, `top`, la interfaz de `claude`, texto escrito por
+  teclado, CJK a dos celdas, temas claro y oscuro.
+- **Windows y macOS:** `mergeon-terminal` compila para `x86_64-pc-windows-msvc`
+  y `aarch64-apple-darwin` (`cargo check`). La vista GPUI solo se puede
+  comprobar en el CI de cada sistema (shaders nativos).
+
+Conocido para la fase 1:
+
+- `env_remove` deja las variables **vacías** en vez de quitarlas (alacritty solo
+  añade variables). Para quitarlas de verdad hay que lanzar con un `env -u` en
+  Unix o construir el bloque de entorno en Windows.
+- Faltan selección con ratón, IME, links, mouse reporting, búsqueda, OSC 52 con
+  política, y el contexto de teclas frente a los atajos de la app.
+- Las galerías necesitan ~9 s para el primer frame en Xvfb (compilación de
+  shaders en debug): esperar eso antes de capturar.
+
+## Arquitectura
+
+```
+mergeon (cáscara)        panel inferior en RepositoryWorkspaceView, atajos, paleta
+   │
+mergeon-view-terminal    TerminalView + TerminalElement + mapeo de teclas (GPUI)
+   │
+mergeon-app              TerminalRegistry (sesiones por repo) + AgentStatusStore
+   │
+mergeon-terminal         PTY, hilo lector, Term, escáner OSC, resize, input (sin GPUI)
+mergeon-agent            AgentStatus, máquina de estados, parser de hooks, spool,
+                         binario `mergeon-hook` (sin GPUI)
+   │
+mergeon-remote-host      lee el spool del host → ObserveEvent::AgentsUpdated (protocolo v3)
+```
+
+## Terminal
+
+- **Proceso.** Unix: `$SHELL -l -i` en el cwd del repo o worktree. Windows:
+  `pwsh` o `powershell` (Git Bash como opción). Entorno: `TERM=xterm-256color`,
+  `COLORTERM=truecolor`, `TERM_PROGRAM=Mergeon`, `MERGEON_TERMINAL_ID`,
+  `MERGEON_AGENT_SPOOL`, `MERGEON_HOOK`. Se quitan las variables internas de
+  Mergeon (askpass, tokens efímeros del runner).
+- **Hilo lector.** Lee la PTY, pasa los bytes por un escáner `vte` mínimo (OSC
+  9/777 notificaciones, 133 marcas de prompt, 0/2 título) y luego por el
+  `Processor` de alacritty. Avisa a la UI con un flag `dirty` agrupado por frame;
+  un terminal oculto parsea pero no pinta. Scrollback por defecto: 10.000 líneas.
+- **Render.** Celdas agrupadas en text runs por línea, fondos, cursor y
+  selección; colores del tema de `mergeon-ui` (paleta ANSI clara y oscura).
+  IME, selección con ratón, bracketed paste, mouse reporting, resize, búsqueda en
+  el scrollback. Links solo con Ctrl/Cmd+clic; `ruta:línea` abre la pestaña de
+  archivo de Mergeon.
+- **Cierre.** Cerrar una pestaña con un hijo vivo pide confirmación; al salir de
+  la app se envía SIGHUP con timeout.
+- **Persistencia.** `RepositoryWorkspace` guarda la disposición (pestañas, cwd,
+  lanzador, título), nunca el scrollback. Al restaurar no se relanzan agentes.
+
+## Estado del agente
+
+**`mergeon-hook`** (binario diminuto empaquetado junto a `mergeon` y
+`mergeon-watch`): recibe el evento por argumento y el JSON del hook por stdin
+(`session_id`, `cwd`, `hook_event_name`…) y escribe de forma atómica
+`<spool>/<session_id>.json` con `{agent, state, reason, cwd, terminal_id?, ppid, ts}`.
+
+Reglas duras:
+
+- **Nada en stdout**: en `SessionStart` y `UserPromptSubmit` Claude Code agrega
+  el stdout al contexto del modelo.
+- Siempre código 0 y menos de 10 ms (`PostToolUse` corre en cada herramienta).
+- Sin spool configurado, sale sin hacer nada.
+- `ppid` (el proceso del agente) permite detectar sesiones muertas aunque no
+  llegue `SessionEnd`.
+
+| Evento de Claude Code | Estado |
+|---|---|
+| `SessionStart` | Idle |
+| `UserPromptSubmit`, `PostToolUse`, `PostToolUseFailure` | Working |
+| `PermissionRequest`, `PreToolUse` (`AskUserQuestion`, `ExitPlanMode`), `Notification` (`permission_prompt`, `elicitation_dialog`) | NeedsInput(motivo) |
+| `Stop` | Finished (sin ver hasta enfocar el terminal) |
+| `StopFailure` | Error |
+| `SessionEnd`, `ppid` muerto, salida de la PTY | se elimina |
+
+Verificar los nombres de eventos contra la versión de Claude Code instalada
+antes de la fase 2; el parser tolera eventos desconocidos.
+
+- **Codex:** el lanzador agrega `-c tui.notifications=true` (emite OSC 9, que
+  el escáner traduce). Fuera del terminal de Mergeon, `notify` de `config.toml`
+  puede llamar al helper.
+- **Otros agentes:** OSC 9/777 y bell como respaldo genérico.
+
+`AgentStatusStore` (en `mergeon-app`) vigila el spool con `notify`, resuelve cada
+`cwd` a su repo o worktree y publica en `AppModel`.
+
+## Dónde se ve
+
+- Punto en la pestaña del terminal (azul trabaja, ámbar te necesita, verde
+  terminó sin ver) y título dinámico.
+- Pestaña del repo: el estado más urgente entre sus sesiones.
+- Live Canvas y sección Worktrees del sidebar: punto en el hub del worktree.
+- Notificación de escritorio (`desktop_notifications.rs`) para NeedsInput y
+  Finished, solo sin foco.
+- Paleta: "Ir al agente que espera", "Nuevo worktree + lanzar Claude".
+- Al llegar `Stop`, refresco inmediato de Local Changes.
+
+## Remote Watch (protocolo v3)
+
+- `mergeon-watch hooks install [--claude] [--codex]` instala los hooks en el
+  host con el spool en `~/.local/state/mergeon-watch/agents/`.
+- El daemon vigila el spool, filtra por `ExposureMode` (solo repos ya expuestos)
+  y emite `ObserveEvent::AgentsUpdated { agents }`, también en el snapshot.
+- `PROTOCOL_VERSION = 3`; un cliente v2 lo ignora.
+- `reason` truncado a ~120 caracteres, nunca el prompt; `--no-agent-status`
+  lo desactiva en el daemon.
+
+## Seguridad
+
+- OSC 52 (escribir el portapapeles) desactivado por defecto o con confirmación.
+- Títulos y textos de OSC sanitizados (control, longitud).
+- Settings generados y spool con permisos `0600` en el directorio de datos.
+- Links nunca con clic simple; se muestra la URL antes de abrirla.
+- Aviso opcional al pegar varias líneas sin bracketed paste.
+
+## Fases
+
+| Fase | Entregable | Aceptación |
+|---|---|---|
+| 0. Spike | `mergeon-terminal` + galería: shell real renderizada en GPUI, con teclado | `htop`, `vim` y `claude` sin artefactos; compila en CI Linux, macOS y Windows |
+| 1. Terminal MVP | Panel inferior, pestañas, tema, selección/pegado, scroll, resize, IME, links, ajustes; los 3 sistemas | `yes \| head -1000000` sin congelar la UI; tests de teclas y PTY real |
+| 2. Estado local | `mergeon-agent`, `mergeon-hook`, lanzadores, puntos, notificaciones, OSC 9 de Codex | Fixtures de cada hook; helper < 10 ms sin stdout; funciona en Windows |
+| 3. Integración | Worktree + agente, puntos en Canvas y sidebar, paleta, refresco al `Stop` | Flujo "nuevo worktree → Claude → permiso → revisar diff" |
+| 4. Remoto | `hooks install`, spool en el daemon, protocolo v3, UI remota | Cliente v2 intacto; filtro por exposición con test |
+| 5. Pulido | Splits, OSC 133, arrastrar archivos, búsqueda en scrollback | — |
+
+## Riesgos
+
+| Riesgo | Mitigación |
+|---|---|
+| API de `gpui-pre 0.3.7` distinta del Zed actual al portar el element | La fase 0 lo valida; portar desde el commit de Zed de la misma época |
+| Rarezas de ConPTY | Windows sigue marcado beta como el resto de esa build |
+| Cambios en los hooks de Claude Code | Parser tolerante, fixtures versionados, respaldo OSC/bell |
+| Tocar `~/.claude/settings.json` | Opt-in, respaldo, entradas marcadas, `uninstall`; por defecto `--settings` |
