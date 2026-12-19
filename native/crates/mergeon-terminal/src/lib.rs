@@ -13,6 +13,7 @@
 //! Plan completo en `native/docs/terminal.md`.
 
 pub mod keys;
+pub mod mouse;
 pub mod osc;
 mod pty_loop;
 
@@ -24,7 +25,8 @@ use std::thread::JoinHandle;
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::index::{Boundary, Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Osc52, Term};
 use alacritty_terminal::tty;
@@ -108,6 +110,10 @@ pub struct TerminalOptions {
     pub size: TerminalSize,
     /// Líneas de historial.
     pub scrollback: usize,
+    /// Deja que el proceso copie al portapapeles (OSC 52). Apagado por
+    /// defecto: cualquier programa (o un `cat` de un archivo hostil) podría
+    /// escribir en el portapapeles sin que se note.
+    pub osc52_copy: bool,
 }
 
 impl TerminalOptions {
@@ -120,6 +126,7 @@ impl TerminalOptions {
             env_remove: Vec::new(),
             size: TerminalSize::default(),
             scrollback: 10_000,
+            osc52_copy: false,
         }
     }
 }
@@ -271,6 +278,21 @@ pub struct Terminal {
     shared: Arc<Shared>,
     io_thread: Option<JoinHandle<()>>,
     pid: Option<u32>,
+    /// Copia del descriptor maestro de la PTY: dice qué grupo de procesos
+    /// está en primer plano (`tcgetpgrp`).
+    #[cfg(unix)]
+    master: Option<std::fs::File>,
+}
+
+/// Cómo se extiende una selección hecha con el ratón.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionKind {
+    /// Arrastre: carácter a carácter.
+    Simple,
+    /// Doble clic: palabra.
+    Word,
+    /// Triple clic: líneas enteras.
+    Line,
 }
 
 impl Terminal {
@@ -290,7 +312,11 @@ impl Terminal {
 
         let config = Config {
             scrolling_history: options.scrollback,
-            osc52: Osc52::OnlyCopy,
+            osc52: if options.osc52_copy {
+                Osc52::OnlyCopy
+            } else {
+                Osc52::Disabled
+            },
             ..Config::default()
         };
         let term = Term::new(
@@ -307,15 +333,16 @@ impl Terminal {
             .or_insert_with(|| "truecolor".into());
         env.entry("TERM_PROGRAM".into())
             .or_insert_with(|| "Mergeon".into());
-        // alacritty solo puede *añadir* variables; para quitar, se dejan vacías.
+        let shell = shell_command(options.program, options.args, &options.env_remove);
+        #[cfg(not(unix))]
         for name in &options.env_remove {
+            // ConPTY hereda el entorno de Mergeon y alacritty solo sabe añadir:
+            // lo más cerca de quitar una variable es dejarla vacía.
             env.entry(name.clone()).or_default();
         }
 
         let pty_options = tty::Options {
-            shell: options
-                .program
-                .map(|program| tty::Shell::new(program, options.args)),
+            shell,
             working_directory: Some(options.cwd),
             drain_on_exit: true,
             env,
@@ -327,6 +354,8 @@ impl Terminal {
         let pid = Some(pty.child().id());
         #[cfg(not(unix))]
         let pid = None;
+        #[cfg(unix)]
+        let master = pty.file().try_clone().ok();
 
         let mut scanner = osc::OscScanner::new();
         let tap_shared = shared.clone();
@@ -351,7 +380,26 @@ impl Terminal {
             shared,
             io_thread: Some(io_thread),
             pid,
+            #[cfg(unix)]
+            master,
         })
+    }
+
+    /// Si hay un programa en primer plano distinto del shell (un `claude`,
+    /// `vim`, un build…): cerrar el terminal lo mataría. `None` si no se sabe
+    /// (Windows).
+    pub fn has_foreground_job(&self) -> Option<bool> {
+        #[cfg(unix)]
+        {
+            let master = self.master.as_ref()?;
+            let shell = self.pid?;
+            let group = rustix::termios::tcgetpgrp(master).ok()?;
+            Some(group.as_raw_nonzero().get() as u32 != shell)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     /// PID del proceso hijo (solo Unix).
@@ -529,12 +577,201 @@ impl Terminal {
         self.term.lock().selection_to_string()
     }
 
+    pub fn has_selection(&self) -> bool {
+        self.term.lock().selection.is_some()
+    }
+
+    /// Empieza una selección en la celda visible (`right_half`: el puntero
+    /// está en la mitad derecha de la celda).
+    pub fn start_selection(
+        &self,
+        line: usize,
+        column: usize,
+        right_half: bool,
+        kind: SelectionKind,
+    ) {
+        let mut term = self.term.lock();
+        let point = visible_point(&term, line, column);
+        let ty = match kind {
+            SelectionKind::Simple => SelectionType::Simple,
+            SelectionKind::Word => SelectionType::Semantic,
+            SelectionKind::Line => SelectionType::Lines,
+        };
+        term.selection = Some(Selection::new(ty, point, side(right_half)));
+    }
+
+    pub fn update_selection(&self, line: usize, column: usize, right_half: bool) {
+        let mut term = self.term.lock();
+        let point = visible_point(&term, line, column);
+        if let Some(selection) = term.selection.as_mut() {
+            selection.update(point, side(right_half));
+        }
+    }
+
+    pub fn clear_selection(&self) {
+        self.term.lock().selection = None;
+    }
+
+    /// El link bajo una celda visible: un hiperenlace OSC 8 o una URL escrita
+    /// en la línea (`http(s)://`, `file://`).
+    pub fn link_at(&self, line: usize, column: usize) -> Option<String> {
+        let term = self.term.lock();
+        let point = visible_point(&term, line, column);
+        if point.line < term.topmost_line() || point.line > term.bottommost_line() {
+            return None;
+        }
+        if column >= term.columns() {
+            return None;
+        }
+        if let Some(link) = term.grid()[point].hyperlink() {
+            return Some(link.uri().to_string());
+        }
+        // La línea lógica entera: una URL larga puede seguir en la fila de abajo.
+        let start = term.line_search_left(point);
+        let end = term.line_search_right(point);
+        let mut text = String::new();
+        let mut cursor_offset = None;
+        let mut current = start;
+        loop {
+            let cell = &term.grid()[current];
+            if !cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                if current == point {
+                    cursor_offset = Some(text.len());
+                }
+                text.push(cell.c);
+            } else if current == point {
+                cursor_offset = Some(text.len().saturating_sub(1));
+            }
+            if current == end {
+                break;
+            }
+            current = current.add(&*term, Boundary::Grid, 1);
+        }
+        url_at(&text, cursor_offset?)
+    }
+
+    /// Envía un informe de ratón si el programa los pidió. Devuelve `false`
+    /// si no hay modo ratón activo (entonces el ratón es de la vista).
+    pub fn report_mouse(
+        &self,
+        button: mouse::MouseButton,
+        action: mouse::MouseAction,
+        line: usize,
+        column: usize,
+        mods: keys::Modifiers,
+    ) -> bool {
+        let mode = self.mode();
+        let wants = match action {
+            mouse::MouseAction::Drag => {
+                mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+            }
+            _ => mode.intersects(TermMode::MOUSE_MODE),
+        };
+        if !wants {
+            return false;
+        }
+        if let Some(bytes) = mouse::encode(
+            button,
+            action,
+            line,
+            column,
+            mods,
+            mode.contains(TermMode::SGR_MOUSE),
+        ) {
+            self.write(bytes);
+        }
+        true
+    }
+
     /// Celda visible → punto del grid (teniendo en cuenta el historial).
     pub fn grid_point(&self, line: usize, column: usize) -> Point {
         let term = self.term.lock();
         let offset = term.grid().display_offset() as i32;
         Point::new(Line(line as i32 - offset), Column(column))
     }
+}
+
+fn visible_point(term: &Term<Listener>, line: usize, column: usize) -> Point {
+    let offset = term.grid().display_offset() as i32;
+    let last_column = term.columns().saturating_sub(1);
+    Point::new(Line(line as i32 - offset), Column(column.min(last_column)))
+}
+
+fn side(right_half: bool) -> Side {
+    if right_half { Side::Right } else { Side::Left }
+}
+
+/// El programa a lanzar. En Unix, si hay variables que quitar, va detrás de
+/// `env -u …` (alacritty solo sabe añadir variables al entorno del hijo).
+fn shell_command(
+    program: Option<String>,
+    args: Vec<String>,
+    remove: &[String],
+) -> Option<tty::Shell> {
+    #[cfg(unix)]
+    if !remove.is_empty() {
+        let (program, args) = match program {
+            Some(program) => (program, args),
+            None => default_shell(),
+        };
+        let mut env_args = Vec::with_capacity(remove.len() * 2 + args.len() + 1);
+        for name in remove {
+            env_args.push("-u".to_string());
+            env_args.push(name.clone());
+        }
+        env_args.push(program);
+        env_args.extend(args);
+        return Some(tty::Shell::new("/usr/bin/env".into(), env_args));
+    }
+    let _ = remove;
+    program.map(|program| tty::Shell::new(program, args))
+}
+
+/// El shell del usuario como shell de login (en macOS es lo que da el `PATH`
+/// de Homebrew y compañía; en Linux no estorba).
+#[cfg(unix)]
+fn default_shell() -> (String, Vec<String>) {
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    (shell, vec!["-l".into()])
+}
+
+/// La URL que contiene el byte `offset` de `text`, sin la puntuación que suele
+/// ir pegada detrás (`.`, `,`, `)` sin pareja…).
+fn url_at(text: &str, offset: usize) -> Option<String> {
+    static URL: OnceLock<regex::Regex> = OnceLock::new();
+    let url = URL.get_or_init(|| {
+        regex::Regex::new(r#"(?:https?|file)://[^\s<>"'`{}|\\^]+"#).expect("regex de URL")
+    });
+    for found in url.find_iter(text) {
+        let mut candidate = found.as_str();
+        loop {
+            let trimmed = candidate.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '"']);
+            // Un cierre sin su apertura no es de la URL: `(ver https://a.dev/x)`.
+            let unbalanced_paren = trimmed.ends_with(')')
+                && trimmed.matches('(').count() < trimmed.matches(')').count();
+            let unbalanced_bracket = trimmed.ends_with(']') && !trimmed.contains('[');
+            let trimmed = if unbalanced_paren || unbalanced_bracket {
+                &trimmed[..trimmed.len() - 1]
+            } else {
+                trimmed
+            };
+            if trimmed.len() == candidate.len() {
+                break;
+            }
+            candidate = trimmed;
+        }
+        let range = found.start()..found.start() + candidate.len();
+        if range.contains(&offset) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
 }
 
 impl Drop for Terminal {
@@ -546,6 +783,72 @@ impl Drop for Terminal {
         if let Some(handle) = self.io_thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::url_at;
+
+    #[test]
+    fn finds_the_url_under_the_offset_without_trailing_punctuation() {
+        let text = "ver https://github.com/Spilveru/mergeon/pull/29. y (https://a.dev/x) fin";
+        let at = |needle: &str| text.find(needle).unwrap();
+        assert_eq!(
+            url_at(text, at("Spilveru")).as_deref(),
+            Some("https://github.com/Spilveru/mergeon/pull/29")
+        );
+        assert_eq!(
+            url_at(text, at("a.dev")).as_deref(),
+            Some("https://a.dev/x")
+        );
+        assert_eq!(url_at(text, at("ver")), None);
+        assert_eq!(url_at(text, at("fin")), None);
+    }
+
+    #[test]
+    fn keeps_balanced_parentheses_and_file_urls() {
+        let text = "https://en.wikipedia.org/wiki/Rust_(lenguaje) file:///tmp/a.txt";
+        assert_eq!(
+            url_at(text, 10).as_deref(),
+            Some("https://en.wikipedia.org/wiki/Rust_(lenguaje)")
+        );
+        assert_eq!(
+            url_at(text, text.len() - 3).as_deref(),
+            Some("file:///tmp/a.txt")
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// ConPTY de verdad: `cmd /c echo` y su código de salida.
+    #[test]
+    fn runs_a_program_in_conpty() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let mut options = TerminalOptions::new(std::env::temp_dir());
+        options.program = Some("cmd.exe".into());
+        options.args = vec!["/c".into(), "echo hola-conpty & exit 4".into()];
+        let terminal = Terminal::spawn(options, move |event| {
+            let _ = tx.lock().unwrap().send(event);
+        })
+        .expect("spawn");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut exit = None;
+        while Instant::now() < deadline && exit.is_none() {
+            if let Ok(TerminalEvent::ChildExit(code)) = rx.recv_timeout(Duration::from_millis(100))
+            {
+                exit = Some(code);
+            }
+        }
+        assert_eq!(exit, Some(Some(4)));
+        let screen: String = (0..24).map(|line| terminal.line_text(line)).collect();
+        assert!(screen.contains("hola-conpty"), "pantalla: {screen:?}");
     }
 }
 
@@ -668,5 +971,78 @@ mod tests {
             ("漢", 2, true)
         );
         assert_eq!(row[2].column, 3);
+    }
+
+    #[test]
+    fn removed_variables_do_not_reach_the_process() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        // Una variable del entorno de Mergeon que el hijo no debe ver.
+        let mut options = TerminalOptions::new(std::env::temp_dir());
+        options.program = Some("/bin/sh".into());
+        options.args = vec![
+            "-c".into(),
+            "printf '[%s][%s]' \"${HOME:+home}\" \"${PATH+path}\"; printf '{%s}' \"${HOME+set}\""
+                .into(),
+        ];
+        options.env_remove = vec!["HOME".into()];
+        let terminal = Terminal::spawn(options, move |event| {
+            let _ = tx.lock().unwrap().send(event);
+        })
+        .expect("spawn");
+        wait_for(&rx, |event| matches!(event, TerminalEvent::ChildExit(_)));
+        assert_eq!(terminal.line_text(0), "[][path]{}");
+    }
+
+    #[test]
+    fn tells_a_foreground_job_from_the_bare_shell() {
+        // `sh -i` queda en su prompt; con `sleep` en marcha, el grupo en
+        // primer plano deja de ser el del shell.
+        let (terminal, rx) = spawn_sh("exec sh -i");
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(terminal.has_foreground_job(), Some(false));
+        terminal.write(b"sleep 5\r".as_slice());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while terminal.has_foreground_job() != Some(true) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(terminal.has_foreground_job(), Some(true));
+        terminal.write(b"\x03exit\r".as_slice());
+        wait_for(&rx, |event| matches!(event, TerminalEvent::ChildExit(_)));
+    }
+
+    #[test]
+    fn selects_words_and_lines() {
+        let (terminal, rx) = spawn_sh("printf 'uno dos-tres cuatro'");
+        wait_for(&rx, |event| matches!(event, TerminalEvent::ChildExit(_)));
+        terminal.start_selection(0, 5, false, SelectionKind::Word);
+        assert_eq!(terminal.selection_text().as_deref(), Some("dos-tres"));
+        terminal.start_selection(0, 1, false, SelectionKind::Line);
+        assert_eq!(
+            terminal.selection_text().as_deref().map(str::trim_end),
+            Some("uno dos-tres cuatro")
+        );
+        terminal.start_selection(0, 0, false, SelectionKind::Simple);
+        terminal.update_selection(0, 2, true);
+        assert_eq!(terminal.selection_text().as_deref(), Some("uno"));
+        terminal.clear_selection();
+        assert!(!terminal.has_selection());
+    }
+
+    #[test]
+    fn finds_links_by_text_and_by_osc_8() {
+        let (terminal, rx) = spawn_sh(
+            "printf 'ir a https://example.com/a. ok\\n'; printf '\\033]8;;https://mergeon.dev\\033\\\\clic\\033]8;;\\033\\\\\\n'",
+        );
+        wait_for(&rx, |event| matches!(event, TerminalEvent::ChildExit(_)));
+        assert_eq!(
+            terminal.link_at(0, 8).as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(terminal.link_at(0, 1), None);
+        assert_eq!(
+            terminal.link_at(1, 1).as_deref(),
+            Some("https://mergeon.dev")
+        );
     }
 }

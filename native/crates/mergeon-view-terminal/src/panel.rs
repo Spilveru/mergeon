@@ -1,0 +1,444 @@
+//! `TerminalPanel`: el panel inferior del workspace con terminales en
+//! pestañas (fase 1 de `native/docs/terminal.md`).
+//!
+//! Cada pestaña es un [`TerminalView`] con su shell en la carpeta del
+//! repositorio. El panel se redimensiona arrastrando su borde superior y avisa
+//! a la cáscara con [`TerminalPanelEvent`] para que guarde el alto y la
+//! visibilidad por repositorio. Cerrar una pestaña con un proceso en primer
+//! plano pide confirmación; cuando el shell termina, su pestaña se cierra sola.
+
+use std::path::PathBuf;
+
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Subscription, Window,
+    canvas, div, px,
+};
+use mergeon_terminal::TerminalOptions;
+use mergeon_ui::dialog::{ConfirmOptions, ConfirmVariant, confirm};
+use mergeon_ui::{ActivePaletteExt as _, Lucide, icon};
+
+use crate::{TerminalView, TerminalViewEvent};
+
+/// Alto mínimo del panel.
+pub const MIN_HEIGHT: f32 = 120.;
+/// Alto inicial del panel.
+pub const DEFAULT_HEIGHT: f32 = 280.;
+/// Fracción máxima de la ventana que puede ocupar el panel.
+const MAX_FRACTION: f32 = 0.7;
+const HEADER_HEIGHT: f32 = 32.;
+
+/// Lo que la cáscara guarda o atiende.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TerminalPanelEvent {
+    /// Ocultar el panel (botón, o se cerró la última pestaña).
+    Hide,
+    /// Terminó un arrastre de redimensión: el alto nuevo.
+    Resized(Pixels),
+}
+
+struct Tab {
+    id: usize,
+    view: Entity<TerminalView>,
+    _subscription: Subscription,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResizeDrag {
+    start_y: Pixels,
+    start_height: Pixels,
+}
+
+pub struct TerminalPanel {
+    cwd: PathBuf,
+    /// Programa de las pestañas nuevas; `None`, el shell del usuario.
+    program: Option<String>,
+    args: Vec<String>,
+    env_remove: Vec<String>,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: usize,
+    height: Pixels,
+    resizing: Option<ResizeDrag>,
+    focus_handle: FocusHandle,
+}
+
+impl EventEmitter<TerminalPanelEvent> for TerminalPanel {}
+
+impl Focusable for TerminalPanel {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.tabs
+            .get(self.active)
+            .map(|tab| tab.view.focus_handle(cx))
+            .unwrap_or_else(|| self.focus_handle.clone())
+    }
+}
+
+impl TerminalPanel {
+    /// Un panel sin pestañas: la primera se abre con [`Self::ensure_tab`] al
+    /// mostrarlo. `env_remove` son variables del entorno de Mergeon que no
+    /// deben llegar al shell (las del AppImage, por ejemplo).
+    pub fn new(
+        cwd: impl Into<PathBuf>,
+        height: Option<Pixels>,
+        env_remove: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            cwd: cwd.into(),
+            program: None,
+            args: Vec::new(),
+            env_remove,
+            tabs: Vec::new(),
+            active: 0,
+            next_id: 1,
+            height: height.unwrap_or(px(DEFAULT_HEIGHT)).max(px(MIN_HEIGHT)),
+            resizing: None,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    /// El programa de las pestañas que se abran a partir de ahora (`None`:
+    /// el shell del usuario).
+    pub fn set_shell(&mut self, program: Option<String>, args: Vec<String>) {
+        self.program = program;
+        self.args = args;
+    }
+
+    pub fn height(&self) -> Pixels {
+        self.height
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn active_view(&self) -> Option<&Entity<TerminalView>> {
+        self.tabs.get(self.active).map(|tab| &tab.view)
+    }
+
+    /// Abre la primera pestaña si no hay ninguna.
+    pub fn ensure_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            self.add_tab(window, cx);
+        }
+    }
+
+    pub fn add_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut options = TerminalOptions::new(self.cwd.clone());
+        options.program = self.program.clone();
+        options.args = self.args.clone();
+        options.env_remove = self.env_remove.clone();
+        let view = cx.new(|cx| TerminalView::new(options, window, cx));
+        let id = self.next_id;
+        self.next_id += 1;
+        let subscription =
+            cx.subscribe_in(
+                &view,
+                window,
+                move |panel, _, event, window, cx| match event {
+                    TerminalViewEvent::Exited(_) => panel.remove_tab(id, window, cx),
+                    TerminalViewEvent::TitleChanged(_) => cx.notify(),
+                    TerminalViewEvent::Notification { .. } | TerminalViewEvent::Bell => {}
+                },
+            );
+        self.tabs.push(Tab {
+            id,
+            view,
+            _subscription: subscription,
+        });
+        self.active = self.tabs.len() - 1;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    pub fn focus_active(&self, window: &mut Window, cx: &mut App) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            window.focus(&tab.view.focus_handle(cx), cx);
+        }
+    }
+
+    /// El terminal de la pestaña activa tiene el foco.
+    pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| tab.view.focus_handle(cx).is_focused(window))
+    }
+
+    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index < self.tabs.len() {
+            self.active = index;
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Cierra la pestaña; si hay un proceso en primer plano, pregunta antes.
+    fn request_close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        let view = tab.view.read(cx);
+        let busy = view
+            .terminal()
+            .and_then(|terminal| terminal.has_foreground_job())
+            .unwrap_or(false);
+        if !busy {
+            self.remove_tab(id, window, cx);
+            return;
+        }
+        let title = view.title();
+        let panel = cx.entity();
+        confirm(
+            window,
+            cx,
+            ConfirmOptions {
+                title: "Close terminal?".into(),
+                description: format!(
+                    "“{title}” is still running a process. Closing the terminal will stop it."
+                )
+                .into(),
+                confirm_text: "Close".into(),
+                cancel_text: "Cancel".into(),
+                dismiss_value: false,
+                variant: ConfirmVariant::Destructive,
+            },
+            move |confirmed, window, cx| {
+                if confirmed {
+                    panel.update(cx, |panel, cx| panel.remove_tab(id, window, cx));
+                }
+            },
+        );
+    }
+
+    fn remove_tab(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        let had_focus = self.contains_focus(window, cx);
+        // Soltar la vista suelta el terminal: su `Drop` cierra la PTY.
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.active = 0;
+            cx.emit(TerminalPanelEvent::Hide);
+        } else {
+            if self.active > index || self.active >= self.tabs.len() {
+                self.active = self.active.saturating_sub(1);
+            }
+            if had_focus {
+                self.focus_active(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_resize(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.prevent_default();
+        self.resizing = Some(ResizeDrag {
+            start_y: event.position.y,
+            start_height: self.height,
+        });
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn drag_resize(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.resizing else {
+            return;
+        };
+        let max = (window.viewport_size().height * MAX_FRACTION).max(px(MIN_HEIGHT));
+        let height = (drag.start_height + (drag.start_y - event.position.y))
+            .clamp(px(MIN_HEIGHT), max)
+            .round();
+        if height != self.height {
+            self.height = height;
+            cx.notify();
+        }
+    }
+
+    fn stop_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resizing.take().is_some() {
+            cx.emit(TerminalPanelEvent::Resized(self.height));
+            cx.notify();
+        }
+    }
+
+    fn render_tab(&self, index: usize, tab: &Tab, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = cx.palette();
+        let active = index == self.active;
+        let title: SharedString = tab.view.read(cx).title();
+        let id = tab.id;
+        div()
+            .id(("terminal-tab", id))
+            .group("terminal-tab")
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .h(px(24.))
+            .pl_2()
+            .pr_1()
+            .max_w(px(220.))
+            .rounded_md()
+            .text_xs()
+            .cursor_pointer()
+            .text_color(if active {
+                palette.foreground
+            } else {
+                palette.muted_foreground
+            })
+            .when(active, |tab| tab.bg(palette.bg_pressed))
+            .when(!active, |tab| tab.hover(|style| style.bg(palette.bg_hover)))
+            .on_click(cx.listener(move |panel, _: &ClickEvent, window, cx| {
+                panel.activate(index, window, cx)
+            }))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |panel, _: &MouseDownEvent, window, cx| {
+                    panel.request_close(id, window, cx)
+                }),
+            )
+            .child(icon(Lucide::SquareTerminal).size_3p5().flex_shrink_0())
+            .child(div().min_w_0().truncate().child(title))
+            .child(
+                div()
+                    .id(("terminal-tab-close", id))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(18.))
+                    .rounded_sm()
+                    .flex_shrink_0()
+                    .text_color(palette.muted_foreground)
+                    .hover(|style| style.bg(palette.bg_hover).text_color(palette.foreground))
+                    .tooltip(mergeon_ui::tooltip("Close terminal"))
+                    .on_click(cx.listener(move |panel, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        panel.request_close(id, window, cx)
+                    }))
+                    .child(icon(Lucide::X).size_3()),
+            )
+    }
+}
+
+impl Render for TerminalPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *cx.palette();
+        let resizing = self.resizing.is_some();
+        let tabs = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| self.render_tab(index, tab, cx).into_any_element())
+            .collect::<Vec<_>>();
+        let active_view = self.tabs.get(self.active).map(|tab| tab.view.clone());
+
+        div()
+            .id("terminal-panel")
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .h(self.height)
+            .w_full()
+            .border_t_1()
+            .border_color(palette.border)
+            .bg(palette.background)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .h(px(HEADER_HEIGHT))
+                    .px_1p5()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(palette.border_hair)
+                    .child(
+                        div()
+                            .id("terminal-tabs")
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .children(tabs),
+                    )
+                    .child(
+                        mergeon_ui::button("terminal-new-tab")
+                            .ghost()
+                            .xs()
+                            .icon(Lucide::Plus)
+                            .tooltip("New terminal")
+                            .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| {
+                                panel.add_tab(window, cx)
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        mergeon_ui::button("terminal-hide")
+                            .ghost()
+                            .xs()
+                            .icon(Lucide::ChevronDown)
+                            .tooltip("Hide terminal panel")
+                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                cx.emit(TerminalPanelEvent::Hide)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .when_some(active_view, |content, view| content.child(view)),
+            )
+            .child(
+                // El borde superior se arrastra para cambiar el alto. Va el último para
+                // quedar encima de la cabecera en el hit test.
+                div()
+                    .id("terminal-panel-resizer")
+                    .absolute()
+                    .top(px(-4.))
+                    .left_0()
+                    .right_0()
+                    .h(px(8.))
+                    .cursor_row_resize()
+                    .when(resizing, |handle| handle.bg(palette.primary.opacity(0.42)))
+                    .hover(|style| style.bg(palette.primary.opacity(0.42)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::start_resize))
+                    .child(
+                        canvas(|_, _, _| (), {
+                            let panel = cx.entity();
+                            move |_, _, window, _| {
+                                if !resizing {
+                                    return;
+                                }
+                                let move_panel = panel.clone();
+                                window.on_mouse_event(
+                                    move |event: &MouseMoveEvent, phase, window, cx| {
+                                        if phase.bubble() {
+                                            move_panel.update(cx, |panel, cx| {
+                                                panel.drag_resize(event, window, cx)
+                                            });
+                                        }
+                                    },
+                                );
+                                let up_panel = panel.clone();
+                                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                                    if phase.bubble() {
+                                        up_panel.update(cx, |panel, cx| panel.stop_resize(cx));
+                                    }
+                                });
+                            }
+                        })
+                        .absolute()
+                        .size_full(),
+                    ),
+            )
+    }
+}

@@ -119,6 +119,26 @@ pub fn key_to_bytes(
     Some(bytes)
 }
 
+/// La tecla escribe texto que debe llegar por la vía de entrada de texto
+/// (IME, teclas muertas, AltGr) en vez de codificarse aquí.
+///
+/// En macOS, Option compone caracteres (Option+2 es `@` en el layout
+/// español), así que Alt con texto también es texto; en el resto Alt es Meta.
+pub fn is_text_input(key: &str, key_char: Option<&str>, mods: Modifiers, macos: bool) -> bool {
+    if mods.platform || mods.ctrl || (mods.alt && !macos) {
+        return false;
+    }
+    let Some(text) = key_char.filter(|text| !text.is_empty()) else {
+        return false;
+    };
+    if text.chars().any(char::is_control) {
+        return false;
+    }
+    // Las teclas con nombre (enter, tab, flechas, f5…) no son texto; un
+    // carácter o el espacio sí.
+    key == "space" || key.chars().count() == 1
+}
+
 /// Ctrl + carácter según xterm (Ctrl-A = 0x01 … Ctrl-? = DEL).
 fn ctrl_byte(c: char) -> Option<u8> {
     Some(match c.to_ascii_lowercase() {
@@ -137,6 +157,29 @@ fn ctrl_byte(c: char) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_input_goes_through_the_ime_path() {
+        let none = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..none
+        };
+        let alt = Modifiers { alt: true, ..none };
+        let ctrl = Modifiers { ctrl: true, ..none };
+        assert!(is_text_input("a", Some("a"), none, false));
+        assert!(is_text_input("a", Some("A"), shift, false));
+        assert!(is_text_input("space", Some(" "), none, false));
+        assert!(is_text_input("ñ", Some("ñ"), none, false));
+        assert!(!is_text_input("enter", Some("\r"), none, false));
+        assert!(!is_text_input("tab", Some("\t"), none, false));
+        assert!(!is_text_input("left", None, none, false));
+        assert!(!is_text_input("c", Some("c"), ctrl, false));
+        // Option compone en macOS; en Linux y Windows Alt es Meta.
+        assert!(is_text_input("2", Some("@"), alt, true));
+        assert!(!is_text_input("2", Some("@"), alt, false));
+        assert!(!is_text_input("left", None, alt, true));
+    }
 
     fn key(k: &str, mods: Modifiers) -> Vec<u8> {
         key_to_bytes(k, None, mods, KeyMode::default()).unwrap()

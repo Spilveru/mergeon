@@ -5,6 +5,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+### Añadido
+
+- **Terminal integrado (#29):** un panel inferior con terminales en pestañas, abierto en la carpeta del repositorio. Se abre y se oculta con `` Ctrl+` `` (también en macOS, como en VS Code), desde *View → Terminal* o la paleta; recuerda por repositorio si estaba abierto y su alto, y ocultarlo no cierra los shells. Admite colores, IME y teclas muertas, selección con el ratón (doble y triple clic), copiar y pegar con `Ctrl+Shift+C`/`V` (`⌘C`/`⌘V` en macOS), links con `Ctrl`/`⌘`+clic, ratón en programas como `vim` o `htop`, y redimensionar arrastrando el borde. Con el foco en el terminal, `Ctrl+W`, `Ctrl+R`, `Ctrl+Z` y el resto de combinaciones de `Ctrl`/`Alt` son del shell, no atajos de la app; cerrar una pestaña con un proceso en marcha pide confirmación. Es la base del estado de agentes (Claude Code, Codex) que llega en las próximas fases.
+
 ## [0.20.1] — 2026-12-18
 
 ### Corregido

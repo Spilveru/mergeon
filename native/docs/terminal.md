@@ -46,13 +46,64 @@ Hecho en la rama `feat/terminal-panel`:
   y `aarch64-apple-darwin` (`cargo check`). La vista GPUI solo se puede
   comprobar en el CI de cada sistema (shaders nativos).
 
-Conocido para la fase 1:
+Lo pendiente que dejó la fase 0 se cerró en la fase 1 (abajo).
 
-- `env_remove` deja las variables **vacías** en vez de quitarlas (alacritty solo
-  añade variables). Para quitarlas de verdad hay que lanzar con un `env -u` en
-  Unix o construir el bloque de entorno en Windows.
-- Faltan selección con ratón, IME, links, mouse reporting, búsqueda, OSC 52 con
-  política, y el contexto de teclas frente a los atajos de la app.
+## Estado de la fase 1 (terminal MVP, 2026-12-19)
+
+- **Panel inferior** (`TerminalPanel`): pestañas (título por OSC 0/2), `+`,
+  cerrar (clic central también), ocultar, redimensionar arrastrando el borde
+  superior (120 px – 70 % de la ventana). Va al pie de la columna derecha de
+  `RepositoryWorkspaceView`, con el shell en la carpeta del repositorio.
+  Ocultarlo no mata los shells; cuando un shell termina su pestaña se cierra, y
+  sin pestañas el panel se oculta.
+- **Estado por repositorio:** `RepositoryWorkspace.terminalOpen` y
+  `terminalHeight` (sesión, camelCase, normalizados). Al restaurar la sesión el
+  panel vuelve abierto, con un shell nuevo y sin robar el foco.
+- **Atajo `ctrl+`` `** (`ShortcutAction::ToggleTerminal`, personalizable, también
+  en macOS como en VS Code), menú View → Terminal y paleta ("Toggle terminal
+  panel").
+- **Teclas frente a la app.** GPUI despacha los atajos antes que el teclado de la
+  vista, así que `shortcuts::bind_keys` reasigna en el contexto `Terminal` los
+  combos de la app que son del terminal a `SendKeystroke`: Ctrl+letra y Ctrl+`/
+  \ [ ] - _ @` sin Shift (Ctrl+W, Ctrl+R, Ctrl+Z…) y Alt+letra/flecha. Siguen
+  siendo de la app los que llevan Cmd/Super o Shift, Ctrl+Tab, Ctrl+número,
+  Ctrl+`` ` ``, Alt+número y Ctrl+Alt. Además el terminal cuenta como campo de
+  texto para las guardas de `run_now`: ahí solo valen los atajos `in_editable`.
+- **Texto e IME.** La vista implementa `EntityInputHandler`: el texto llega por la
+  vía de entrada de la plataforma (IME, teclas muertas, AltGr; en macOS Option
+  compone) y el texto en composición se pinta subrayado sobre el cursor. El
+  teclado solo codifica lo que no es texto (`keys::is_text_input`).
+- **Copiar y pegar.** Ctrl+Shift+C/V (Cmd+C/V en macOS), Shift+Insert, pegado con
+  bracketed paste. En Linux la selección va a la selección primaria y el clic
+  central la pega.
+- **Ratón.** Selección arrastrando (también fuera del panel), doble clic palabra,
+  triple clic línea, Shift+clic extiende; Ctrl/Cmd+clic abre links (OSC 8 o URL
+  `http(s)://`/`file://` en la línea lógica); mouse reporting SGR/X10 (clic,
+  arrastre, rueda) cuando el programa lo pide, con Shift para forzar la
+  selección.
+- **Entorno.** Las variables se quitan de verdad: en Unix el shell va detrás de
+  `/usr/bin/env -u …`. El panel quita las del AppImage (`APPIMAGE`, `APPDIR`,
+  `OWD`, `ARGV0`, `APP_UPDATE_FEED_URL`) y `GIT_DIR`/`GIT_WORK_TREE`/
+  `GIT_INDEX_FILE`.
+- **Cerrar con un proceso vivo** pide confirmación (Unix: `tcgetpgrp` del master
+  frente al pid del shell). En Windows aún no se detecta (`None`): cierra sin
+  preguntar.
+- **OSC 52** queda desactivado por defecto (`osc52_copy: false`).
+- **Verificado en Linux (Xvfb + xdotool, app completa):** abrir/ocultar/restaurar,
+  pestañas, colores, Ctrl+R de bash (en la app es recargar), copiar/pegar,
+  selección, confirmación al cerrar con `sleep`, redimensionar, ñ y teclas
+  muertas con teclado español, `yes | head -1000000` en 0,48 s (debug) con la UI
+  respondiendo. Tests: 29 de `mergeon-terminal` (PTY real: entorno quitado,
+  primer plano, selección, links OSC 8 y texto), uno de interfaz del panel (texto
+  por IME, Ctrl+W al shell y no al atajo de la app, cierre al salir el shell) y
+  los de atajos/paleta/sesión.
+
+Pendiente tras la fase 1:
+
+- Detectar el proceso en primer plano en Windows; prueba de ConPTY real en el CI
+  de Windows (`windows_tests`, escrita pero solo corre allí).
+- Ajustes del terminal (shell, tamaño de letra), búsqueda en el scrollback,
+  `ruta:línea` → pestaña de archivo, aviso al pegar varias líneas.
 - Las galerías necesitan ~9 s para el primer frame en Xvfb (compilación de
   shaders en debug): esperar eso antes de capturar.
 

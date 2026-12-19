@@ -239,6 +239,8 @@ struct Observed {
     /// Pestaña activa del repositorio activo y cuántos documentos tiene.
     active_tab: Option<String>,
     documents: usize,
+    /// El panel de terminal del repositorio activo está abierto.
+    terminal: bool,
     view: WorkspaceSection,
     preferences: bool,
     section: String,
@@ -246,7 +248,7 @@ struct Observed {
 }
 
 fn observe(harness: &Harness, cx: &mut TestAppContext) -> Observed {
-    let (active, open, active_tab, documents, view, preferences, section, dark) =
+    let (active, open, active_tab, documents, terminal, view, preferences, section, dark) =
         harness.model.read_with(cx, |model, _| {
             let workspace = model
                 .active_repository()
@@ -257,7 +259,10 @@ fn observe(harness: &Harness, cx: &mut TestAppContext) -> Observed {
                 workspace
                     .as_ref()
                     .map(|workspace| workspace.active_tab.clone()),
-                workspace.map_or(0, |workspace| workspace.tabs.len()),
+                workspace
+                    .as_ref()
+                    .map_or(0, |workspace| workspace.tabs.len()),
+                workspace.is_some_and(|workspace| workspace.terminal_open),
                 model.active_view(),
                 model.show_preferences(),
                 model.settings_section().to_string(),
@@ -274,6 +279,7 @@ fn observe(harness: &Harness, cx: &mut TestAppContext) -> Observed {
         open,
         active_tab,
         documents,
+        terminal,
         view,
         preferences,
         section,

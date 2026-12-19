@@ -66,6 +66,7 @@ mergeon-view-canvas = { path = "crates/mergeon-view-canvas" }
 mergeon-view-toolbar = { path = "crates/mergeon-view-toolbar" }
 mergeon-view-home = { path = "crates/mergeon-view-home" }
 mergeon-view-sidebar = { path = "crates/mergeon-view-sidebar" }
+mergeon-view-terminal = { path = "crates/mergeon-view-terminal" }
 mergeon-updater = { path = "crates/mergeon-updater" }
 mergeon-backend = { path = "crates/mergeon-backend" }
 mergeon-app = { path = "crates/mergeon-app" }

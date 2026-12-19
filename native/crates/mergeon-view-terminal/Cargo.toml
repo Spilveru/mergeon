@@ -10,7 +10,8 @@ futures = "0.3"
 gpui-kit.workspace = true
 log.workspace = true
 mergeon-terminal.workspace = true
+mergeon-ui.workspace = true
 
 [dev-dependencies]
-mergeon-ui.workspace = true
+tempfile = "3"
 gpui-kit = { workspace = true, features = ["test-support"] }

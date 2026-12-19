@@ -4,13 +4,15 @@
 //! de la PTY al espacio disponible, copia la pantalla visible y da forma a cada
 //! tramo con ancho forzado por celda (así la rejilla queda alineada aunque la
 //! fuente de respaldo de un glifo no sea monoespaciada). En `paint` pinta
-//! fondos, texto y cursor.
+//! fondos, texto, cursor y el texto en composición del IME, registra la vista
+//! como receptora de texto y sigue el arrastre del ratón en toda la ventana.
 
 use gpui_kit::{
-    App, Bounds, ContentMask, Element, ElementId, Entity, Font, FontStyle, FontWeight,
-    GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Pixels, Point, ShapedLine,
-    SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, fill,
-    font, outline, point, px, relative, size,
+    App, Bounds, ContentMask, DispatchPhase, Element, ElementId, ElementInputHandler, Entity, Font,
+    FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle,
+    Style, TextAlign, TextRun, UnderlineStyle, Window, fill, font, outline, point, px, relative,
+    size,
 };
 use mergeon_terminal::{CursorShape, Flags, Run, Snapshot, TerminalSize};
 
@@ -62,6 +64,8 @@ pub struct TerminalPrepaint {
     backgrounds: Vec<(Bounds<Pixels>, Hsla)>,
     texts: Vec<PaintedText>,
     cursor: Option<(Bounds<Pixels>, CursorShape, Option<PaintedText>)>,
+    /// Texto en composición del IME: fondo y texto subrayado.
+    marked: Option<(Bounds<Pixels>, PaintedText)>,
     line_height: Pixels,
     palette: TerminalPalette,
 }
@@ -114,21 +118,25 @@ impl Element for TerminalElement {
 
         let columns = (bounds.size.width / metrics.cell_width).floor().max(2.) as u16;
         let lines = (bounds.size.height / metrics.line_height).floor().max(1.) as u16;
-        let size = TerminalSize {
+        let grid_size = TerminalSize {
             columns,
             lines,
             cell_width: f32::from(metrics.cell_width).round() as u16,
             cell_height: f32::from(metrics.line_height).round() as u16,
         };
-        let snapshot = self.view.update(cx, |view, cx| {
-            view.set_metrics(metrics, cx);
-            view.resize_and_snapshot(size, &palette)
+        let (snapshot, marked_text) = self.view.update(cx, |view, _| {
+            view.set_layout(metrics, bounds.origin);
+            (
+                view.resize_and_snapshot(grid_size, &palette),
+                view.marked_text().map(str::to_string),
+            )
         });
 
         let mut prepaint = TerminalPrepaint {
             backgrounds: Vec::new(),
             texts: Vec::new(),
             cursor: None,
+            marked: None,
             line_height: metrics.line_height,
             palette,
         };
@@ -144,6 +152,22 @@ impl Element for TerminalElement {
             &mut prepaint,
             window,
         );
+        let cursor_bounds = snapshot.cursor.map(|cursor| {
+            Bounds::new(
+                point(
+                    bounds.origin.x + metrics.cell_width * cursor.column as f32,
+                    bounds.origin.y + metrics.line_height * cursor.line as f32,
+                ),
+                size(metrics.cell_width, metrics.line_height),
+            )
+        });
+        if let (Some(text), Some(cursor)) = (marked_text, cursor_bounds) {
+            prepaint.marked = Some(layout_marked(
+                &text, &base_font, metrics, cursor, palette, window,
+            ));
+        }
+        self.view
+            .update(cx, |view, _| view.set_cursor_bounds(cursor_bounds));
         prepaint
     }
 
@@ -157,6 +181,27 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let focus = self.view.read(cx).focus_handle_ref().clone();
+        window.handle_input(
+            &focus,
+            ElementInputHandler::new(bounds, self.view.clone()),
+            cx,
+        );
+
+        // El arrastre (selección o informe al programa) sigue fuera del terminal.
+        let view = self.view.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble {
+                view.update(cx, |view, cx| view.on_mouse_drag(event, cx));
+            }
+        });
+        let view = self.view.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble {
+                view.update(cx, |view, cx| view.on_mouse_release(event, cx));
+            }
+        });
+
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (rect, color) in &prepaint.backgrounds {
                 window.paint_quad(fill(*rect, *color));
@@ -206,6 +251,17 @@ impl Element for TerminalElement {
                         window.paint_quad(outline(*rect, color, gpui_kit::BorderStyle::Solid));
                     }
                 }
+            }
+            if let Some((rect, text)) = &prepaint.marked {
+                window.paint_quad(fill(*rect, prepaint.palette.background));
+                let _ = text.line.paint(
+                    text.origin,
+                    prepaint.line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             }
         });
     }
@@ -341,6 +397,42 @@ fn layout_snapshot(
             });
         out.cursor = Some((rect, shape, glyph));
     }
+}
+
+/// El texto en composición, desde el cursor, subrayado y con el ancho que
+/// ocupará en la rejilla.
+fn layout_marked(
+    text: &str,
+    base_font: &Font,
+    metrics: CellMetrics,
+    cursor: Bounds<Pixels>,
+    palette: TerminalPalette,
+    window: &mut Window,
+) -> (Bounds<Pixels>, PaintedText) {
+    let text: SharedString = text.to_string().into();
+    let run = TextRun {
+        len: text.len(),
+        font: base_font.clone(),
+        color: palette.foreground,
+        background_color: None,
+        underline: Some(UnderlineStyle {
+            thickness: px(1.),
+            color: Some(palette.foreground),
+            wavy: false,
+        }),
+        strikethrough: None,
+    };
+    let line = window
+        .text_system()
+        .shape_line(text, metrics.font_size, &[run], None);
+    let width = line.width.max(metrics.cell_width);
+    (
+        Bounds::new(cursor.origin, size(width, metrics.line_height)),
+        PaintedText {
+            origin: cursor.origin,
+            line,
+        },
+    )
 }
 
 fn glyph_at(snapshot: &Snapshot, line: usize, column: usize) -> Option<(char, Flags)> {

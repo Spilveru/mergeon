@@ -70,6 +70,7 @@ fn bind_ui_and_view_keys(cx: &mut gpui_kit::App) {
     mergeon_view_home::init(cx);
     mergeon_view_commits::init(cx);
     mergeon_view_changes::init(cx);
+    mergeon_view_terminal::init(cx);
 }
 
 /// Abre la ventana principal y hace que los avisos, confirmaciones y prompts

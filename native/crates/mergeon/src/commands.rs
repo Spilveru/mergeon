@@ -341,6 +341,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         ShortcutAction::ShowReflog,
     ),
     shortcut(
+        "toggle-terminal-panel",
+        "Toggle terminal panel",
+        NAVIGATION,
+        Lucide::SquareTerminal,
+        ShortcutAction::ToggleTerminal,
+    ),
+    shortcut(
         "operation-log",
         "Operation log",
         APPLICATION,
@@ -633,7 +640,8 @@ impl CommandSpec {
                 | A::CloseTab
                 | A::CloseRepository
                 | A::NextDocumentTab
-                | A::PreviousDocumentTab,
+                | A::PreviousDocumentTab
+                | A::ToggleTerminal,
             )
             | Command::OpenTerminal
             | Command::ShowInFolder

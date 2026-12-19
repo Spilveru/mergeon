@@ -701,6 +701,7 @@ impl AppModel {
             ShortcutAction::OpenCommandPalette | ShortcutAction::SwitchWorkspace => {}
             ShortcutAction::Undo => self.undo(cx).detach(),
             ShortcutAction::Redo => self.redo(cx).detach(),
+            ShortcutAction::ToggleTerminal => self.toggle_terminal(cx),
         }
     }
 

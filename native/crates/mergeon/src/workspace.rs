@@ -31,6 +31,21 @@ use mergeon_view_canvas::{CanvasView, CanvasViewEvent};
 use mergeon_view_changes::{ChangesMode, ChangesView};
 use mergeon_view_commits::{CommitsView, CommitsViewEvent, HistoricalFileTabView};
 use mergeon_view_sidebar::{Sidebar, SidebarResizer};
+use mergeon_view_terminal::{TerminalPanel, TerminalPanelEvent};
+
+/// Variables del entorno de Mergeon que no llegan al shell del panel de
+/// terminal: las del AppImage (y su canal de actualizaciones) y las de git
+/// que fijaría un hook desde el que se lanzó la app.
+const TERMINAL_ENV_REMOVE: &[&str] = &[
+    "APPIMAGE",
+    "APPDIR",
+    "OWD",
+    "ARGV0",
+    "APP_UPDATE_FEED_URL",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+];
 
 /// Alto de la barra de documentos.
 pub const DOCUMENT_BAR_HEIGHT: f32 = 32.0;
@@ -148,6 +163,12 @@ pub struct RepositoryWorkspaceView {
     panel_focus: FocusHandle,
     /// Última pestaña activa pintada, para soltar el foco al cambiar de vista.
     rendered_tab: Option<String>,
+    /// Panel de terminal, creado al abrirlo por primera vez. Al ocultarlo
+    /// sigue vivo (y sus shells también).
+    terminal: Option<Entity<TerminalPanel>>,
+    /// Si el panel estaba abierto en el último render (`None` antes del
+    /// primero): abrirlo da el foco al terminal, salvo al restaurar la sesión.
+    terminal_was_open: Option<bool>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -250,6 +271,8 @@ impl RepositoryWorkspaceView {
             scrolled_file_tab: None,
             panel_focus: cx.focus_handle().tab_stop(false),
             rendered_tab: None,
+            terminal: None,
+            terminal_was_open: None,
             _subscriptions: subscriptions,
         }
     }
@@ -334,6 +357,76 @@ impl RepositoryWorkspaceView {
         self._subscriptions.push(sub);
         self.canvas = Some(canvas.clone());
         canvas
+    }
+
+    fn ensure_terminal(
+        &mut self,
+        path: &str,
+        height: Option<f64>,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalPanel> {
+        if let Some(panel) = &self.terminal {
+            return panel.clone();
+        }
+        let env_remove = TERMINAL_ENV_REMOVE
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let height = height.map(|height| px(height as f32));
+        let panel = cx.new(|cx| TerminalPanel::new(path, height, env_remove, cx));
+        let repo_path = path.to_string();
+        let sub = cx.subscribe(
+            &panel,
+            move |this, _, event: &TerminalPanelEvent, cx| match event {
+                TerminalPanelEvent::Hide => this.model.update(cx, |model, cx| {
+                    model.set_terminal_open(&repo_path, false, cx)
+                }),
+                TerminalPanelEvent::Resized(height) => this.model.update(cx, |model, cx| {
+                    model.set_terminal_height(&repo_path, f64::from(f32::from(*height)), cx)
+                }),
+            },
+        );
+        self._subscriptions.push(sub);
+        self.terminal = Some(panel.clone());
+        panel
+    }
+
+    /// Abre o cierra el panel según el estado del repositorio: al abrirlo
+    /// arranca un shell si no hay ninguno y le da el foco; al cerrarlo, si el
+    /// foco estaba en el terminal, vuelve a la vista.
+    fn sync_terminal(
+        &mut self,
+        path: &str,
+        workspace: &RepositoryWorkspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TerminalPanel>> {
+        let open = workspace.terminal_open;
+        let was_open = self.terminal_was_open.replace(open);
+        if open {
+            let panel = self.ensure_terminal(path, workspace.terminal_height, cx);
+            if was_open != Some(true) {
+                let focus = was_open.is_some();
+                let panel_for_open = panel.clone();
+                cx.defer_in(window, move |_, window, cx| {
+                    panel_for_open.update(cx, |panel, cx| {
+                        panel.ensure_tab(window, cx);
+                        if focus {
+                            panel.focus_active(window, cx);
+                        }
+                    });
+                });
+            }
+            Some(panel)
+        } else {
+            if was_open == Some(true)
+                && let Some(panel) = &self.terminal
+                && panel.read(cx).contains_focus(window, cx)
+            {
+                window.focus(&self.panel_focus, cx);
+            }
+            None
+        }
     }
 
     fn file_panel(
@@ -1166,6 +1259,7 @@ impl Render for RepositoryWorkspaceView {
                     .child(self.sidebar.clone()),
             );
 
+        let terminal = self.sync_terminal(&path, &workspace, window, cx);
         let right = div()
             .flex()
             .flex_col()
@@ -1186,7 +1280,8 @@ impl Render for RepositoryWorkspaceView {
                     .overflow_hidden()
                     .track_focus(&self.panel_focus)
                     .child(panel),
-            );
+            )
+            .when_some(terminal, |right, terminal| right.child(terminal));
 
         div()
             .flex()

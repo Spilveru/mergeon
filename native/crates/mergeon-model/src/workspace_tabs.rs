@@ -338,6 +338,12 @@ pub struct RepositoryWorkspace {
     /// "Sign" de la caja de commit: firmar los commits de este repositorio.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub commit_sign: bool,
+    /// El panel de terminal está abierto en este repositorio.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_open: bool,
+    /// Alto del panel de terminal en píxeles; sin valor, el inicial.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_height: Option<f64>,
 }
 
 impl Default for RepositoryWorkspace {
@@ -351,6 +357,8 @@ impl Default for RepositoryWorkspace {
             selected_commit: None,
             commit_draft: String::new(),
             commit_sign: false,
+            terminal_open: false,
+            terminal_height: None,
         }
     }
 }
@@ -423,6 +431,14 @@ pub fn normalize_repository_workspace(value: &Value) -> RepositoryWorkspace {
             .get("commitSign")
             .and_then(Value::as_bool)
             .unwrap_or_default(),
+        terminal_open: value
+            .get("terminalOpen")
+            .and_then(Value::as_bool)
+            .unwrap_or_default(),
+        terminal_height: value
+            .get("terminalHeight")
+            .and_then(Value::as_f64)
+            .filter(|height| height.is_finite() && *height > 0.0),
     }
 }
 
@@ -1226,6 +1242,26 @@ mod tests {
         assert!(unset.get("commitSign").is_none());
         assert!(!normalize_repository_workspace(&json!({})).commit_sign);
         assert!(!normalize_repository_workspace(&json!({ "commitSign": "yes" })).commit_sign);
+    }
+
+    #[test]
+    fn keeps_the_terminal_panel_state_and_only_writes_it_when_set() {
+        let state = RepositoryWorkspace {
+            terminal_open: true,
+            terminal_height: Some(320.0),
+            ..Default::default()
+        };
+        let reloaded = reload(&state);
+        assert!(reloaded.terminal_open);
+        assert_eq!(reloaded.terminal_height, Some(320.0));
+
+        let unset = serde_json::to_value(RepositoryWorkspace::default()).unwrap();
+        assert!(unset.get("terminalOpen").is_none());
+        assert!(unset.get("terminalHeight").is_none());
+        let corrupt =
+            normalize_repository_workspace(&json!({ "terminalOpen": "yes", "terminalHeight": -4 }));
+        assert!(!corrupt.terminal_open);
+        assert_eq!(corrupt.terminal_height, None);
     }
 
     #[test]

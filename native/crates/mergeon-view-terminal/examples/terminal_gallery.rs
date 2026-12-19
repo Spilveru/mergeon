@@ -47,6 +47,7 @@ fn main() {
         .with_assets(mergeon_ui::Assets)
         .run(move |cx| {
             mergeon_ui::init(cx);
+            mergeon_view_terminal::init(cx);
             mergeon_ui::theme::apply(preference, cx);
 
             let bounds = Bounds::centered(None, size(px(1100.0), px(700.0)), cx);

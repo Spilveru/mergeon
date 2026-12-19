@@ -4346,6 +4346,7 @@ dependencies = [
  "mergeon-view-diff",
  "mergeon-view-home",
  "mergeon-view-sidebar",
+ "mergeon-view-terminal",
  "mergeon-view-toolbar",
  "regex",
  "serde",
@@ -4571,6 +4572,8 @@ dependencies = [
  "anyhow",
  "log",
  "polling",
+ "regex",
+ "rustix",
  "tempfile",
 ]
 
@@ -4746,6 +4749,7 @@ dependencies = [
  "log",
  "mergeon-terminal",
  "mergeon-ui",
+ "tempfile",
 ]
 
 [[package]]
