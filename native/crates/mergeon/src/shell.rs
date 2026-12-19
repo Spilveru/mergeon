@@ -2516,12 +2516,18 @@ impl AppShell {
             .bg(cx.theme().background)
             .border_color(cx.theme().border)
             .child(
+                // Fuera del flujo, a todo lo ancho de la barra. El contenedor de
+                // `TitleBar` es un `flex_1` sin `min-width: 0`: crecía hasta el
+                // ancho de todas las pestañas juntas, así que la tira nunca se
+                // desplazaba y "+", "▾", el log y Settings salían de la ventana
+                // (#27). Así la barra mide lo que la ventana y la tira encoge.
                 div()
+                    .absolute()
+                    .inset_0()
+                    // El margen que `TitleBar` le pone a su contenedor en
+                    // pantalla completa (no alcanza a un hijo absoluto).
+                    .when(window.is_fullscreen(), |row| row.pl_3())
                     .flex()
-                    .flex_1()
-                    .w_0()
-                    .min_w_0()
-                    .h_full()
                     .items_center()
                     .gap(px(4.))
                     .children(self.render_app_menu_bar())
@@ -2854,5 +2860,86 @@ mod tests {
         })
         .expect("ventana");
         assert_eq!(control_area_over(cx, window, "workspace-switcher"), None);
+    }
+
+    // #27: con muchos repositorios abiertos, la tira de pestañas crecía con
+    // ellos y empujaba fuera de la ventana "▾", el log de operaciones y
+    // Settings. La tira debe encogerse y desplazarse; los controles de la
+    // derecha, quedarse dentro de la ventana.
+    #[gpui_kit::test]
+    async fn many_repository_tabs_scroll_instead_of_pushing_title_bar_controls_off_screen(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (backend, events) = mergeon_app::testing::TestBackend::new().build();
+        let model = cx.update(|cx| {
+            crate::init_bindings(cx);
+            AppModel::init(backend, events, cx)
+        });
+        let paths: Vec<String> = (0..14)
+            .map(|index| format!("/tmp/a-rather-long-repository-name-{index:02}"))
+            .collect();
+        for path in &paths {
+            model
+                .update(cx, |model, cx| {
+                    model.add_repository(path, mergeon_app::AddRepository::default(), cx)
+                })
+                .await
+                .expect("repositorio");
+        }
+        let window = cx.update(|cx| {
+            let options = WindowOptions {
+                window_decorations: Some(WindowDecorations::Client),
+                window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                    point(px(0.), px(0.)),
+                    gpui_kit::size(px(900.), px(700.)),
+                ))),
+                ..TitleBar::window_options()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| AppShell::new(window, cx))
+            })
+            .expect("ventana de prueba")
+            .0
+        });
+        cx.run_until_parked();
+
+        for _ in 0..3 {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("ventana");
+            cx.run_until_parked();
+        }
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let width = window.viewport_size().width;
+            for id in [
+                "titlebar-open-repository",
+                "repository-tab-list",
+                "titlebar-operations-log",
+                "titlebar-settings",
+            ] {
+                let bounds = window.find(id).bounds();
+                assert!(
+                    bounds.left() >= px(0.) && bounds.right() <= width,
+                    "{id} fuera de la ventana ({width:?}): {bounds:?}"
+                );
+            }
+            // La tira se desplaza: la pestaña activa (la última abierta) se ve
+            // entera entre Home y "+", y la primera quedó a la izquierda.
+            let home = window.find("tab-home").bounds();
+            let plus = window.find("titlebar-open-repository").bounds();
+            let tab = |path: &str| {
+                window
+                    .find(SharedString::from(format!("tab-repo-{path}")))
+                    .bounds()
+            };
+            let active = tab(&paths[paths.len() - 1]);
+            assert!(
+                active.left() >= home.right() && active.right() <= plus.left(),
+                "activa {active:?} fuera de la tira (Home {home:?}, + {plus:?})"
+            );
+            assert!(tab(&paths[0]).right() <= home.right(), "no se desplazó");
+        })
+        .expect("ventana");
     }
 }

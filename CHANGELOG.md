@@ -5,6 +5,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+### Corregido
+
+- **Muchas pestañas de repositorio ya no sacan de la ventana los controles de la barra de título (#27):** con varios repositorios abiertos la tira de pestañas crecía con ellos y empujaba fuera de la ventana el botón *+*, la lista *▾* de repositorios abiertos, el log de operaciones y *Settings*, y la pestaña activa podía quedar fuera de vista. El contenedor de la barra de título (de gpui-component) crecía hasta el ancho de todas las pestañas juntas; ahora la fila de la barra mide lo que la ventana, la tira encoge y se desplaza con la rueda, la pestaña activa vuelve a quedar a la vista y los controles de la derecha siguen siempre alcanzables.
+
 ## [0.20.0] — 2026-12-11
 
 ### Añadido
