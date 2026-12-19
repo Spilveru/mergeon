@@ -104,6 +104,40 @@ pub struct AgentRecord {
     pub ts: u64,
 }
 
+/// Lo que se pinta de una sesión fuera de su pestaña (pestaña del
+/// repositorio, worktrees del sidebar y del Live Canvas).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentMark {
+    pub cwd: String,
+    pub state: AgentState,
+    /// "Claude Code needs your input: Permission: Bash".
+    pub text: String,
+}
+
+impl AgentMark {
+    /// `None` si no hay nada que mostrar: sesión en espera de un prompt, o
+    /// un fin o un error que ya se vio.
+    pub fn new(record: &AgentRecord, unseen: bool) -> Option<Self> {
+        let doing = match record.state {
+            AgentState::Working => "is working",
+            AgentState::NeedsInput => "needs your input",
+            AgentState::Finished if unseen => "finished",
+            AgentState::Error if unseen => "stopped with an error",
+            _ => return None,
+        };
+        let agent = record.agent.label();
+        let text = match &record.reason {
+            Some(reason) => format!("{agent} {doing}: {reason}"),
+            None => format!("{agent} {doing}"),
+        };
+        Some(Self {
+            cwd: record.cwd.clone(),
+            state: record.state,
+            text,
+        })
+    }
+}
+
 /// Id de la pestaña `n` de este proceso: `<pid>-<n>`. El pid separa las
 /// pestañas de dos instancias de la app que compartan directorio de datos.
 pub fn terminal_id(n: u64) -> String {
@@ -204,5 +238,31 @@ mod tests {
         let json = serde_json::to_string(&record).unwrap();
         assert!(json.contains("\"needs_input\""), "{json}");
         assert_eq!(serde_json::from_str::<AgentRecord>(&json).unwrap(), record);
+    }
+
+    #[test]
+    fn marks_show_work_waits_and_unseen_ends() {
+        let mut record = AgentRecord {
+            agent: AgentKind::Codex,
+            session: "s".into(),
+            state: AgentState::NeedsInput,
+            reason: Some("Approval requested: cargo test".into()),
+            cwd: "/w".into(),
+            terminal: None,
+            ts: 1,
+        };
+        assert_eq!(
+            AgentMark::new(&record, false).unwrap().text,
+            "Codex needs your input: Approval requested: cargo test"
+        );
+        record.state = AgentState::Finished;
+        record.reason = None;
+        assert!(AgentMark::new(&record, false).is_none());
+        assert_eq!(
+            AgentMark::new(&record, true).unwrap().text,
+            "Codex finished"
+        );
+        record.state = AgentState::Idle;
+        assert!(AgentMark::new(&record, true).is_none());
     }
 }

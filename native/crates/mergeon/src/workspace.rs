@@ -27,11 +27,12 @@ use mergeon_ui::menu::{MenuItem, MenuTriggerExt as _};
 use mergeon_ui::style::text;
 use mergeon_ui::{ActivePaletteExt, IconTone, Lucide, Radius};
 
+use mergeon_app::agents::TerminalRequest;
 use mergeon_view_canvas::{CanvasView, CanvasViewEvent};
 use mergeon_view_changes::{ChangesMode, ChangesView};
 use mergeon_view_commits::{CommitsView, CommitsViewEvent, HistoricalFileTabView};
 use mergeon_view_sidebar::{Sidebar, SidebarResizer};
-use mergeon_view_terminal::{AgentEnv, TabAgentStatus, TerminalPanel, TerminalPanelEvent};
+use mergeon_view_terminal::{AgentEnv, Launch, TabAgentStatus, TerminalPanel, TerminalPanelEvent};
 
 /// Variables del entorno de Mergeon que no llegan al shell del panel de
 /// terminal: las del AppImage (y su canal de actualizaciones) y las de git
@@ -233,6 +234,7 @@ impl RepositoryWorkspaceView {
                         }
                     }
                     mergeon_app::AppEvent::MutationRecorded { repo_id, .. }
+                    | mergeon_app::AppEvent::AgentTurnEnded { repo_id, .. }
                         if repo_id == &this.repo_id =>
                     {
                         if let Some(canvas) = &this.canvas {
@@ -244,7 +246,7 @@ impl RepositoryWorkspaceView {
             ),
             // Estado de los agentes de las pestañas del terminal.
             cx.observe_in(&model, window, |this: &mut Self, _, window, cx| {
-                this.sync_agent_statuses(window, cx)
+                this.sync_agents(window, cx)
             }),
             cx.observe_window_activation(window, |this: &mut Self, window, cx| {
                 if let Some(panel) = &this.terminal {
@@ -252,6 +254,11 @@ impl RepositoryWorkspaceView {
                 }
             }),
         ];
+        // Pedidos al terminal que llegaron antes de que existiera la vista
+        // (ir al agente que espera en un repositorio que no se había mostrado).
+        cx.defer_in(window, |this: &mut Self, window, cx| {
+            this.sync_agents(window, cx)
+        });
         let this = cx.weak_entity();
         cx.defer(move |cx| {
             this.update(cx, |this, cx| {
@@ -413,11 +420,52 @@ impl RepositoryWorkspaceView {
                 TerminalPanelEvent::TerminalGone(terminal) => this
                     .model
                     .update(cx, |model, cx| model.end_agent_terminal(terminal, cx)),
+                TerminalPanelEvent::TabOpened(terminal) => this.model.update(cx, |model, _| {
+                    model.register_agent_terminal(terminal, &repo_path)
+                }),
             },
         );
         self._subscriptions.push(sub);
         self.terminal = Some(panel.clone());
         panel
+    }
+
+    /// Atiende los pedidos al terminal de este repositorio y pasa el estado
+    /// de los agentes al panel y al Live Canvas.
+    fn sync_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .model
+            .read(cx)
+            .repository(&self.repo_id)
+            .map(|repo| repo.path.clone())
+        else {
+            return;
+        };
+        if self.model.read(cx).has_terminal_requests(&path) {
+            let requests = self
+                .model
+                .update(cx, |model, _| model.take_terminal_requests(&path));
+            let height = self.model.read(cx).terminal_height(&path);
+            let panel = self.ensure_terminal(&path, height, cx);
+            panel.update(cx, |panel, cx| {
+                for request in requests {
+                    match request {
+                        TerminalRequest::Open { cwd, agent } => {
+                            let launch = agent.map_or(Launch::Shell, Launch::Agent);
+                            panel.open_tab_in(launch, cwd.map(Into::into), window, cx);
+                        }
+                        TerminalRequest::Focus { terminal } => {
+                            panel.focus_terminal(&terminal, window, cx);
+                        }
+                    }
+                }
+            });
+        }
+        if let Some(canvas) = self.canvas.clone() {
+            let marks = self.model.read(cx).agent_marks();
+            canvas.update(cx, |canvas, cx| canvas.set_agent_marks(marks, cx));
+        }
+        self.sync_agent_statuses(window, cx);
     }
 
     /// Pasa al panel el estado de agente de cada una de sus pestañas.

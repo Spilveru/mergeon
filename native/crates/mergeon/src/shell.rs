@@ -124,24 +124,11 @@ struct RepositoryAgentMark {
 
 impl RepositoryAgentMark {
     fn for_repository(model: &AppModel, path: &str) -> Option<Self> {
-        use mergeon_agent::AgentState;
         let status = model.agent_attention_for_repository(path)?;
-        let record = status.record;
-        let doing = match record.state {
-            AgentState::Working => "is working",
-            AgentState::NeedsInput => "needs your input",
-            AgentState::Finished if status.unseen => "finished",
-            AgentState::Error if status.unseen => "stopped with an error",
-            _ => return None,
-        };
-        let agent = record.agent.label();
-        let text = match record.reason {
-            Some(reason) => format!("{agent} {doing}: {reason}"),
-            None => format!("{agent} {doing}"),
-        };
+        let mark = mergeon_agent::AgentMark::new(&status.record, status.unseen)?;
         Some(Self {
-            state: record.state,
-            text,
+            state: mark.state,
+            text: mark.text,
         })
     }
 
@@ -376,6 +363,7 @@ fn palette_action_uses_repository(action: &PaletteAction) -> bool {
                 | Command::DeleteWorkspace
                 | Command::PairRemoteMachine
                 | Command::OpenRemoteWatchSettings
+                | Command::GoToWaitingAgent
                 | Command::Pick(Picker::Workspace)
                 | Command::Shortcut(
                     A::OpenRepository

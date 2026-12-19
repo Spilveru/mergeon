@@ -78,6 +78,9 @@ pub enum AppEvent {
     ShortcutsChanged,
     /// Algo que solo puede hacer la ventana.
     Window(WindowRequest),
+    /// Un agente de un terminal terminó su turno (o falló) en `cwd`: lo que
+    /// muestran el Live Canvas y los worktrees del sidebar debe releerse.
+    AgentTurnEnded { repo_id: String, cwd: String },
 }
 
 struct GlobalAppModel(Entity<AppModel>);

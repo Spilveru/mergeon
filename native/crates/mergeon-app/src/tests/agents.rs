@@ -6,6 +6,8 @@ use gpui_kit::TestAppContext;
 use mergeon_agent::{AgentKind, AgentRecord, AgentState, spool, terminal_id};
 
 use super::support::{TestApp, TestRepo};
+use crate::AppEvent;
+use crate::agents::TerminalRequest;
 
 fn record(session: &str, state: AgentState, terminal: &str, cwd: &str, ts: u64) -> AgentRecord {
     AgentRecord {
@@ -176,4 +178,143 @@ async fn attention_without_focus_posts_a_system_notification(cx: &mut TestAppCon
         model.report_agent(record("n", AgentState::Finished, &own, "/w/app", 3), cx);
     });
     assert_eq!(cx.shown_system_notifications().len(), 1);
+}
+
+#[gpui_kit::test]
+async fn terminal_requests_open_the_panel_and_queue_tabs(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let repo = TestRepo::new();
+    app.open(&repo, cx).await;
+    let path = repo.path_string();
+
+    app.model.update(cx, |model, cx| {
+        assert!(!model.terminal_open(&path));
+        model.request_agent_terminal(AgentKind::Claude, cx);
+        model.request_terminal(&path, Some(format!("{path}-feature")), None, cx);
+    });
+    app.model.update(cx, |model, _| {
+        assert!(
+            model.terminal_open(&path),
+            "pedir una pestaña abre el panel"
+        );
+        assert_eq!(model.terminal_request_count(), 2);
+        assert_eq!(
+            model.take_terminal_requests(&path),
+            vec![
+                TerminalRequest::Open {
+                    cwd: None,
+                    agent: Some(AgentKind::Claude)
+                },
+                TerminalRequest::Open {
+                    cwd: Some(format!("{path}-feature")),
+                    agent: None
+                },
+            ]
+        );
+        assert!(model.take_terminal_requests(&path).is_empty());
+    });
+}
+
+/// Un agente en un worktree hermano (`/code/shop-feature` no está dentro de
+/// `/code/shop`) cuenta para el repositorio de su panel; al terminar el turno
+/// se relee el repositorio y se avisa a las vistas.
+#[gpui_kit::test]
+async fn sibling_worktree_agents_count_for_their_panel_repository(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let repo = TestRepo::new();
+    let repo_id = app.open(&repo, cx).await;
+    let dir = tempfile::tempdir().unwrap();
+    start(&app, dir.path(), cx);
+    let path = repo.path_string();
+    let worktree = format!("{path}-feature");
+    let terminal = terminal_id(905);
+
+    app.model.update(cx, |model, cx| {
+        model.register_agent_terminal(&terminal, &path);
+        model.report_agent(
+            record("w", AgentState::Working, &terminal, &worktree, 1),
+            cx,
+        );
+    });
+    let attention = app
+        .model
+        .read_with(cx, |model, _| model.agent_attention_for_repository(&path))
+        .expect("el agente del worktree cuenta para el repositorio");
+    assert_eq!(attention.record.session, "w");
+
+    let marks = app.model.read_with(cx, |model, _| {
+        model.agent_attention_for_worktrees(&[path.clone(), worktree.clone()])
+    });
+    assert_eq!(marks.len(), 1);
+    assert!(marks.contains_key(&worktree));
+
+    app.model.update(cx, |model, cx| {
+        model.report_agent(
+            record("w", AgentState::Finished, &terminal, &worktree, 2),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        app.events().iter().any(|event| matches!(
+            event,
+            AppEvent::AgentTurnEnded { repo_id: id, cwd } if *id == repo_id && *cwd == worktree
+        )),
+        "{:?}",
+        app.events()
+    );
+}
+
+#[gpui_kit::test]
+async fn going_to_the_waiting_agent_selects_its_repository_and_tab(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let first = TestRepo::new();
+    let second = TestRepo::new();
+    app.open(&first, cx).await;
+    app.open(&second, cx).await;
+    let dir = tempfile::tempdir().unwrap();
+    start(&app, dir.path(), cx);
+    let first_path = first.path_string();
+    let waiting = terminal_id(906);
+    let working = terminal_id(907);
+
+    assert!(
+        !app.model
+            .update(cx, |model, cx| model.focus_waiting_agent(cx))
+    );
+    app.model.update(cx, |model, cx| {
+        model.register_agent_terminal(&waiting, &first_path);
+        model.register_agent_terminal(&working, &second.path_string());
+        model.report_agent(
+            record("a", AgentState::NeedsInput, &waiting, &first_path, 1),
+            cx,
+        );
+        model.report_agent(
+            record("b", AgentState::Working, &working, &second.path_string(), 2),
+            cx,
+        );
+    });
+    let status = app
+        .model
+        .read_with(cx, |model, _| model.waiting_agent())
+        .unwrap();
+    assert_eq!(status.record.session, "a", "trabajar no es esperar");
+
+    assert!(
+        app.model
+            .update(cx, |model, cx| model.focus_waiting_agent(cx))
+    );
+    app.model.update(cx, |model, _| {
+        assert_eq!(
+            model.active_repository().map(|repo| repo.path.clone()),
+            Some(first_path.clone())
+        );
+        assert!(model.terminal_open(&first_path));
+        assert_eq!(
+            model.take_terminal_requests(&first_path),
+            vec![TerminalRequest::Focus {
+                terminal: waiting.clone()
+            }]
+        );
+    });
 }

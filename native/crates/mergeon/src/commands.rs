@@ -71,6 +71,12 @@ pub enum Command {
     PairRemoteMachine,
     /// Abre Settings en la sección Remote Watch.
     OpenRemoteWatchSettings,
+    /// Una pestaña del panel de terminal con el agente, en el repositorio
+    /// activo.
+    NewAgentTerminal(mergeon_agent::AgentKind),
+    /// Lleva a la pestaña de terminal del agente que más reclama atención
+    /// (en el repositorio que sea).
+    GoToWaitingAgent,
 }
 
 /// Los comandos de la paleta que son una entrada de menú del sidebar.
@@ -347,6 +353,27 @@ pub const COMMANDS: &[CommandSpec] = &[
         Lucide::SquareTerminal,
         ShortcutAction::ToggleTerminal,
     ),
+    spec(
+        "new-claude-code-terminal",
+        "New Claude Code terminal",
+        NAVIGATION,
+        Lucide::Sparkles,
+        Command::NewAgentTerminal(mergeon_agent::AgentKind::Claude),
+    ),
+    spec(
+        "new-codex-terminal",
+        "New Codex terminal",
+        NAVIGATION,
+        Lucide::Bot,
+        Command::NewAgentTerminal(mergeon_agent::AgentKind::Codex),
+    ),
+    spec(
+        "go-to-waiting-agent",
+        "Go to waiting agent",
+        NAVIGATION,
+        Lucide::BellRing,
+        Command::GoToWaitingAgent,
+    ),
     shortcut(
         "operation-log",
         "Operation log",
@@ -561,6 +588,8 @@ pub struct CommandContext {
     pub workspace_count: usize,
     /// Hay un workspace personalizado activo (no "All").
     pub has_active_workspace: bool,
+    /// Un agente de un terminal espera (te necesita, o terminó sin verse).
+    pub has_waiting_agent: bool,
 }
 
 impl CommandContext {
@@ -581,6 +610,7 @@ impl CommandContext {
             }),
             workspace_count: model.workspaces().len(),
             has_active_workspace: model.active_workspace_id().is_some(),
+            has_waiting_agent: model.waiting_agent().is_some(),
         }
     }
 }
@@ -644,10 +674,12 @@ impl CommandSpec {
                 | A::ToggleTerminal,
             )
             | Command::OpenTerminal
+            | Command::NewAgentTerminal(_)
             | Command::ShowInFolder
             | Command::OpenLiveCanvas
             | Command::Scope(PaletteScope::Files) => needs_repository(),
             Command::PairRemoteMachine | Command::OpenRemoteWatchSettings => true,
+            Command::GoToWaitingAgent => context.has_waiting_agent,
             Command::Shortcut(A::NextRepositoryTab | A::PreviousRepositoryTab) => {
                 context.repository_count > 0
             }
@@ -736,6 +768,12 @@ pub fn run(command: Command, model: &Entity<AppModel>, cx: &mut App) {
             }
         }
         Command::OpenTerminal => model.handle_open_terminal(cx).detach(),
+        Command::NewAgentTerminal(agent) => model.request_agent_terminal(agent, cx),
+        Command::GoToWaitingAgent => {
+            if !model.focus_waiting_agent(cx) {
+                model.notify_info("No agent is waiting for you.", cx);
+            }
+        }
         Command::ShowInFolder => model.handle_open_explorer(cx).detach(),
         Command::ToggleTheme => model.toggle_theme(cx).detach(),
         Command::GoHome => model.show_home_tab(cx),
@@ -869,11 +907,21 @@ mod tests {
             can_redo: false,
             workspace_count: 0,
             has_active_workspace: false,
+            has_waiting_agent: false,
         };
         let idle = CommandContext {
             repository_idle: true,
             ..busy
         };
+        // Los agentes del terminal: lanzar pide un repositorio; ir al que
+        // espera, solo que alguno espere (esté en el repositorio que esté).
+        assert!(!find("new-claude-code-terminal").available(none));
+        assert!(find("new-codex-terminal").available(busy));
+        assert!(!find("go-to-waiting-agent").available(idle));
+        assert!(find("go-to-waiting-agent").available(CommandContext {
+            has_waiting_agent: true,
+            ..none
+        }));
         assert!(!find("fetch").available(none));
         assert!(!find("fetch").available(busy));
         assert!(find("fetch").available(idle));

@@ -61,6 +61,8 @@ pub enum TerminalPanelEvent {
     Seen(String),
     /// La pestaña se cerró o su agente ya no corre: su estado sobra.
     TerminalGone(String),
+    /// Se abrió una pestaña (su id).
+    TabOpened(String),
 }
 
 /// Qué abre una pestaña nueva.
@@ -121,6 +123,8 @@ struct Tab {
     /// Id de la pestaña para los agentes ([`ENV_TERMINAL`]).
     terminal_id: String,
     launch: Launch,
+    /// Carpeta del shell: la del repositorio o la de un worktree.
+    cwd: PathBuf,
     view: Entity<TerminalView>,
     _subscription: Subscription,
 }
@@ -304,8 +308,21 @@ impl TerminalPanel {
     /// Abre una pestaña con el shell del usuario y, si es de un agente, le
     /// escribe el comando que lo lanza.
     pub fn open_tab(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab_in(launch, None, window, cx);
+    }
+
+    /// Como [`Self::open_tab`], en otra carpeta (un worktree del repositorio).
+    /// Devuelve el id de la pestaña.
+    pub fn open_tab_in(
+        &mut self,
+        launch: Launch,
+        cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
         let terminal_id = mergeon_agent::terminal_id(NEXT_TERMINAL.fetch_add(1, Ordering::Relaxed));
-        let mut options = TerminalOptions::new(self.cwd.clone());
+        let cwd = cwd.unwrap_or_else(|| self.cwd.clone());
+        let mut options = TerminalOptions::new(cwd.clone());
         options.program = self.program.clone();
         options.args = self.args.clone();
         options.env_remove = self.env_remove.clone();
@@ -333,14 +350,35 @@ impl TerminalPanel {
         });
         self.tabs.push(Tab {
             id,
-            terminal_id,
+            terminal_id: terminal_id.clone(),
             launch,
+            cwd,
             view,
             _subscription: subscription,
         });
         self.active = self.tabs.len() - 1;
         self.focus_active(window, cx);
+        cx.emit(TerminalPanelEvent::TabOpened(terminal_id.clone()));
         cx.notify();
+        terminal_id
+    }
+
+    /// Activa y enfoca la pestaña con ese id; `false` si no está en este panel.
+    pub fn focus_terminal(
+        &mut self,
+        terminal_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.terminal_id == terminal_id)
+        else {
+            return false;
+        };
+        self.activate(index, window, cx);
+        true
     }
 
     fn handle_view_event(
@@ -354,6 +392,7 @@ impl TerminalPanel {
             return;
         };
         let terminal_id = tab.terminal_id.clone();
+        let tab_cwd = tab.cwd.clone();
         let codex_tab = tab.launch == Launch::Agent(AgentKind::Codex);
         match event {
             TerminalViewEvent::Exited(_) => self.remove_tab(id, window, cx),
@@ -369,7 +408,7 @@ impl TerminalPanel {
             }
             TerminalViewEvent::Notification { title, body } if codex_tab => {
                 let (state, reason) = codex::classify(title.as_deref(), body);
-                self.emit_codex(terminal_id, state, reason, cx);
+                self.emit_codex(terminal_id, &tab_cwd, state, reason, cx);
             }
             TerminalViewEvent::InputSubmitted if codex_tab => {
                 // Enter con Codex en primer plano: empieza (o sigue) un turno.
@@ -384,7 +423,7 @@ impl TerminalPanel {
                     .get(&terminal_id)
                     .is_some_and(|status| status.state == AgentState::Working);
                 if running && !already {
-                    self.emit_codex(terminal_id, AgentState::Working, None, cx);
+                    self.emit_codex(terminal_id, &tab_cwd, AgentState::Working, None, cx);
                 }
             }
             TerminalViewEvent::Notification { .. }
@@ -396,6 +435,7 @@ impl TerminalPanel {
     fn emit_codex(
         &self,
         terminal_id: String,
+        cwd: &std::path::Path,
         state: AgentState,
         reason: Option<String>,
         cx: &mut Context<Self>,
@@ -405,7 +445,7 @@ impl TerminalPanel {
             session: format!("codex-{terminal_id}"),
             state,
             reason,
-            cwd: self.cwd.to_string_lossy().into_owned(),
+            cwd: cwd.to_string_lossy().into_owned(),
             terminal: Some(terminal_id),
             ts: mergeon_agent::now_ms(),
         }));

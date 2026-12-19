@@ -194,6 +194,41 @@ async fn agent_tabs_carry_their_id_and_report_state(cx: &mut TestAppContext) {
             && text.lines().any(|line| line.trim_end() == "spool-ok")
     });
 
+    // 1b. Una pestaña en otra carpeta (un worktree): su shell arranca ahí.
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir(&worktree).unwrap();
+    std::fs::write(worktree.join("marker-in-worktree"), "").unwrap();
+    let worktree_tab = window
+        .update(cx, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.open_tab_in(Launch::Shell, Some(worktree.clone()), window, cx)
+            })
+        })
+        .unwrap();
+    wait_for_screen(&panel, cx, "el prompt del worktree", |text| {
+        text.contains('$')
+    });
+    window
+        .update(cx, |_, window, cx| {
+            window.input("ls", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+    wait_for_screen(&panel, cx, "el contenido del worktree", |text| {
+        text.lines()
+            .any(|line| line.trim_end() == "marker-in-worktree")
+    });
+    assert!(
+        events
+            .borrow()
+            .contains(&TerminalPanelEvent::TabOpened(worktree_tab.clone()))
+    );
+    assert!(
+        events
+            .borrow()
+            .contains(&TerminalPanelEvent::TabOpened(shell_tab.clone()))
+    );
+
     // 2. Un agente con estado y el shell sin nada en primer plano: se fue.
     window
         .update(cx, |_, window, cx| {

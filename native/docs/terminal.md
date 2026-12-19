@@ -166,8 +166,58 @@ Pendiente tras la fase 2:
   aviso de agente desaparecido.
 - Codex queda «trabajando» si se pulsa Enter sin mandar un turno (no hay
   señal de que no empezó).
-- Paleta («Nueva terminal de Claude Code», «Ir al agente que espera») y el
-  resto de la fase 3.
+- ~~Paleta y el resto de la fase 3~~: hecho en la fase 3.
+
+## Estado de la fase 3 (integración con worktrees, Canvas y paleta, 2026-12-19)
+
+- **Terminal y agente en un worktree.** El menú de cada worktree del sidebar
+  tiene «Open terminal here», «Open Claude Code here» y «Open Codex here»: una
+  pestaña del panel del repositorio con el shell en la carpeta del worktree
+  (`TerminalPanel::open_tab_in`). El flujo de la aceptación queda así: *New
+  worktree…* → clic derecho → *Open Claude Code here* → el punto ámbar avisa del
+  permiso → al terminar, el worktree muestra sus cambios en el sidebar y en el
+  Live Canvas (clic en su tarjeta: diff de la rama).
+- **Pedidos al panel por el modelo.** La paleta, el sidebar y "ir al agente"
+  no tocan vistas: `AppModel::request_terminal` / `focus_waiting_agent` dejan un
+  `TerminalRequest` (abrir un shell o un agente en una carpeta, o enfocar una
+  pestaña) y abren el panel; la vista del repositorio los recoge al observar
+  el modelo (también al crearse).
+- **Cada pestaña sabe de qué repositorio es** (`register_agent_terminal`, al
+  abrirse): un agente en un worktree hermano (`/code/shop-feature` no está
+  dentro de `/code/shop`) cuenta para el repositorio de su panel, no solo por
+  prefijo del `cwd`.
+- **Dónde se ve, además de la fase 2.** Robot del color del estado en la fila
+  del worktree del sidebar y en su tarjeta del Live Canvas (normal y compacta),
+  con el motivo en el tooltip. Cada sesión cuenta para el worktree más interno
+  que contiene su `cwd` (`agent_attention_for_worktrees`); la regla de qué se
+  muestra es una sola (`mergeon_agent::AgentMark`) para la pestaña del
+  repositorio, el sidebar y el Canvas.
+- **Refresco al terminar un turno.** Al pasar a terminado o error se relee el
+  repositorio de la sesión (con HEAD y ramas: el agente pudo hacer commit) y se
+  emite `AppEvent::AgentTurnEnded`: el Live Canvas se refresca y el sidebar
+  relee si sus worktrees tienen cambios. El vigilante de archivos solo mira el
+  repositorio activo; esto cubre los demás y los worktrees.
+- **Paleta:** «New Claude Code terminal», «New Codex terminal» (repositorio
+  activo) y «Go to waiting agent» (la sesión que te necesita o que terminó sin
+  verse, en el repositorio que sea: lo activa, abre el panel y enfoca la
+  pestaña).
+- **Verificado en la app (Xvfb):** menú del worktree → terminal en su carpeta
+  (una sola pestaña); con un estado inyectado por el hook real, robot ámbar en
+  la fila del worktree, en la pestaña del repositorio y en la tarjeta del
+  Canvas, y verde tras `Stop` con el foco fuera del terminal; un archivo creado
+  durante el turno aparece en el worktree (punto y «1f» en el Canvas) al llegar
+  `Stop`. Tests: 3 más de `AppModel` (pedidos, worktree hermano + fin de turno,
+  ir al agente que espera), el menú de worktrees, disponibilidad de los
+  comandos y la pestaña en otra carpeta en la prueba de interfaz del panel.
+
+Pendiente tras la fase 3:
+
+- *New worktree…* no ofrece lanzar el agente en el mismo paso (hoy: crear y
+  luego *Open Claude Code here*).
+- Hacer clic en la notificación del sistema no lleva todavía a la pestaña
+  (la paleta sí: «Go to waiting agent»).
+- Las tarjetas del Canvas no tienen menú contextual; el terminal en un worktree
+  se abre desde el sidebar.
 
 ## Arquitectura
 
@@ -252,8 +302,10 @@ resuelve cada `cwd` a su repositorio y publica el estado a las vistas.
 - Live Canvas y sección Worktrees del sidebar: punto en el hub del worktree.
 - Notificación de escritorio (`desktop_notifications.rs`) para NeedsInput y
   Finished, solo sin foco.
-- Paleta: "Ir al agente que espera", "Nuevo worktree + lanzar Claude".
-- Al llegar `Stop`, refresco inmediato de Local Changes.
+- Paleta: "Go to waiting agent", "New Claude Code terminal", "New Codex
+  terminal" (fase 3).
+- Al llegar `Stop`, refresco inmediato del repositorio, el Canvas y los
+  worktrees del sidebar (fase 3).
 
 ## Remote Watch (protocolo v3)
 

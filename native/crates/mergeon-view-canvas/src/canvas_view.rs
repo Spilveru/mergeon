@@ -379,6 +379,9 @@ pub struct CanvasView {
     inspector: Option<InspectorPanel>,
     inspector_tab: ChangesInspectorTab,
     selected_worktree: Option<String>,
+    /// Sesiones de agentes de los terminales: un robot en el worktree donde
+    /// corre cada una.
+    agent_marks: Vec<mergeon_agent::AgentMark>,
     worktree_tree_for: Option<String>,
     worktree_tree_state: WorktreeTreeState,
     selected_base_ref: Option<String>,
@@ -467,6 +470,7 @@ impl CanvasView {
             inspector: None,
             inspector_tab: ChangesInspectorTab::WorkingTree,
             selected_worktree: None,
+            agent_marks: Vec::new(),
             worktree_tree_for: None,
             worktree_tree_state: WorktreeTreeState::Idle,
             selected_base_ref: None,
@@ -2993,6 +2997,35 @@ impl CanvasView {
             .into_any_element()
     }
 
+    /// Las sesiones de agentes de los terminales (la vista del repositorio
+    /// las pasa cuando cambian).
+    pub fn set_agent_marks(
+        &mut self,
+        marks: Vec<mergeon_agent::AgentMark>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_marks != marks {
+            self.agent_marks = marks;
+            cx.notify();
+        }
+    }
+
+    /// La sesión más urgente del worktree: las que corren dentro de su
+    /// carpeta y no dentro de otro worktree anidado en ella.
+    fn agent_mark_for_worktree(&self, path: &str) -> Option<&mergeon_agent::AgentMark> {
+        let badges = &self.scene.worktree_badges;
+        self.agent_marks
+            .iter()
+            .filter(|mark| {
+                let cwd = std::path::Path::new(&mark.cwd);
+                cwd.starts_with(path)
+                    && !badges
+                        .iter()
+                        .any(|other| other.path.len() > path.len() && cwd.starts_with(&other.path))
+            })
+            .max_by_key(|mark| mark.state.urgency())
+    }
+
     fn render_worktree_badge_card(
         &self,
         wt: &WorktreeBadgeNode,
@@ -3000,6 +3033,27 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = *cx.palette();
+        let agent = self.agent_mark_for_worktree(&wt.path).map(|mark| {
+            let color: Hsla = match mark.state {
+                mergeon_agent::AgentState::NeedsInput => palette.warning.into(),
+                mergeon_agent::AgentState::Finished => palette.success.into(),
+                mergeon_agent::AgentState::Error => palette.destructive.into(),
+                _ => palette.info.into(),
+            };
+            (color, mark.text.clone())
+        });
+        let agent_line = agent
+            .as_ref()
+            .map(|(_, text)| format!("\n{text}"))
+            .unwrap_or_default();
+        let agent_icon = |size: f32| {
+            agent.as_ref().map(|(color, _)| {
+                mergeon_ui::icon(Lucide::Bot)
+                    .size(px(size))
+                    .text_color(*color)
+                    .flex_shrink_0()
+            })
+        };
         let is_clean = wt.is_clean();
         let accent: Hsla = if is_clean {
             palette.info.into()
@@ -3045,7 +3099,7 @@ impl CanvasView {
                 .justify_between()
                 .gap(px(5.0))
                 .tooltip(mergeon_ui::tooltip(format!(
-                    "Worktree: {}\nBranch: {}\nClick to inspect changes & branch diff",
+                    "Worktree: {}\nBranch: {}{agent_line}\nClick to inspect changes & branch diff",
                     wt.path, branch_label
                 )))
                 .on_mouse_down(
@@ -3091,6 +3145,7 @@ impl CanvasView {
                         .text_color(palette.text_1)
                         .child(primary_title),
                 )
+                .children(agent_icon(10.0))
                 .child(
                     div()
                         .flex_shrink_0()
@@ -3150,7 +3205,7 @@ impl CanvasView {
             .justify_between()
             .gap(px(3.0))
             .tooltip(mergeon_ui::tooltip(format!(
-                "Worktree: {}\nBranch: {}\nClick to inspect changes & branch diff",
+                "Worktree: {}\nBranch: {}{agent_line}\nClick to inspect changes & branch diff",
                 wt.path, branch_label
             )))
             .on_mouse_down(
@@ -3202,7 +3257,8 @@ impl CanvasView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.text_1)
                                     .child(primary_title),
-                            ),
+                            )
+                            .children(agent_icon(12.0)),
                     )
                     .child(
                         div()

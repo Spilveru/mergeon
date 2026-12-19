@@ -128,6 +128,12 @@ pub enum SidebarCommand {
     UnlockWorktree(String),
     CopyWorktreePath(String),
     PruneWorktrees,
+    /// Una pestaña del panel de terminal en la carpeta del worktree: un shell
+    /// o un agente.
+    WorktreeTerminal {
+        path: String,
+        agent: Option<mergeon_agent::AgentKind>,
+    },
 }
 
 /// Una entrada de menú contextual, o un separador.
