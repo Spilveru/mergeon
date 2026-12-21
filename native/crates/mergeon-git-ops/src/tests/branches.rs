@@ -247,21 +247,26 @@ fn fast_forwards_the_current_branch_to_its_upstream() {
     run_git(&repo_path, &["checkout", "-b", "ahead"]);
     let tip = commit_file(&repo_path, "ahead\n", "ahead change");
 
+    // Sin estar en `main`: se mueve la rama sin cambiar de rama.
     let not_current = fast_forward_branch_operation(&repo_path, "main", "ahead");
-    assert!(!not_current.success);
-    assert_eq!(not_current.outcome, Outcome::Blocked);
-    assert_eq!(not_current.code, Code::BranchNotCheckedOut);
-    assert_eq!(
-        not_current.message,
-        "Switch to main before fast-forwarding it."
-    );
+    assert!(not_current.success, "{}", not_current.message);
+    assert_eq!(not_current.outcome, Outcome::Completed);
+    assert_eq!(not_current.message, "Fast-forwarded main to ahead.");
     assert_eq!(not_current.remote.as_deref(), Some("ahead"));
+    assert_eq!(run_git(&repo_path, &["rev-parse", "main"]).trim(), tip);
+    assert_eq!(head(&repo_path), tip);
+    assert_eq!(
+        get_structured_status(&repo_path)
+            .unwrap()
+            .current
+            .as_deref(),
+        Some("ahead")
+    );
 
     run_git(&repo_path, &["checkout", "main"]);
     let moved = fast_forward_branch_operation(&repo_path, "main", "ahead");
     assert!(moved.success, "{}", moved.message);
-    assert_eq!(moved.outcome, Outcome::Completed);
-    assert_eq!(moved.message, "Fast-forwarded main to ahead.");
+    assert_eq!(moved.outcome, Outcome::Noop);
     assert_eq!(head(&repo_path), tip);
 
     let again = fast_forward_branch_operation(&repo_path, "main", "ahead");
@@ -286,6 +291,88 @@ fn fast_forward_fails_when_the_branches_diverged() {
     assert!(!result.success);
     assert_eq!(result.outcome, Outcome::Failed);
     assert_eq!(result.code, Code::GitError);
+}
+
+#[test]
+fn fast_forward_of_an_inactive_branch_fails_when_diverged_or_missing() {
+    let fixture = create_diverged_repository();
+    // Queda en `main`: `feature` está inactiva y divergió.
+    let before = run_git(&fixture.repo_path, &["rev-parse", "feature"])
+        .trim()
+        .to_string();
+
+    let diverged = fast_forward_branch_operation(&fixture.repo_path, "feature", "main");
+    assert!(!diverged.success);
+    assert_eq!(diverged.outcome, Outcome::Failed);
+    assert_eq!(diverged.code, Code::GitError);
+    assert!(
+        diverged.message.contains("diverged"),
+        "{}",
+        diverged.message
+    );
+    assert_eq!(
+        run_git(&fixture.repo_path, &["rev-parse", "feature"]).trim(),
+        before
+    );
+
+    let missing_upstream =
+        fast_forward_branch_operation(&fixture.repo_path, "feature", "no-such-ref");
+    assert!(!missing_upstream.success);
+    assert_eq!(missing_upstream.outcome, Outcome::Blocked);
+    assert_eq!(missing_upstream.code, Code::GitError);
+    assert_eq!(
+        missing_upstream.message,
+        "Upstream 'no-such-ref' does not exist."
+    );
+
+    let missing_branch =
+        fast_forward_branch_operation(&fixture.repo_path, "no-such-branch", "main");
+    assert!(!missing_branch.success);
+    assert_eq!(missing_branch.outcome, Outcome::Blocked);
+    assert_eq!(
+        missing_branch.message,
+        "Branch 'no-such-branch' does not exist."
+    );
+}
+
+#[test]
+fn fast_forward_refuses_a_branch_checked_out_in_a_worktree() {
+    let (root, repo_path) = create_repository();
+    run_git(&repo_path, &["checkout", "-b", "feature"]);
+    let feature_tip = commit_file(&repo_path, "feature\n", "feature change");
+    run_git(&repo_path, &["checkout", "-b", "ahead"]);
+    commit_file(&repo_path, "ahead\n", "ahead change");
+    run_git(&repo_path, &["checkout", "main"]);
+    let worktree = root.path().join("wt-feature");
+    run_git(
+        &repo_path,
+        &["worktree", "add", worktree.to_str().unwrap(), "feature"],
+    );
+
+    let result = fast_forward_branch_operation(&repo_path, "feature", "ahead");
+
+    assert!(!result.success);
+    assert_eq!(result.outcome, Outcome::Blocked);
+    assert_eq!(result.code, Code::BranchInOtherWorktree);
+    assert!(
+        result
+            .message
+            .contains("already checked out in the worktree at"),
+        "{}",
+        result.message
+    );
+    assert!(
+        result
+            .message
+            .contains(&worktree.to_string_lossy().replace('\\', "/"))
+            || result.message.contains(worktree.to_str().unwrap()),
+        "{}",
+        result.message
+    );
+    assert_eq!(
+        run_git(&repo_path, &["rev-parse", "feature"]).trim(),
+        feature_tip
+    );
 }
 
 #[test]

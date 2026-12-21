@@ -10,7 +10,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::exec::{OperationError, OperationOutcome, exec_checked, git};
+use mergeon_gitcmd::Git;
+
+use crate::exec::{OperationError, OperationOutcome, exec_checked, git, raw};
 use crate::messages::{clean_message, js_trim};
 use crate::results::{
     MutationExtra, MutationPayload, build_mutation_error_result, finalize_mutation_result,
@@ -51,6 +53,24 @@ pub fn branch_in_other_worktree_message(branch: &str, path: &str) -> String {
         "Branch '{branch}' is already checked out in the worktree at {path}. A branch can only be \
          checked out in one worktree: open that worktree, or check out another branch here."
     )
+}
+
+/// Ruta del worktree que tiene `branch` desprotegida, si alguno.
+pub(crate) fn checked_out_branch_worktree(
+    git: &Git,
+    branch: &str,
+) -> OperationOutcome<Option<String>> {
+    let output = raw(git, &["worktree", "list", "--porcelain", "-z"])?;
+    let wanted = format!("branch refs/heads/{branch}");
+    let mut path = String::new();
+    for token in output.split('\0') {
+        if let Some(rest) = token.strip_prefix("worktree ") {
+            path = rest.to_string();
+        } else if token == wanted {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 
 fn short_name(path: &str) -> &str {

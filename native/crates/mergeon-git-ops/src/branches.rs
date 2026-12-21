@@ -11,6 +11,7 @@ use crate::results::{
     finalize_mutation_result, non_empty, require_args, safe_get_status,
 };
 use crate::types::{Code, MutationResult, Operation, Outcome};
+use crate::worktrees::checked_out_branch_worktree;
 
 /// `checkoutOperation`: cambia a una rama, o a un commit con HEAD desanclado.
 pub fn checkout_operation(repo_path: &Path, reference: &str) -> MutationResult {
@@ -400,7 +401,21 @@ pub fn delete_branch_operation(repo_path: &Path, branch_name: &str) -> MutationR
     }
 }
 
-/// `fastForwardBranchOperation`: avanza la rama actual hasta su upstream.
+fn rev_parse_commit(git: &mergeon_gitcmd::Git, revision: &str) -> Option<String> {
+    let target = format!("{revision}^{{commit}}");
+    let output = git
+        .exec(["rev-parse", "--verify", "--quiet", target.as_str()])
+        .ok()?;
+    output
+        .success()
+        .then(|| js_trim(&output.stdout_text()).to_string())
+        .filter(|sha| !sha.is_empty())
+}
+
+/// `fastForwardBranchOperation`: avanza una rama hasta su upstream. La actual
+/// se fusiona (`merge --ff-only`, que actualiza el working tree); otra se
+/// mueve con `update-ref` si es ancestro del upstream y ningún worktree la
+/// tiene desprotegida.
 pub fn fast_forward_branch_operation(
     repo_path: &Path,
     branch_name: &str,
@@ -433,11 +448,79 @@ pub fn fast_forward_branch_operation(
         let current_branch = normalize_branch_name(status.current.as_deref());
 
         if current_branch.as_deref() != Some(target_branch.as_str()) {
-            return Ok(MutationPayload::failure(
+            reject_option_like_arg(&target_branch, "branch name")?;
+            reject_option_like_arg(&upstream, "upstream")?;
+            let reference = format!("refs/heads/{target_branch}");
+            let Some(target_oid) = rev_parse_commit(&git, &reference) else {
+                return Ok(MutationPayload::failure(
+                    Operation::FastForwardBranch,
+                    Outcome::Blocked,
+                    Code::GitError,
+                    format!("Branch '{target_branch}' does not exist."),
+                ));
+            };
+            let Some(upstream_oid) = rev_parse_commit(&git, &upstream) else {
+                return Ok(MutationPayload::failure(
+                    Operation::FastForwardBranch,
+                    Outcome::Blocked,
+                    Code::GitError,
+                    format!("Upstream '{upstream}' does not exist."),
+                ));
+            };
+            if target_oid == upstream_oid {
+                return Ok(MutationPayload::new(
+                    true,
+                    Operation::FastForwardBranch,
+                    Outcome::Noop,
+                    Code::AlreadyUpToDate,
+                    format!("{target_branch} is already up to date with {upstream}."),
+                ));
+            }
+            if let Some(path) = checked_out_branch_worktree(&git, &target_branch)? {
+                return Ok(MutationPayload::failure(
+                    Operation::FastForwardBranch,
+                    Outcome::Blocked,
+                    Code::BranchInOtherWorktree,
+                    format!(
+                        "Branch '{target_branch}' is already checked out in the worktree at \
+                         {path}. Fast-forward it from that worktree instead."
+                    ),
+                ));
+            }
+            let is_ancestor = git
+                .exec([
+                    "merge-base",
+                    "--is-ancestor",
+                    target_oid.as_str(),
+                    upstream_oid.as_str(),
+                ])?
+                .success();
+            if !is_ancestor {
+                return Ok(MutationPayload::failure(
+                    Operation::FastForwardBranch,
+                    Outcome::Failed,
+                    Code::GitError,
+                    format!(
+                        "Cannot fast-forward '{target_branch}' to '{upstream}': the branches \
+                         have diverged."
+                    ),
+                ));
+            }
+            let reason = format!("fast-forward: {target_branch} -> {upstream}");
+            raw(
+                &git,
+                &[
+                    "update-ref",
+                    "-m",
+                    reason.as_str(),
+                    reference.as_str(),
+                    upstream_oid.as_str(),
+                    target_oid.as_str(),
+                ],
+            )?;
+            return Ok(MutationPayload::completed(
                 Operation::FastForwardBranch,
-                Outcome::Blocked,
-                Code::BranchNotCheckedOut,
-                format!("Switch to {target_branch} before fast-forwarding it."),
+                format!("Fast-forwarded {target_branch} to {upstream}."),
             ));
         }
 

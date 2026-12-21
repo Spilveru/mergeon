@@ -55,7 +55,8 @@ impl Sidebar {
                             SidebarCommand::OpenWorktree(path.to_string()),
                         );
                     }
-                    Some(SidebarCommand::CheckoutInNewWorktree(_)) => {
+                    Some(SidebarCommand::CheckoutInNewWorktree(_))
+                    | Some(SidebarCommand::FastForwardBranch(_)) => {
                         *entry = entry.clone().disabled(true);
                     }
                     _ => {}
