@@ -11,7 +11,7 @@ use crate::results::{
     finalize_mutation_result, non_empty, require_args, safe_get_status,
 };
 use crate::types::{Code, MutationResult, Operation, Outcome};
-use crate::worktrees::checked_out_branch_worktree;
+use crate::worktrees::{BranchUse, branch_user};
 
 /// `checkoutOperation`: cambia a una rama, o a un commit con HEAD desanclado.
 pub fn checkout_operation(repo_path: &Path, reference: &str) -> MutationResult {
@@ -415,7 +415,7 @@ fn rev_parse_commit(git: &mergeon_gitcmd::Git, revision: &str) -> Option<String>
 /// `fastForwardBranchOperation`: avanza una rama hasta su upstream. La actual
 /// se fusiona (`merge --ff-only`, que actualiza el working tree); otra se
 /// mueve con `update-ref` si es ancestro del upstream y ningún worktree la
-/// tiene desprotegida.
+/// está usando.
 pub fn fast_forward_branch_operation(
     repo_path: &Path,
     branch_name: &str,
@@ -476,15 +476,17 @@ pub fn fast_forward_branch_operation(
                     format!("{target_branch} is already up to date with {upstream}."),
                 ));
             }
-            if let Some(path) = checked_out_branch_worktree(&git, &target_branch)? {
+            if let Some(user) = branch_user(&git, &target_branch)? {
+                let advice = match user.branch_use {
+                    BranchUse::CheckedOut => "Fast-forward it from that worktree instead.",
+                    BranchUse::Rebasing => "Finish or abort that rebase first.",
+                    BranchUse::Bisecting => "Finish that bisect first.",
+                };
                 return Ok(MutationPayload::failure(
                     Operation::FastForwardBranch,
                     Outcome::Blocked,
                     Code::BranchInOtherWorktree,
-                    format!(
-                        "Branch '{target_branch}' is already checked out in the worktree at \
-                         {path}. Fast-forward it from that worktree instead."
-                    ),
+                    format!("Branch '{target_branch}' is {user}. {advice}"),
                 ));
             }
             let is_ancestor = git

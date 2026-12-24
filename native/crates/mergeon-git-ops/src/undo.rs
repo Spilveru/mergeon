@@ -738,10 +738,8 @@ fn check_target(git: &Git, target: &HeadTarget) -> StepResult {
 fn move_branch(git: &Git, name: &str, from: &str, to: &str) -> StepResult {
     let reference = format!("refs/heads/{name}");
     check_ref(git, &reference, from, &format!("Branch '{name}'"))?;
-    if let Some(path) = crate::worktrees::checked_out_branch_worktree(git, name)? {
-        return Err(StepError::Stale(format!(
-            "branch '{name}' is checked out in the worktree at {path}."
-        )));
+    if let Some(user) = crate::worktrees::branch_user(git, name)? {
+        return Err(StepError::Stale(format!("branch '{name}' is {user}.")));
     }
     if rev_parse(git, &format!("{to}^{{commit}}")).is_none() {
         return Err(StepError::Stale(format!(

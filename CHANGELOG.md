@@ -7,7 +7,7 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ### Añadido
 
-- **Avanzar (fast-forward) una rama que no es la actual hasta su upstream (#30):** el menú contextual de cualquier rama local con seguimiento y commits por traer ofrece ahora *Fast-Forward to '<upstream>'* aunque estés en otra rama: la rama se mueve sin cambiar de rama ni tocar el working tree. Si la rama divergió de su upstream, si no existe o si está desprotegida en un worktree enlazado, la operación se rechaza con el motivo sin mover nada (en el último caso la entrada del menú sale además deshabilitada). Como el resto de operaciones, se puede deshacer y rehacer con `Ctrl+Z` / `Ctrl+Y`.
+- **Avanzar (fast-forward) una rama que no es la actual hasta su upstream (#30):** el menú contextual de cualquier rama local con seguimiento y commits por traer ofrece ahora *Fast-Forward to '<upstream>'* aunque estés en otra rama: la rama se mueve sin cambiar de rama ni tocar el working tree. Si la rama divergió de su upstream, si no existe o si otro worktree la tiene desprotegida o a medias de un rebase o un bisect, la operación se rechaza con el motivo sin mover nada (si está desprotegida en otro worktree, la entrada del menú sale además deshabilitada). Como el resto de operaciones, se puede deshacer y rehacer con `Ctrl+Z` / `Ctrl+Y`.
 
 ## [0.20.1] — 2026-12-18
 

@@ -3,6 +3,7 @@
 use mergeon_gitcmd::get_structured_status;
 
 use super::support::*;
+use crate::exec::git;
 use crate::{
     Code, Operation, Outcome, checkout_operation, checkout_remote_branch_operation,
     create_branch_operation, delete_branch_operation, delete_remote_branch_operation,
@@ -263,10 +264,13 @@ fn fast_forwards_the_current_branch_to_its_upstream() {
         Some("ahead")
     );
 
+    // En `main`, un commit por detrás: además actualiza el working tree.
     run_git(&repo_path, &["checkout", "main"]);
+    run_git(&repo_path, &["reset", "--hard", "HEAD~1"]);
     let moved = fast_forward_branch_operation(&repo_path, "main", "ahead");
     assert!(moved.success, "{}", moved.message);
-    assert_eq!(moved.outcome, Outcome::Noop);
+    assert_eq!(moved.outcome, Outcome::Completed);
+    assert_eq!(moved.message, "Fast-forwarded main to ahead.");
     assert_eq!(head(&repo_path), tip);
 
     let again = fast_forward_branch_operation(&repo_path, "main", "ahead");
@@ -373,6 +377,62 @@ fn fast_forward_refuses_a_branch_checked_out_in_a_worktree() {
         run_git(&repo_path, &["rev-parse", "feature"]).trim(),
         feature_tip
     );
+}
+
+#[test]
+fn fast_forward_refuses_a_branch_being_rebased_or_bisected_in_a_worktree() {
+    let fixture = create_diverged_repository();
+    let repo_path = &fixture.repo_path;
+    let feature_tip = run_git(repo_path, &["rev-parse", "feature"]);
+    // `ahead` sale de `feature`: sin el rebase, el avance sería válido.
+    run_git(repo_path, &["checkout", "-b", "ahead", "feature"]);
+    commit_file(repo_path, "ahead\n", "ahead change");
+    run_git(repo_path, &["checkout", "main"]);
+    let worktree = repo_path.parent().unwrap().join("wt-feature");
+    run_git(
+        repo_path,
+        &["worktree", "add", worktree.to_str().unwrap(), "feature"],
+    );
+
+    // El rebase se detiene en un conflicto, con HEAD desanclado.
+    let rebase = git(&worktree).exec(["rebase", "main"]).unwrap();
+    assert!(!rebase.success());
+    assert_eq!(
+        run_git(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "HEAD"
+    );
+    let rebasing = fast_forward_branch_operation(repo_path, "feature", "ahead");
+    assert!(!rebasing.success);
+    assert_eq!(rebasing.outcome, Outcome::Blocked);
+    assert_eq!(rebasing.code, Code::BranchInOtherWorktree);
+    assert!(
+        rebasing
+            .message
+            .contains("is being rebased in the worktree at"),
+        "{}",
+        rebasing.message
+    );
+    assert_eq!(run_git(repo_path, &["rev-parse", "feature"]), feature_tip);
+    run_git(&worktree, &["rebase", "--abort"]);
+
+    run_git(&worktree, &["bisect", "start"]);
+    run_git(&worktree, &["checkout", "--detach"]);
+    let bisecting = fast_forward_branch_operation(repo_path, "feature", "ahead");
+    assert_eq!(bisecting.outcome, Outcome::Blocked);
+    assert!(
+        bisecting
+            .message
+            .contains("is being bisected in the worktree at"),
+        "{}",
+        bisecting.message
+    );
+    run_git(&worktree, &["bisect", "reset"]);
+
+    // Con la rama libre, avanza.
+    run_git(&worktree, &["checkout", "--detach"]);
+    let moved = fast_forward_branch_operation(repo_path, "feature", "ahead");
+    assert!(moved.success, "{}", moved.message);
+    assert_eq!(moved.outcome, Outcome::Completed);
 }
 
 #[test]
