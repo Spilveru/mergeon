@@ -105,6 +105,71 @@ fn undoing_a_commit_with_soft_leaves_its_changes_staged_and_redo_restores_it() {
 }
 
 #[test]
+fn move_branch_moves_an_inactive_branch_without_touching_head() {
+    let (root, repo_path) = create_repository();
+    let base = head(&repo_path);
+    run_git(&repo_path, &["checkout", "-b", "feature"]);
+    let feature_tip = commit_file(&repo_path, "feature\n", "feature change");
+    run_git(&repo_path, &["checkout", "main"]);
+
+    let back = UndoStep::MoveBranch {
+        name: "feature".into(),
+        from: feature_tip.clone(),
+        to: base.clone(),
+    };
+    let result = undo_operation(&repo_path, "fast-forward of 'feature'", &[back], false);
+    assert!(result.success, "{}", result.message);
+    assert_eq!(rev(&repo_path, "feature"), base);
+    assert_eq!(head(&repo_path), base);
+    assert!(status_lines(&repo_path).is_empty());
+
+    let forward = UndoStep::MoveBranch {
+        name: "feature".into(),
+        from: base.clone(),
+        to: feature_tip.clone(),
+    };
+    let result = undo_operation(&repo_path, "fast-forward of 'feature'", &[forward], true);
+    assert!(result.success, "{}", result.message);
+    assert_eq!(rev(&repo_path, "feature"), feature_tip);
+
+    // Con otro valor del esperado, no toca nada.
+    let stale = undo(
+        &repo_path,
+        &[UndoStep::MoveBranch {
+            name: "feature".into(),
+            from: base.clone(),
+            to: base.clone(),
+        }],
+    );
+    assert!(!stale.success);
+    assert_eq!(stale.code, Code::UndoStale);
+    assert_eq!(rev(&repo_path, "feature"), feature_tip);
+
+    // Desprotegida en un worktree: tampoco se mueve.
+    let worktree = root.path().join("wt-feature");
+    run_git(
+        &repo_path,
+        &["worktree", "add", worktree.to_str().unwrap(), "feature"],
+    );
+    let blocked = undo(
+        &repo_path,
+        &[UndoStep::MoveBranch {
+            name: "feature".into(),
+            from: feature_tip.clone(),
+            to: base,
+        }],
+    );
+    assert!(!blocked.success, "{}", blocked.message);
+    assert_eq!(blocked.code, Code::UndoStale);
+    assert!(
+        blocked.message.contains("checked out in the worktree at"),
+        "{}",
+        blocked.message
+    );
+    assert_eq!(rev(&repo_path, "feature"), feature_tip);
+}
+
+#[test]
 fn a_head_that_moved_outside_makes_the_entry_stale_and_touches_nothing() {
     let (_root, repo_path) = create_repository();
     let before = head(&repo_path);

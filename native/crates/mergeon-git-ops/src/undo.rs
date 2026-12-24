@@ -522,6 +522,12 @@ pub enum UndoStep {
         to: String,
         mode: ResetMode,
     },
+    /// Mueve la rama `name` de `from` a `to` con `update-ref`, sin tocar HEAD.
+    MoveBranch {
+        name: String,
+        from: String,
+        to: String,
+    },
     /// Checkout de `from` a `to`, sin forzar.
     Checkout {
         from: HeadTarget,
@@ -727,6 +733,33 @@ fn check_target(git: &Git, target: &HeadTarget) -> StepResult {
             }
         )))
     }
+}
+
+fn move_branch(git: &Git, name: &str, from: &str, to: &str) -> StepResult {
+    let reference = format!("refs/heads/{name}");
+    check_ref(git, &reference, from, &format!("Branch '{name}'"))?;
+    if let Some(user) = crate::worktrees::branch_user(git, name)? {
+        return Err(StepError::Stale(format!("branch '{name}' is {user}.")));
+    }
+    if rev_parse(git, &format!("{to}^{{commit}}")).is_none() {
+        return Err(StepError::Stale(format!(
+            "commit {} no longer exists.",
+            short(to)
+        )));
+    }
+    let reason = format!("move branch {name}");
+    exec_checked(
+        git,
+        &[
+            "update-ref",
+            "-m",
+            reason.as_str(),
+            reference.as_str(),
+            to,
+            from,
+        ],
+    )?;
+    Ok(())
 }
 
 fn checkout(git: &Git, from: &HeadTarget, to: &HeadTarget) -> StepResult {
@@ -1105,6 +1138,7 @@ fn run_step(repo_path: &Path, git: &Git, step: &UndoStep) -> StepResult {
             to,
             mode,
         } => move_head(git, branch.as_deref(), from, to, *mode),
+        UndoStep::MoveBranch { name, from, to } => move_branch(git, name, from, to),
         UndoStep::Checkout { from, to } => checkout(git, from, to),
         UndoStep::CreateBranch {
             name,
