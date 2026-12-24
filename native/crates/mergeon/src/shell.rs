@@ -109,6 +109,38 @@ struct ProjectTab {
     closable: bool,
     /// Solo en las de repositorio: menú contextual y arrastre.
     repository: Option<RepositoryTabMenu>,
+    /// Un agente de sus terminales trabaja o pide atención.
+    agent: Option<RepositoryAgentMark>,
+}
+
+/// Lo que la pestaña de un repositorio muestra del agente más urgente de sus
+/// terminales.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RepositoryAgentMark {
+    state: mergeon_agent::AgentState,
+    /// "Claude Code needs your input: Permission: Bash".
+    text: String,
+}
+
+impl RepositoryAgentMark {
+    fn for_repository(model: &AppModel, path: &str) -> Option<Self> {
+        let status = model.agent_attention_for_repository(path)?;
+        let mark = mergeon_agent::AgentMark::new(&status.record, status.unseen)?;
+        Some(Self {
+            state: mark.state,
+            text: mark.text,
+        })
+    }
+
+    fn color(&self, palette: &mergeon_ui::Palette) -> gpui_kit::Hsla {
+        use mergeon_agent::AgentState;
+        match self.state {
+            AgentState::NeedsInput => palette.warning.into(),
+            AgentState::Finished => palette.success.into(),
+            AgentState::Error => palette.destructive.into(),
+            AgentState::Working | AgentState::Idle => palette.info.into(),
+        }
+    }
 }
 
 /// Lo que la pestaña de un repositorio necesita para su menú y su arrastre.
@@ -130,6 +162,7 @@ struct RepositoryTabInfo {
     label: RepositoryTabLabel,
     mark: TabMark,
     busy: bool,
+    agent: Option<RepositoryAgentMark>,
 }
 
 /// Pestaña de repositorio que se está arrastrando.
@@ -330,6 +363,9 @@ fn palette_action_uses_repository(action: &PaletteAction) -> bool {
                 | Command::DeleteWorkspace
                 | Command::PairRemoteMachine
                 | Command::OpenRemoteWatchSettings
+                | Command::GoToWaitingAgent
+                | Command::InstallClaudeHooks
+                | Command::UninstallClaudeHooks
                 | Command::Pick(Picker::Workspace)
                 | Command::Shortcut(
                     A::OpenRepository
@@ -441,6 +477,7 @@ impl ShellState {
                     },
                     busy: repo.mutation_queue.active.is_some()
                         || !repo.mutation_queue.queued.is_empty(),
+                    agent: RepositoryAgentMark::for_repository(model, &repo.path),
                 })
                 .collect(),
             open_repo_ids: model
@@ -1616,7 +1653,14 @@ impl AppShell {
                                 working_tree,
                                 ..
                             } => Some((Some(current_branch.clone()), !working_tree.is_clean())),
-                            ObserveEvent::Heartbeat { .. } => None,
+                            ObserveEvent::Heartbeat { .. } | ObserveEvent::AgentsUpdated { .. } => {
+                                None
+                            }
+                        };
+                        let agents_update = match &event {
+                            ObserveEvent::Snapshot { snapshot } => Some(snapshot.agents.clone()),
+                            ObserveEvent::AgentsUpdated { agents, .. } => Some(agents.clone()),
+                            _ => None,
                         };
                         if canvas_weak
                             .update(cx, |canvas, cx| canvas.apply_event(event, cx))
@@ -1627,6 +1671,11 @@ impl AppShell {
                         if let Some((branch, is_dirty)) = status_update {
                             model.update(cx, |model, cx| {
                                 model.update_remote_tab_status(&tab_id, branch, is_dirty, cx);
+                            });
+                        }
+                        if let Some(agents) = agents_update {
+                            model.update(cx, |model, cx| {
+                                model.update_remote_tab_agents(&tab_id, agents, cx);
                             });
                         }
                     }
@@ -1865,6 +1914,7 @@ impl AppShell {
             busy,
             closable,
             repository,
+            agent,
         } = tab;
         let palette = *cx.palette();
         let foreground = cx.theme().foreground;
@@ -1874,6 +1924,12 @@ impl AppShell {
         let group = SharedString::from(format!("{id}-group"));
         let title = match (title, mark.describe()) {
             (Some(title), Some(mark)) => Some(SharedString::from(format!("{title} · {mark}"))),
+            (title, _) => title,
+        };
+        let title = match (title, &agent) {
+            (Some(title), Some(agent)) => {
+                Some(SharedString::from(format!("{title} · {}", agent.text)))
+            }
             (title, _) => title,
         };
         // `AppIcon` del original: tono `active`/`muted` en repos, `default` en el resto.
@@ -1947,6 +2003,13 @@ impl AppShell {
                         )
                     }),
             )
+            .when_some(agent, |tab, agent| {
+                tab.child(
+                    mergeon_ui::icon(Lucide::Bot)
+                        .size(px(13.))
+                        .text_color(agent.color(&palette)),
+                )
+            })
             .when(mark != TabMark::None, |tab| {
                 let color: gpui_kit::Hsla = match mark {
                     TabMark::Conflict => palette.destructive.into(),
@@ -2283,6 +2346,7 @@ impl AppShell {
                 busy: false,
                 closable: false,
                 repository: None,
+                agent: None,
             },
             |this, cx| this.model.update(cx, |model, cx| model.show_home_tab(cx)),
             |_, _| {},
@@ -2328,6 +2392,7 @@ impl AppShell {
                         is_last: index + 1 == repository_count,
                         is_only: repository_count == 1,
                     }),
+                    agent: info.agent.clone(),
                 },
                 move |this, cx| {
                     let id = select_id.clone();
@@ -2371,6 +2436,10 @@ impl AppShell {
                     busy: false,
                     closable: true,
                     repository: None,
+                    agent: remote_tab.agent_mark().map(|mark| RepositoryAgentMark {
+                        state: mark.state,
+                        text: mark.text,
+                    }),
                 },
                 move |this, cx| {
                     let tab_id = select_tab_id.clone();
@@ -2402,6 +2471,7 @@ impl AppShell {
                     busy: false,
                     closable: true,
                     repository: None,
+                    agent: None,
                 },
                 |this, cx| {
                     let section = this.model.read(cx).settings_section().to_string();
@@ -2941,5 +3011,28 @@ mod tests {
             assert!(tab(&paths[0]).right() <= home.right(), "no se desplazó");
         })
         .expect("ventana");
+
+        // Minimizar, maximizar y cerrar siguen en la esquina. La ventana de
+        // prueba solo los dibuja en Windows.
+        if cfg!(target_os = "windows") {
+            cx.update_window(window, |_, window, cx| {
+                let settings = window.find("titlebar-settings").bounds();
+                let corner = point(window.viewport_size().width - px(8.), settings.center().y);
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: corner,
+                        pressed_button: None,
+                        modifiers: Default::default(),
+                    }),
+                    cx,
+                );
+            })
+            .expect("ventana");
+            assert_eq!(
+                cx.simulate_hit_test_window_control(window),
+                Some(WindowControlArea::Close),
+                "el botón de cerrar salió de la ventana"
+            );
+        }
     }
 }

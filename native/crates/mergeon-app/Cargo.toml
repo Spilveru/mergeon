@@ -24,6 +24,7 @@ mergeon-github.workspace = true
 mergeon-updater.workspace = true
 mergeon-backend.workspace = true
 mergeon-model.workspace = true
+mergeon-agent.workspace = true
 # Canales y futuros compartidos entre el hilo de UI y los de fondo.
 futures = "0.3"
 # Zona horaria local para leer fechas como `Date.parse` (la misma que usa mergeon-model).

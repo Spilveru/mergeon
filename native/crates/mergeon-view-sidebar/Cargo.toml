@@ -13,6 +13,7 @@ log.workspace = true
 gpui-kit.workspace = true
 mergeon-ui.workspace = true
 mergeon-app.workspace = true
+mergeon-agent.workspace = true
 mergeon-model.workspace = true
 mergeon-backend.workspace = true
 mergeon-gitcmd.workspace = true

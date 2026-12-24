@@ -495,7 +495,8 @@ impl Sidebar {
             | SidebarCommand::LockWorktree(_)
             | SidebarCommand::UnlockWorktree(_)
             | SidebarCommand::CopyWorktreePath(_)
-            | SidebarCommand::PruneWorktrees) => {
+            | SidebarCommand::PruneWorktrees
+            | SidebarCommand::WorktreeTerminal { .. }) => {
                 self.run_worktree_command(command, repo, window, cx);
             }
         }

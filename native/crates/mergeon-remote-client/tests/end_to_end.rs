@@ -8,6 +8,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use mergeon_agent::{AgentKind, AgentRecord, AgentState, now_ms, spool};
 use mergeon_git_query::DiffOptions;
 use mergeon_observe::{
     FileDeltaKind, ObserveConnectionState, ObserveDiffTarget, ObserveEvent, ObserveSource,
@@ -28,6 +29,22 @@ fn git(dir: &Path, args: &[&str]) {
         .status()
         .expect("git must execute");
     assert!(status.success(), "git {args:?} failed");
+}
+
+fn agent(session: &str, cwd: &Path, state: AgentState) -> AgentRecord {
+    AgentRecord {
+        agent: AgentKind::Claude,
+        session: session.into(),
+        state,
+        reason: Some("Permission: Bash".into()),
+        cwd: cwd.to_string_lossy().into_owned(),
+        terminal: Some("4242-1".into()),
+        ts: now_ms(),
+    }
+}
+
+fn sessions(agents: &[AgentRecord]) -> Vec<&str> {
+    agents.iter().map(|a| a.session.as_str()).collect()
 }
 
 fn recv_matching<F>(rx: &mpsc::Receiver<SseEnvelope>, timeout: Duration, mut pred: F) -> SseEnvelope
@@ -71,6 +88,25 @@ fn full_remote_watch_end_to_end_flow() {
     git(&extra_repo_dir, &["add", "."]);
     git(&extra_repo_dir, &["commit", "-m", "Extra init"]);
 
+    // Agent sessions on the host (protocol v3): one in the exposed repo, one in
+    // a repo outside the roots and one in a loose folder.
+    let agent_spool = tmp.path().join("agent-spool");
+    spool::write(
+        &agent_spool,
+        &agent("e2e-demo", &repo_dir, AgentState::NeedsInput),
+    )
+    .unwrap();
+    spool::write(
+        &agent_spool,
+        &agent("e2e-external", &extra_repo_dir, AgentState::Working),
+    )
+    .unwrap();
+    spool::write(
+        &agent_spool,
+        &agent("e2e-loose", tmp.path(), AgentState::Working),
+    )
+    .unwrap();
+
     // 1. Start host on 127.0.0.1:0 in RootDirectories mode.
     let host = start_host(HostConfig {
         bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -84,6 +120,7 @@ fn full_remote_watch_end_to_end_flow() {
         state_dir,
         mergeon_settings_path: None,
         allow_non_tailscale_for_tests: false,
+        agent_spool: Some(agent_spool.clone()),
     })
     .unwrap();
 
@@ -137,6 +174,10 @@ fn full_remote_watch_end_to_end_flow() {
     assert_eq!(initial_snap.current_branch, "main");
     assert_eq!(initial_snap.commits.len(), 1);
     assert!(initial_snap.working_tree.is_clean());
+    // Only the exposed repository's session, without the host's terminal id.
+    assert_eq!(sessions(&initial_snap.agents), ["e2e-demo"]);
+    assert_eq!(initial_snap.agents[0].state, AgentState::NeedsInput);
+    assert_eq!(initial_snap.agents[0].terminal, None);
 
     // 5. Subscribe to live SSE events.
     let (event_tx, event_rx) = mpsc::channel::<SseEnvelope>();
@@ -167,6 +208,30 @@ fn full_remote_watch_end_to_end_flow() {
         matches!(env.event, ObserveEvent::Snapshot { .. })
     });
     assert!(first_env.id >= 1);
+    let ObserveEvent::Snapshot { snapshot } = &first_env.event else {
+        unreachable!()
+    };
+    assert_eq!(sessions(&snapshot.agents), ["e2e-demo"]);
+
+    // A new session in the repository streams as AgentsUpdated; one outside
+    // it does not.
+    spool::write(
+        &agent_spool,
+        &agent("e2e-loose-2", tmp.path(), AgentState::NeedsInput),
+    )
+    .unwrap();
+    spool::write(
+        &agent_spool,
+        &agent("e2e-live", &repo_dir, AgentState::Working),
+    )
+    .unwrap();
+    let agents_env = recv_matching(&event_rx, Duration::from_secs(5), |env| {
+        matches!(env.event, ObserveEvent::AgentsUpdated { .. })
+    });
+    let ObserveEvent::AgentsUpdated { agents, .. } = &agents_env.event else {
+        unreachable!()
+    };
+    assert_eq!(sessions(agents), ["e2e-demo", "e2e-live"]);
 
     // 6. Modify a tracked file and assert WorkingTreeUpdated arrives with accurate +N/-N deltas.
     fs::write(
@@ -409,6 +474,8 @@ fn full_remote_watch_end_to_end_flow() {
     assert_eq!(browsed.repo.name, "external-repo");
     let extra_snap = client.snapshot(&browsed.repo.id, 10).unwrap();
     assert_eq!(extra_snap.commits[0].message, "Extra init");
+    // Once exposed, its session shows up too.
+    assert_eq!(sessions(&extra_snap.agents), ["e2e-external"]);
 
     // 10. Renew session token and verify requests continue working with rotated token.
     let old_token = client.credentials().access_token;

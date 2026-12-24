@@ -7,6 +7,8 @@ members = [
     "crates/mergeon-git-query",
     "crates/mergeon-runtime",
     "crates/mergeon-observe",
+    "crates/mergeon-terminal",
+    "crates/mergeon-agent",
     "crates/mergeon-remote-protocol",
     "crates/mergeon-remote-host",
     "crates/mergeon-remote-client",
@@ -21,6 +23,7 @@ members = [
     "crates/mergeon-view-changes",
     "crates/mergeon-view-commits",
     "crates/mergeon-view-canvas",
+    "crates/mergeon-view-terminal",
     "crates/mergeon-view-toolbar",
     "crates/mergeon-view-home",
     "crates/mergeon-view-sidebar",
@@ -49,6 +52,8 @@ mergeon-git-ops = { path = "crates/mergeon-git-ops" }
 mergeon-git-query = { path = "crates/mergeon-git-query" }
 mergeon-runtime = { path = "crates/mergeon-runtime" }
 mergeon-observe = { path = "crates/mergeon-observe" }
+mergeon-terminal = { path = "crates/mergeon-terminal" }
+mergeon-agent = { path = "crates/mergeon-agent" }
 mergeon-remote-protocol = { path = "crates/mergeon-remote-protocol" }
 mergeon-remote-host = { path = "crates/mergeon-remote-host" }
 mergeon-remote-client = { path = "crates/mergeon-remote-client" }
@@ -63,6 +68,7 @@ mergeon-view-canvas = { path = "crates/mergeon-view-canvas" }
 mergeon-view-toolbar = { path = "crates/mergeon-view-toolbar" }
 mergeon-view-home = { path = "crates/mergeon-view-home" }
 mergeon-view-sidebar = { path = "crates/mergeon-view-sidebar" }
+mergeon-view-terminal = { path = "crates/mergeon-view-terminal" }
 mergeon-updater = { path = "crates/mergeon-updater" }
 mergeon-backend = { path = "crates/mergeon-backend" }
 mergeon-app = { path = "crates/mergeon-app" }

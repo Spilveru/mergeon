@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
+mergeon-agent.workspace = true
 mergeon-git-query.workspace = true
 serde.workspace = true
 serde_json.workspace = true

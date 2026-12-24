@@ -2107,6 +2107,7 @@ mod tests {
             },
             worktrees: Vec::new(),
             timestamp_ms: 1000,
+            agents: Vec::new(),
         };
 
         let scene = CanvasScene::build(&snapshot, CanvasOrientation::Horizontal);

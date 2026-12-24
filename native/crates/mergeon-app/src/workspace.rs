@@ -481,6 +481,47 @@ impl AppModel {
         });
     }
 
+    /// Si el panel de terminal está abierto en un repositorio.
+    pub fn terminal_open(&self, path: &str) -> bool {
+        self.repositories
+            .workspace_session
+            .repository_workspaces
+            .get(path)
+            .is_some_and(|workspace| workspace.terminal_open)
+    }
+
+    /// Alto guardado del panel de terminal de un repositorio.
+    pub fn terminal_height(&self, path: &str) -> Option<f64> {
+        self.repositories
+            .workspace_session
+            .repository_workspaces
+            .get(path)
+            .and_then(|workspace| workspace.terminal_height)
+    }
+
+    /// Abre o cierra el panel de terminal de un repositorio (avisa a las vistas).
+    pub fn set_terminal_open(&mut self, path: &str, open: bool, cx: &mut Context<Self>) {
+        self.update_repository_workspace(path, cx, |workspace| {
+            workspace.terminal_open = open;
+        });
+    }
+
+    /// Atajo y paleta: abre o cierra el panel de terminal del repositorio activo.
+    pub fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.active_repository().map(|repo| repo.path.clone()) else {
+            return;
+        };
+        let open = !self.terminal_open(&path);
+        self.set_terminal_open(&path, open, cx);
+    }
+
+    /// Recuerda el alto del panel de terminal (diferido, sin repintar).
+    pub fn set_terminal_height(&mut self, path: &str, height: f64, cx: &mut Context<Self>) {
+        self.update_repository_workspace_quietly(path, cx, |workspace| {
+            workspace.terminal_height = Some(height);
+        });
+    }
+
     /// `@select-commit="state.selectedCommit = $event"`.
     pub fn set_workspace_selected_commit(
         &mut self,

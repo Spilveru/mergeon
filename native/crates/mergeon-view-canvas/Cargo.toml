@@ -10,6 +10,7 @@ anyhow.workspace = true
 chrono = { version = "0.4", features = ["serde"] }
 gpui-kit.workspace = true
 log.workspace = true
+mergeon-agent.workspace = true
 mergeon-git-query.workspace = true
 mergeon-model.workspace = true
 mergeon-observe.workspace = true

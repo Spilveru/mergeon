@@ -53,6 +53,7 @@ actions!(
         SwitchWorkspace,
         UndoGitOperation,
         RedoGitOperation,
+        ToggleTerminal,
     ]
 );
 
@@ -77,11 +78,12 @@ fn binding_for(action: ShortcutAction) -> Option<&'static ShortcutBinding> {
     bindings_for(action).next()
 }
 
+/// El foco está en un campo de texto o en el terminal: ahí solo valen los
+/// atajos `in_editable` (en el terminal, Ctrl/Cmd+Z no deshace un commit).
 fn focus_is_editable(window: &Window) -> bool {
-    window
-        .context_stack()
-        .iter()
-        .any(|context| context.contains("Input"))
+    window.context_stack().iter().any(|context| {
+        context.contains("Input") || context.contains(mergeon_view_terminal::KEY_CONTEXT)
+    })
 }
 
 fn focus_is_shortcut_recorder(window: &Window) -> bool {
@@ -213,6 +215,7 @@ macro_rules! for_all_shortcuts {
             SwitchWorkspace => ShortcutAction::SwitchWorkspace,
             UndoGitOperation => ShortcutAction::Undo,
             RedoGitOperation => ShortcutAction::Redo,
+            ToggleTerminal => ShortcutAction::ToggleTerminal,
         )
     };
 }
@@ -247,6 +250,59 @@ macro_rules! bind_effective_keys {
     }};
 }
 
+macro_rules! bind_terminal_passthrough {
+    ($cx:expr, $overrides:expr; $( $gpui_action:ident => $action:expr ),+ $(,)?) => {{
+        let mut bindings = Vec::new();
+        $(
+            for combo in effective_combos_for($action, $overrides) {
+                if terminal_wants(&combo, cfg!(target_os = "macos")) {
+                    let ks = keystroke(&combo);
+                    if Keystroke::parse(&ks).is_ok() {
+                        bindings.push(KeyBinding::new(
+                            &ks,
+                            mergeon_view_terminal::SendKeystroke(ks.clone().into()),
+                            Some(mergeon_view_terminal::KEY_CONTEXT),
+                        ));
+                    }
+                }
+            }
+        )+
+        $cx.bind_keys(bindings);
+    }};
+}
+
+/// Combos de la app que, con el foco en el terminal, son del terminal: los
+/// atajos se despachan antes que el teclado de la vista, así que se reasignan
+/// a [`mergeon_view_terminal::SendKeystroke`] en su contexto.
+///
+/// Son del terminal Ctrl+letra y Ctrl+`/ \ [ ] - _ @` sin Shift (Ctrl+W, Ctrl+R,
+/// Ctrl+Z…), y Alt+letra o Alt+flecha (Meta en readline). Siguen siendo de la
+/// app los que llevan Cmd/Super o Shift, Ctrl+Tab, Ctrl+número, Ctrl+`` ` ``,
+/// Alt+número y Ctrl+Alt.
+fn terminal_wants(combo: &str, is_mac: bool) -> bool {
+    let parts: Vec<&str> = combo.split('+').collect();
+    let Some((key, modifiers)) = parts.split_last() else {
+        return false;
+    };
+    let mut ctrl = false;
+    let mut alt = false;
+    for modifier in modifiers {
+        match *modifier {
+            "ctrl" | "control" => ctrl = true,
+            "mod" if !is_mac => ctrl = true,
+            "alt" | "option" => alt = true,
+            // Cmd/Super, Shift o lo que no se conozca: de la app.
+            _ => return false,
+        }
+    }
+    let letter = key.len() == 1 && key.chars().all(|c| c.is_ascii_alphabetic());
+    match (ctrl, alt) {
+        (true, false) => letter || matches!(*key, "/" | "\\" | "[" | "]" | "-" | "_" | "@"),
+        (false, true) => letter || matches!(*key, "left" | "right" | "up" | "down"),
+        _ => false,
+    }
+}
+
 /// Registra los manejadores de acciones globales una vez y aplica los bindings
 /// por defecto.
 pub fn init(cx: &mut App) {
@@ -271,6 +327,7 @@ pub fn init(cx: &mut App) {
 /// usuario (tras `cx.clear_key_bindings()` en caliente).
 pub fn bind_keys(cx: &mut App, overrides: &BTreeMap<String, String>) {
     for_all_shortcuts!(bind_effective_keys, cx, overrides);
+    for_all_shortcuts!(bind_terminal_passthrough, cx, overrides);
 }
 
 #[cfg(test)]
@@ -285,6 +342,41 @@ mod tests {
         assert_eq!(keystroke("ctrl+shift+tab"), "ctrl-shift-tab");
         assert_eq!(keystroke("alt+1"), "alt-1");
         assert_eq!(keystroke("alt+right"), "alt-right");
+    }
+
+    #[test]
+    fn the_terminal_keeps_its_control_and_meta_keys() {
+        // Linux y Windows: `mod` es Ctrl.
+        for combo in [
+            "mod+w",
+            "mod+r",
+            "mod+z",
+            "mod+k",
+            "mod+/",
+            "alt+right",
+            "alt+b",
+        ] {
+            assert!(terminal_wants(combo, false), "{combo}");
+        }
+        for combo in [
+            "mod+shift+c",
+            "mod+shift+p",
+            "ctrl+tab",
+            "ctrl+shift+tab",
+            "mod+pagedown",
+            "mod+1",
+            "alt+1",
+            "ctrl+`",
+            "mod+alt+p",
+            "mod+,",
+        ] {
+            assert!(!terminal_wants(combo, false), "{combo}");
+        }
+        // macOS: `mod` es Cmd, nunca del terminal; Option+flecha sí.
+        assert!(!terminal_wants("mod+w", true));
+        assert!(!terminal_wants("mod+z", true));
+        assert!(terminal_wants("alt+left", true));
+        assert!(!terminal_wants("ctrl+tab", true));
     }
 
     /// Una ventana sin pantalla con los atajos registrados y el modelo sobre

@@ -261,6 +261,8 @@ pub enum ShortcutAction {
     Undo,
     /// Rehace lo último deshecho.
     Redo,
+    /// Abre o cierra el panel de terminal del repositorio activo.
+    ToggleTerminal,
 }
 
 /// Categoría de un atajo personalizable en la pantalla de Settings → Shortcuts.
@@ -386,6 +388,12 @@ pub const CUSTOMIZABLE_SHORTCUTS: &[ShortcutDefinition] = &[
         action: ShortcutAction::ShowOperationsLog,
         id: "showOperationsLog",
         label: "Operation log",
+        category: ShortcutCategory::Navigation,
+    },
+    ShortcutDefinition {
+        action: ShortcutAction::ToggleTerminal,
+        id: "toggleTerminal",
+        label: "Toggle terminal",
         category: ShortcutCategory::Navigation,
     },
     ShortcutDefinition {
@@ -520,6 +528,7 @@ impl ShortcutAction {
             Self::SwitchWorkspace => "switch-workspace",
             Self::Undo => "undo",
             Self::Redo => "redo",
+            Self::ToggleTerminal => "toggleTerminal",
         }
     }
 
@@ -565,6 +574,7 @@ impl ShortcutAction {
             "switch-workspace" => Some(Self::SwitchWorkspace),
             "undo" => Some(Self::Undo),
             "redo" => Some(Self::Redo),
+            "toggleTerminal" => Some(Self::ToggleTerminal),
             _ => None,
         }
     }
@@ -603,6 +613,7 @@ impl ShortcutAction {
             Self::SwitchWorkspace => "Switch workspace",
             Self::Undo => "Undo last Git operation",
             Self::Redo => "Redo Git operation",
+            Self::ToggleTerminal => "Toggle terminal",
         }
     }
 
@@ -1008,6 +1019,8 @@ pub const APP_SHORTCUTS: &[ShortcutBinding] = &[
     ShortcutBinding::new("mod+shift+t", ShortcutAction::ReopenClosedRepository),
     ShortcutBinding::new("mod+shift+p", ShortcutAction::OpenCommandPalette).in_editable(),
     ShortcutBinding::new("mod+alt+w", ShortcutAction::SwitchWorkspace).in_editable(),
+    // Como en VS Code: `ctrl+`` también en macOS, y vale con el foco en el terminal.
+    ShortcutBinding::new("ctrl+`", ShortcutAction::ToggleTerminal).in_editable(),
     // Sin `in_editable`: en un campo de texto, deshacer es del campo (los
     // atajos globales se registran antes que `mergeon_ui::init` para que el
     // `Input` gane en sus propias teclas, y `run_now` además comprueba el foco).
@@ -1116,6 +1129,7 @@ pub const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
             item("Search commits", "mod+f"),
             item("Previous / next commit", "↑ / ↓"),
             item("Operation log", "mod+shift+l"),
+            item("Toggle terminal", "ctrl+`"),
             item("Next repository tab", "ctrl+tab"),
             item("Previous repository tab", "ctrl+shift+tab"),
             item("Repository tab N (9 = last)", "mod+1…9"),
@@ -1328,7 +1342,7 @@ mod tests {
             combos.len(),
             APP_SHORTCUTS.len() + WORKSPACE_SHORTCUTS.len()
         );
-        assert_eq!(APP_SHORTCUTS.len(), 40);
+        assert_eq!(APP_SHORTCUTS.len(), 41);
 
         // Todo lo que anuncia la chuleta existe, salvo lo que atiende cada vista
         // por su cuenta (flechas del historial y confirmar el commit).
@@ -1369,7 +1383,7 @@ mod tests {
                 .iter()
                 .map(|section| section.items.len())
                 .sum::<usize>(),
-            39
+            40
         );
     }
 

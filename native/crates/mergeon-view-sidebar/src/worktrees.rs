@@ -9,6 +9,7 @@
 //! segundo plano; el estado de cada worktree (`git status` cortado en el
 //! primer byte) solo mientras la sección está desplegada.
 
+use mergeon_agent::{AgentKind, AgentMark, AgentState};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -51,6 +52,8 @@ pub(crate) struct WorktreeState {
     pub branch_worktrees: HashMap<String, usize>,
     /// Ruta → tiene cambios sin commitear (lo que ya se leyó).
     pub changes: Rc<HashMap<String, bool>>,
+    /// Ruta → la sesión de agente más urgente que corre en ese worktree.
+    pub agents: Rc<HashMap<String, AgentMark>>,
     pub loaded: bool,
     pub error: Option<String>,
     task: Option<Task<()>>,
@@ -95,6 +98,37 @@ impl Sidebar {
     /// Si el worktree de `path` tiene cambios (`None`: todavía no se sabe).
     pub fn worktree_has_changes(&self, path: &str) -> Option<bool> {
         self.worktrees.changes.get(path).copied()
+    }
+
+    /// Relee del modelo los agentes de cada worktree; `true` si cambiaron.
+    pub(crate) fn sync_worktree_agents(&mut self, cx: &mut Context<Self>) -> bool {
+        let paths: Vec<String> = self
+            .worktrees
+            .list
+            .iter()
+            .map(|worktree| worktree.path.clone())
+            .collect();
+        let agents: HashMap<String, AgentMark> = self
+            .model
+            .read(cx)
+            .agent_attention_for_worktrees(&paths)
+            .into_iter()
+            .filter_map(|(path, status)| {
+                AgentMark::new(&status.record, status.unseen).map(|mark| (path, mark))
+            })
+            .collect();
+        if *self.worktrees.agents == agents {
+            return false;
+        }
+        self.worktrees.agents = Rc::new(agents);
+        true
+    }
+
+    /// Un agente terminó su turno en el repositorio activo: el estado de sus
+    /// worktrees pudo cambiar.
+    pub(crate) fn agent_turn_ended(&mut self, cx: &mut Context<Self>) {
+        self.worktrees.status_stale = true;
+        self.load_worktree_changes(cx);
     }
 
     /// La ruta del *otro* worktree en el que está desprotegida `branch`.
@@ -216,7 +250,9 @@ impl Sidebar {
                         changed
                     }
                 };
-                if changed {
+                // Los agentes se asignan por carpeta de worktree: con la lista
+                // nueva pueden caer en otro.
+                if this.sync_worktree_agents(cx) || changed {
                     cx.notify();
                 }
                 if std::mem::take(&mut this.worktrees.reload_queued) {
@@ -352,6 +388,11 @@ impl Sidebar {
                 set_locked(&model, repo, path, false, cx).detach();
             }
             SidebarCommand::PruneWorktrees => prune(&model, repo, cx).detach(),
+            SidebarCommand::WorktreeTerminal { path, agent } => {
+                model.update(cx, |model, cx| {
+                    model.request_terminal(&repo.path, Some(path), agent, cx)
+                });
+            }
             _ => {}
         }
     }
@@ -522,6 +563,7 @@ impl Sidebar {
         let view = cx.entity().downgrade();
         let list = self.worktrees.list.clone();
         let changes = self.worktrees.changes.clone();
+        let agents = self.worktrees.agents.clone();
         let tooltips = self.row_tooltips;
         virtual_rows(
             "worktree-rows",
@@ -533,6 +575,7 @@ impl Sidebar {
                         worktree_row(
                             worktree,
                             changes.get(&worktree.path).copied(),
+                            agents.get(&worktree.path),
                             tooltips,
                             &view,
                             cx,
@@ -611,7 +654,29 @@ pub fn worktree_menu(worktree: &Worktree, busy: bool) -> Vec<MenuEntry> {
             Lucide::Copy,
             SidebarCommand::CopyWorktreePath(path.clone()),
         ),
+        MenuEntry::Separator,
     ];
+    for (label, icon, agent) in [
+        ("Open terminal here", Lucide::SquareTerminal, None),
+        (
+            "Open Claude Code here",
+            Lucide::Sparkles,
+            Some(AgentKind::Claude),
+        ),
+        ("Open Codex here", Lucide::Bot, Some(AgentKind::Codex)),
+    ] {
+        items.push(
+            MenuEntry::item(
+                label,
+                icon,
+                SidebarCommand::WorktreeTerminal {
+                    path: path.clone(),
+                    agent,
+                },
+            )
+            .disabled(!openable),
+        );
+    }
     if !worktree.is_main {
         items.push(MenuEntry::Separator);
         items.push(if worktree.locked {
@@ -652,6 +717,7 @@ pub fn worktree_menu(worktree: &Worktree, busy: bool) -> Vec<MenuEntry> {
 fn worktree_row(
     worktree: &Worktree,
     dirty: Option<bool>,
+    agent: Option<&AgentMark>,
     tooltips: bool,
     view: &WeakEntity<Sidebar>,
     cx: &mut App,
@@ -742,6 +808,26 @@ fn worktree_row(
                         .child(worktree_target_label(worktree)),
                 ),
         )
+        .when_some(agent, |row, agent| {
+            let color = match agent.state {
+                AgentState::NeedsInput => palette.warning,
+                AgentState::Finished => palette.success,
+                AgentState::Error => palette.destructive,
+                _ => palette.info,
+            };
+            row.child(
+                div()
+                    .id(row_id("worktree-agent", &path))
+                    .test_support()
+                    .flex_shrink_0()
+                    .child(
+                        mergeon_ui::icon(Lucide::Bot)
+                            .size(px(13.))
+                            .text_color(color),
+                    )
+                    .tooltip(mergeon_ui::tooltip(agent.text.clone())),
+            )
+        })
         .when(dirty == Some(true), |row| {
             row.child(
                 div()
@@ -971,8 +1057,16 @@ mod tests {
         main.is_current = true;
         assert_eq!(
             labels(&worktree_menu(&main, false)),
-            ["Open in new tab", "Copy path"]
+            [
+                "Open in new tab",
+                "Copy path",
+                "",
+                "Open terminal here",
+                "Open Claude Code here",
+                "Open Codex here"
+            ]
         );
+        assert!(!worktree_menu(&main, false)[4].is_disabled());
         assert!(worktree_menu(&main, false)[0].is_disabled());
 
         let linked = worktree("/code/shop-feature");
@@ -983,23 +1077,28 @@ mod tests {
                 "Open in new tab",
                 "Copy path",
                 "",
+                "Open terminal here",
+                "Open Claude Code here",
+                "Open Codex here",
+                "",
                 "Lock",
                 "Remove worktree..."
             ]
         );
-        assert!(menu[4].is_danger() && !menu[4].is_disabled());
+        assert!(menu[8].is_danger() && !menu[8].is_disabled());
 
         let mut locked = linked.clone();
         locked.locked = true;
         let menu = worktree_menu(&locked, false);
-        assert_eq!(menu[3].label(), "Unlock");
-        assert!(menu[4].is_disabled(), "a locked worktree is unlocked first");
+        assert_eq!(menu[7].label(), "Unlock");
+        assert!(menu[8].is_disabled(), "a locked worktree is unlocked first");
 
         let mut gone = linked;
         gone.prunable = true;
         let menu = worktree_menu(&gone, false);
         assert!(menu[0].is_disabled());
-        assert_eq!(menu[4].label(), "Prune");
+        assert!(menu[4].is_disabled(), "no folder, no terminal");
+        assert_eq!(menu[8].label(), "Prune");
     }
 
     #[test]

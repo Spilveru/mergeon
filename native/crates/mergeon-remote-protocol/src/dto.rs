@@ -11,7 +11,9 @@ use crate::auth::ObserveScope;
 /// - `1`: initial Remote Watch (snapshot, working tree/commit diffs, SSE).
 /// - `2`: linked worktree inspection (`worktree` diff targeting, `/worktree/working-tree`)
 ///   and live net branch diff (`/branch-diff`, `BranchNetFile`).
-pub const PROTOCOL_VERSION: u32 = 2;
+/// - `3`: agent status (`ObserveSnapshot::agents`, `ObserveEvent::AgentsUpdated`).
+///   A v2 client ignores the field and drops the event.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Minimum wire protocol version required for linked worktree inspection and
 /// net branch diff endpoints/targets.

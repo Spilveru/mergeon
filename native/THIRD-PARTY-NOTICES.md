@@ -28,6 +28,19 @@ licensed under the Apache License 2.0 to remain compatible with upstream Zed.
 
 ---
 
+## alacritty_terminal (`alacritty_terminal`)
+
+Terminal emulation and PTY handling for Mergeon's integrated terminal (`native/crates/mergeon-terminal`).
+
+- Copyright 2020 The Alacritty Project
+- License: **Apache-2.0**
+- Upstream repository: <https://github.com/alacritty/alacritty>
+- `native/crates/mergeon-terminal/src/pty_loop.rs` is adapted from
+  `alacritty_terminal::event_loop` (version 0.26.0); the file header lists the changes. Those
+  changes are also licensed under the Apache License 2.0.
+
+---
+
 ## Geist & Geist Mono Typefaces
 
 Bundled in `native/crates/mergeon-ui/assets/fonts/`.

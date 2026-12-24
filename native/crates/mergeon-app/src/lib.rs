@@ -146,6 +146,7 @@
 //! }
 //! ```
 
+pub mod agents;
 pub mod clone_url;
 mod convert;
 pub mod credentials;

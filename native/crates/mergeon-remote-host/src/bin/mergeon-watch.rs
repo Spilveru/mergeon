@@ -9,6 +9,8 @@
 //!   mergeon-watch service install [OPTIONS]  Install & start a systemd --user background service (Linux)
 //!   mergeon-watch service uninstall          Stop & remove the systemd --user service (Linux)
 //!   mergeon-watch service status             Show systemd service + live daemon status
+//!   mergeon-watch hooks install|uninstall|status  Claude Code hooks that report agent status
+//!   mergeon-watch --agent-hook claude        What each Claude Code hook runs (internal)
 
 use std::fs;
 use std::io::{self, BufRead, IsTerminal};
@@ -20,6 +22,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use mergeon_agent::install::{
+    claude_hooks_installed, claude_settings_path, install_claude_hooks, uninstall_claude_hooks,
+    watch_hook_command,
+};
 use mergeon_remote_host::{
     ADMIN_TOKEN_HEADER, AdminPairRequest, AdminPairResponse, AdminRevokeRequest,
     AdminRevokeResponse, AdminStatusResponse, HostConfig, RUNTIME_FILE_NAME, RuntimeInfo,
@@ -43,6 +49,8 @@ struct ServeOptions {
     max_depth: usize,
     state_dir: Option<PathBuf>,
     pair_ttl: i64,
+    /// No mandar el estado de los agentes (protocolo v3) a los clientes.
+    no_agent_status: bool,
 }
 
 impl Default for ServeOptions {
@@ -57,6 +65,7 @@ impl Default for ServeOptions {
             max_depth: DEFAULT_MAX_DEPTH,
             state_dir: None,
             pair_ttl: DEFAULT_PAIR_TTL_SECS,
+            no_agent_status: false,
         }
     }
 }
@@ -84,6 +93,19 @@ enum CliCommand {
     ServiceStatus {
         state_dir: Option<PathBuf>,
     },
+    HooksInstall {
+        state_dir: Option<PathBuf>,
+    },
+    HooksUninstall,
+    HooksStatus {
+        state_dir: Option<PathBuf>,
+    },
+}
+
+/// Spool donde los hooks de Claude Code del host dejan el estado de cada
+/// sesión, y de donde el servidor lo lee.
+fn agent_spool_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("agents").join("spool")
 }
 
 fn default_state_dir() -> PathBuf {
@@ -200,6 +222,7 @@ fn parse_serve_options(args: &[String]) -> Result<Option<ServeOptions>> {
                     .parse::<i64>()
                     .map_err(|e| anyhow!("Invalid --pair-ttl '{value}': {e}"))?;
             }
+            "--no-agent-status" => opts.no_agent_status = true,
             other => {
                 bail!("Unknown argument '{other}'. Run with --help for usage.");
             }
@@ -327,6 +350,26 @@ fn parse_command(raw: &[String]) -> Result<CliCommand> {
                 }
             }
         }
+        "hooks" => {
+            let Some(action) = raw.get(1).map(String::as_str) else {
+                return Ok(CliCommand::Help);
+            };
+            match action {
+                "-h" | "--help" => Ok(CliCommand::Help),
+                "install" => match parse_state_dir_only(&raw[2..])? {
+                    Some(state_dir) => Ok(CliCommand::HooksInstall { state_dir }),
+                    None => Ok(CliCommand::Help),
+                },
+                "uninstall" => Ok(CliCommand::HooksUninstall),
+                "status" => match parse_state_dir_only(&raw[2..])? {
+                    Some(state_dir) => Ok(CliCommand::HooksStatus { state_dir }),
+                    None => Ok(CliCommand::Help),
+                },
+                other => {
+                    bail!("Unknown hooks subcommand '{other}' (expected install|uninstall|status)")
+                }
+            }
+        }
         arg if arg.starts_with('-') => match parse_serve_options(raw)? {
             Some(opts) => Ok(CliCommand::Serve(opts)),
             None => Ok(CliCommand::Help),
@@ -349,6 +392,9 @@ USAGE:
   mergeon-watch service install [OPTIONS]   Install & start a systemd --user service (Linux)
   mergeon-watch service uninstall           Stop & remove the systemd --user service (Linux)
   mergeon-watch service status              Show systemd service & daemon status
+  mergeon-watch hooks install               Report Claude Code sessions on this host to paired clients
+  mergeon-watch hooks uninstall             Remove those hooks from the Claude Code settings
+  mergeon-watch hooks status                Show whether the hooks are installed
 
 SERVE / SERVICE INSTALL OPTIONS:
   --bind <ip:port>          Socket address to bind (defaults to Tailscale IPv4 or 127.0.0.1)
@@ -360,7 +406,15 @@ SERVE / SERVICE INSTALL OPTIONS:
   --max-depth <n>           Maximum scan depth for 'roots' mode (default: {DEFAULT_MAX_DEPTH})
   --state-dir <path>        Directory for host_id, sessions.json, and runtime.json
   --pair-ttl <secs>         Pairing code lifetime in seconds (default: {DEFAULT_PAIR_TTL_SECS})
-  -h, --help                Show this help message"
+  --no-agent-status         Do not send Claude Code session status to clients
+  -h, --help                Show this help message
+
+AGENT STATUS:
+  `hooks install` adds hooks to ~/.claude/settings.json (or $CLAUDE_CONFIG_DIR) after
+  backing the file up. Each hook writes the session's state (working, needs input,
+  finished; never the prompt) under <state-dir>/agents/spool, and paired clients see
+  the sessions of the repositories this host exposes. Pass the same --state-dir as
+  `serve` if you use one."
     );
 }
 
@@ -528,6 +582,7 @@ fn cmd_serve(opts: ServeOptions) -> Result<()> {
         state_dir: state_dir.clone(),
         mergeon_settings_path: None,
         allow_non_tailscale_for_tests: false,
+        agent_spool: (!opts.no_agent_status).then(|| agent_spool_dir(&state_dir)),
     })?;
 
     let initial_uri = handle.create_pairing_uri(opts.pair_ttl)?;
@@ -544,6 +599,13 @@ fn cmd_serve(opts: ServeOptions) -> Result<()> {
     );
     println!(" Mode       : {exposure_mode:?}");
     println!(" State Dir  : {}", state_dir.display());
+    if opts.no_agent_status {
+        println!(" Agents     : off (--no-agent-status)");
+    } else if claude_settings_file().is_some_and(|path| claude_hooks_installed(&path)) {
+        println!(" Agents     : on (Claude Code hooks installed)");
+    } else {
+        println!(" Agents     : run `mergeon-watch hooks install` to share Claude Code status");
+    }
     println!("------------------------------------------------------------");
     println!(" Pairing URI (valid for {}s, one-time use):", opts.pair_ttl);
     println!("   {}", initial_uri.to_uri_string());
@@ -767,6 +829,9 @@ fn render_systemd_unit(exe_path: &Path, opts: &ServeOptions) -> String {
         exec_parts.push("--state-dir".to_string());
         exec_parts.push(systemd_quote(&dir.to_string_lossy()));
     }
+    if opts.no_agent_status {
+        exec_parts.push("--no-agent-status".to_string());
+    }
     let exec_start = exec_parts.join(" ");
 
     format!(
@@ -928,7 +993,111 @@ fn cmd_service_status(state_dir: Option<PathBuf>) -> Result<()> {
     }
 }
 
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn claude_settings_file() -> Option<PathBuf> {
+    claude_settings_path(home_dir().as_deref(), |name| std::env::var_os(name))
+}
+
+fn cmd_hooks_install(state_dir: Option<PathBuf>) -> Result<()> {
+    let settings = claude_settings_file()
+        .ok_or_else(|| anyhow!("Could not find the Claude Code settings (HOME is not set)"))?;
+    let exe = std::env::current_exe()?;
+    let command = watch_hook_command(&exe, state_dir.as_deref());
+    let outcome = install_claude_hooks(&settings, &command)
+        .map_err(|e| anyhow!("Could not update {}: {e}", settings.display()))?;
+    let spool = agent_spool_dir(&state_dir.unwrap_or_else(default_state_dir));
+    if outcome.changed {
+        println!("Installed the Mergeon hooks in {}", settings.display());
+    } else {
+        println!(
+            "The Mergeon hooks were already installed in {}",
+            settings.display()
+        );
+    }
+    if let Some(backup) = outcome.backup {
+        println!("Backup of the previous file: {}", backup.display());
+    }
+    println!(
+        "Claude Code sessions on this host now report to {}",
+        spool.display()
+    );
+    println!("Sessions started before this keep running without status until restarted.");
+    Ok(())
+}
+
+fn cmd_hooks_uninstall() -> Result<()> {
+    let settings = claude_settings_file()
+        .ok_or_else(|| anyhow!("Could not find the Claude Code settings (HOME is not set)"))?;
+    let outcome = uninstall_claude_hooks(&settings)
+        .map_err(|e| anyhow!("Could not update {}: {e}", settings.display()))?;
+    if outcome.changed {
+        println!("Removed the Mergeon hooks from {}", settings.display());
+    } else {
+        println!("No Mergeon hooks in {}", settings.display());
+    }
+    if let Some(backup) = outcome.backup {
+        println!("Backup of the previous file: {}", backup.display());
+    }
+    Ok(())
+}
+
+fn cmd_hooks_status(state_dir: Option<PathBuf>) -> Result<()> {
+    let spool = agent_spool_dir(&state_dir.unwrap_or_else(default_state_dir));
+    match claude_settings_file() {
+        Some(settings) if claude_hooks_installed(&settings) => {
+            println!("Hooks    : installed in {}", settings.display());
+        }
+        Some(settings) => println!("Hooks    : not installed in {}", settings.display()),
+        None => println!("Hooks    : unknown (HOME is not set)"),
+    }
+    let sessions = mergeon_agent::spool::read_all(&spool);
+    println!(
+        "Spool    : {} ({} sessions)",
+        spool.display(),
+        sessions.len()
+    );
+    for record in sessions {
+        println!(
+            "  {} {:?} {}{}",
+            record.agent.label(),
+            record.state,
+            record.cwd,
+            record
+                .reason
+                .map(|reason| format!(" — {reason}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+/// `mergeon-watch --agent-hook claude [--state-dir <dir>]`: lo que corre
+/// cada hook de Claude Code. Nunca falla ni escribe en stdout.
+fn run_agent_hook(args: &[std::ffi::OsString]) -> i32 {
+    let state_dir = args
+        .iter()
+        .position(|arg| arg == "--state-dir")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from)
+        .unwrap_or_else(default_state_dir);
+    let spool = agent_spool_dir(&state_dir);
+    mergeon_agent::hook::run_with_own_spool(args, Some(&spool))
+}
+
 fn main() -> Result<()> {
+    let args_os: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args_os
+        .first()
+        .is_some_and(|arg| arg == mergeon_agent::HOOK_FLAG)
+    {
+        std::process::exit(run_agent_hook(&args_os[1..]));
+    }
     let raw: Vec<String> = std::env::args().skip(1).collect();
     match parse_command(&raw)? {
         CliCommand::Help => {
@@ -946,6 +1115,9 @@ fn main() -> Result<()> {
         CliCommand::ServiceInstall(opts) => cmd_service_install(opts),
         CliCommand::ServiceUninstall => cmd_service_uninstall(),
         CliCommand::ServiceStatus { state_dir } => cmd_service_status(state_dir),
+        CliCommand::HooksInstall { state_dir } => cmd_hooks_install(state_dir),
+        CliCommand::HooksUninstall => cmd_hooks_uninstall(),
+        CliCommand::HooksStatus { state_dir } => cmd_hooks_status(state_dir),
     }
 }
 
@@ -1007,6 +1179,42 @@ mod tests {
                 ..Default::default()
             })
         );
+        assert_eq!(
+            parse_command(&["serve".into(), "--no-agent-status".into()]).unwrap(),
+            CliCommand::Serve(ServeOptions {
+                no_agent_status: true,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            parse_command(&[
+                "hooks".into(),
+                "install".into(),
+                "--state-dir".into(),
+                "/srv/mw".into()
+            ])
+            .unwrap(),
+            CliCommand::HooksInstall {
+                state_dir: Some("/srv/mw".into())
+            }
+        );
+        assert_eq!(
+            parse_command(&["hooks".into(), "uninstall".into()]).unwrap(),
+            CliCommand::HooksUninstall
+        );
+        assert_eq!(
+            parse_command(&["hooks".into(), "status".into()]).unwrap(),
+            CliCommand::HooksStatus { state_dir: None }
+        );
+        assert!(parse_command(&["hooks".into(), "frobnicate".into()]).is_err());
+    }
+
+    #[test]
+    fn agent_status_lives_under_the_state_dir() {
+        assert_eq!(
+            agent_spool_dir(Path::new("/srv/mw")),
+            Path::new("/srv/mw/agents/spool")
+        );
     }
 
     #[test]
@@ -1024,5 +1232,14 @@ mod tests {
         assert!(unit.contains("--root \"/home/ubuntu/my projects\""));
         assert!(unit.contains("--label vps-dev"));
         assert!(unit.contains("Restart=on-failure"));
+        assert!(!unit.contains("--no-agent-status"));
+        let unit = render_systemd_unit(
+            Path::new("/usr/bin/mergeon-watch"),
+            &ServeOptions {
+                no_agent_status: true,
+                ..Default::default()
+            },
+        );
+        assert!(unit.contains(" --no-agent-status"));
     }
 }

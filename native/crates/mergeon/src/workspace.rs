@@ -27,10 +27,26 @@ use mergeon_ui::menu::{MenuItem, MenuTriggerExt as _};
 use mergeon_ui::style::text;
 use mergeon_ui::{ActivePaletteExt, IconTone, Lucide, Radius};
 
+use mergeon_app::agents::TerminalRequest;
 use mergeon_view_canvas::{CanvasView, CanvasViewEvent};
 use mergeon_view_changes::{ChangesMode, ChangesView};
 use mergeon_view_commits::{CommitsView, CommitsViewEvent, HistoricalFileTabView};
 use mergeon_view_sidebar::{Sidebar, SidebarResizer};
+use mergeon_view_terminal::{AgentEnv, Launch, TabAgentStatus, TerminalPanel, TerminalPanelEvent};
+
+/// Variables del entorno de Mergeon que no llegan al shell del panel de
+/// terminal: las del AppImage (y su canal de actualizaciones) y las de git
+/// que fijaría un hook desde el que se lanzó la app.
+const TERMINAL_ENV_REMOVE: &[&str] = &[
+    "APPIMAGE",
+    "APPDIR",
+    "OWD",
+    "ARGV0",
+    "APP_UPDATE_FEED_URL",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+];
 
 /// Alto de la barra de documentos.
 pub const DOCUMENT_BAR_HEIGHT: f32 = 32.0;
@@ -148,6 +164,12 @@ pub struct RepositoryWorkspaceView {
     panel_focus: FocusHandle,
     /// Última pestaña activa pintada, para soltar el foco al cambiar de vista.
     rendered_tab: Option<String>,
+    /// Panel de terminal, creado al abrirlo por primera vez. Al ocultarlo
+    /// sigue vivo (y sus shells también).
+    terminal: Option<Entity<TerminalPanel>>,
+    /// Si el panel estaba abierto en el último render (`None` antes del
+    /// primero): abrirlo da el foco al terminal, salvo al restaurar la sesión.
+    terminal_was_open: Option<bool>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -212,6 +234,7 @@ impl RepositoryWorkspaceView {
                         }
                     }
                     mergeon_app::AppEvent::MutationRecorded { repo_id, .. }
+                    | mergeon_app::AppEvent::AgentTurnEnded { repo_id, .. }
                         if repo_id == &this.repo_id =>
                     {
                         if let Some(canvas) = &this.canvas {
@@ -221,7 +244,21 @@ impl RepositoryWorkspaceView {
                     _ => {}
                 },
             ),
+            // Estado de los agentes de las pestañas del terminal.
+            cx.observe_in(&model, window, |this: &mut Self, _, window, cx| {
+                this.sync_agents(window, cx)
+            }),
+            cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+                if let Some(panel) = &this.terminal {
+                    panel.update(cx, |panel, cx| panel.mark_active_seen(window, cx));
+                }
+            }),
         ];
+        // Pedidos al terminal que llegaron antes de que existiera la vista
+        // (ir al agente que espera en un repositorio que no se había mostrado).
+        cx.defer_in(window, |this: &mut Self, window, cx| {
+            this.sync_agents(window, cx)
+        });
         let this = cx.weak_entity();
         cx.defer(move |cx| {
             this.update(cx, |this, cx| {
@@ -250,6 +287,8 @@ impl RepositoryWorkspaceView {
             scrolled_file_tab: None,
             panel_focus: cx.focus_handle().tab_stop(false),
             rendered_tab: None,
+            terminal: None,
+            terminal_was_open: None,
             _subscriptions: subscriptions,
         }
     }
@@ -334,6 +373,166 @@ impl RepositoryWorkspaceView {
         self._subscriptions.push(sub);
         self.canvas = Some(canvas.clone());
         canvas
+    }
+
+    fn ensure_terminal(
+        &mut self,
+        path: &str,
+        height: Option<f64>,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalPanel> {
+        if let Some(panel) = &self.terminal {
+            return panel.clone();
+        }
+        let env_remove = TERMINAL_ENV_REMOVE
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let height = height.map(|height| px(height as f32));
+        let agent_env = {
+            let model = self.model.read(cx);
+            AgentEnv {
+                spool: model.agent_spool_dir().map(Into::into),
+                claude_settings: model.claude_settings_path().map(Into::into),
+            }
+        };
+        let panel = cx.new(|cx| {
+            let mut panel = TerminalPanel::new(path, height, env_remove, cx);
+            panel.set_agent_env(agent_env);
+            panel
+        });
+        let repo_path = path.to_string();
+        let sub = cx.subscribe(
+            &panel,
+            move |this, _, event: &TerminalPanelEvent, cx| match event {
+                TerminalPanelEvent::Hide => this.model.update(cx, |model, cx| {
+                    model.set_terminal_open(&repo_path, false, cx)
+                }),
+                TerminalPanelEvent::Resized(height) => this.model.update(cx, |model, cx| {
+                    model.set_terminal_height(&repo_path, f64::from(f32::from(*height)), cx)
+                }),
+                TerminalPanelEvent::AgentSignal(record) => this
+                    .model
+                    .update(cx, |model, cx| model.report_agent(record.clone(), cx)),
+                TerminalPanelEvent::Seen(terminal) => this
+                    .model
+                    .update(cx, |model, cx| model.mark_agent_terminal_seen(terminal, cx)),
+                TerminalPanelEvent::TerminalGone(terminal) => this
+                    .model
+                    .update(cx, |model, cx| model.end_agent_terminal(terminal, cx)),
+                TerminalPanelEvent::TabOpened(terminal) => this.model.update(cx, |model, _| {
+                    model.register_agent_terminal(terminal, &repo_path)
+                }),
+            },
+        );
+        self._subscriptions.push(sub);
+        self.terminal = Some(panel.clone());
+        panel
+    }
+
+    /// Atiende los pedidos al terminal de este repositorio y pasa el estado
+    /// de los agentes al panel y al Live Canvas.
+    fn sync_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .model
+            .read(cx)
+            .repository(&self.repo_id)
+            .map(|repo| repo.path.clone())
+        else {
+            return;
+        };
+        if self.model.read(cx).has_terminal_requests(&path) {
+            let requests = self
+                .model
+                .update(cx, |model, _| model.take_terminal_requests(&path));
+            let height = self.model.read(cx).terminal_height(&path);
+            let panel = self.ensure_terminal(&path, height, cx);
+            panel.update(cx, |panel, cx| {
+                for request in requests {
+                    match request {
+                        TerminalRequest::Open { cwd, agent } => {
+                            let launch = agent.map_or(Launch::Shell, Launch::Agent);
+                            panel.open_tab_in(launch, cwd.map(Into::into), window, cx);
+                        }
+                        TerminalRequest::Focus { terminal } => {
+                            panel.focus_terminal(&terminal, window, cx);
+                        }
+                    }
+                }
+            });
+        }
+        if let Some(canvas) = self.canvas.clone() {
+            let marks = self.model.read(cx).agent_marks();
+            canvas.update(cx, |canvas, cx| canvas.set_agent_marks(marks, cx));
+        }
+        self.sync_agent_statuses(window, cx);
+    }
+
+    /// Pasa al panel el estado de agente de cada una de sus pestañas.
+    fn sync_agent_statuses(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.terminal.clone() else {
+            return;
+        };
+        let model = self.model.read(cx);
+        let statuses: HashMap<String, TabAgentStatus> = panel
+            .read(cx)
+            .terminal_ids()
+            .into_iter()
+            .filter_map(|terminal| {
+                let status = model.agent_for_terminal(&terminal)?;
+                let record = status.record;
+                Some((
+                    terminal,
+                    TabAgentStatus {
+                        agent: record.agent,
+                        state: record.state,
+                        reason: record.reason,
+                        unseen: status.unseen,
+                    },
+                ))
+            })
+            .collect();
+        panel.update(cx, |panel, cx| {
+            panel.set_agent_statuses(statuses, window, cx)
+        });
+    }
+
+    /// Abre o cierra el panel según el estado del repositorio: al abrirlo
+    /// arranca un shell si no hay ninguno y le da el foco; al cerrarlo, si el
+    /// foco estaba en el terminal, vuelve a la vista.
+    fn sync_terminal(
+        &mut self,
+        path: &str,
+        workspace: &RepositoryWorkspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TerminalPanel>> {
+        let open = workspace.terminal_open;
+        let was_open = self.terminal_was_open.replace(open);
+        if open {
+            let panel = self.ensure_terminal(path, workspace.terminal_height, cx);
+            if was_open != Some(true) {
+                let focus = was_open.is_some();
+                let panel_for_open = panel.clone();
+                cx.defer_in(window, move |_, window, cx| {
+                    panel_for_open.update(cx, |panel, cx| {
+                        panel.ensure_tab(window, cx);
+                        if focus {
+                            panel.focus_active(window, cx);
+                        }
+                    });
+                });
+            }
+            Some(panel)
+        } else {
+            if was_open == Some(true)
+                && let Some(panel) = &self.terminal
+                && panel.read(cx).contains_focus(window, cx)
+            {
+                window.focus(&self.panel_focus, cx);
+            }
+            None
+        }
     }
 
     fn file_panel(
@@ -1166,6 +1365,7 @@ impl Render for RepositoryWorkspaceView {
                     .child(self.sidebar.clone()),
             );
 
+        let terminal = self.sync_terminal(&path, &workspace, window, cx);
         let right = div()
             .flex()
             .flex_col()
@@ -1186,7 +1386,8 @@ impl Render for RepositoryWorkspaceView {
                     .overflow_hidden()
                     .track_focus(&self.panel_focus)
                     .child(panel),
-            );
+            )
+            .when_some(terminal, |right, terminal| right.child(terminal));
 
         div()
             .flex()

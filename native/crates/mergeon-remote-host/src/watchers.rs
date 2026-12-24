@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::Result;
+use mergeon_agent::{AgentRecord, now_ms, spool};
 use mergeon_observe::{
     DEFAULT_OBSERVE_COMMIT_LIMIT, ObserveEvent, ObserveSnapshot, ObservedWorktree,
     WorkingTreeSnapshot, compute_working_tree_deltas, now_timestamp_ms, read_local_snapshot,
@@ -23,11 +24,14 @@ use mergeon_runtime::{
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::agents::{SpoolFingerprint, agents_for_repository, attach_agents};
+
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 const WORKTREE_POLL_INTERVAL: Duration = Duration::from_millis(2500);
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(120);
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(750);
 const BROADCAST_CAPACITY: usize = 64;
+const AGENT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 struct ActiveWatch {
     repo_path: PathBuf,
@@ -46,6 +50,8 @@ struct ActiveWatch {
 pub struct RepoWatcherHub {
     runtime: Handle,
     active: Mutex<HashMap<String, ActiveWatch>>,
+    /// Spool de los hooks de agentes; `None` apaga el estado de agentes.
+    agent_spool: Option<PathBuf>,
 }
 
 /// RAII subscription handle for a watched repository's live SSE stream.
@@ -58,6 +64,7 @@ pub struct RepoSubscription {
     repo_path: PathBuf,
     rx: broadcast::Receiver<SseEnvelope>,
     seq: Arc<AtomicU64>,
+    agent_spool: Option<PathBuf>,
 }
 
 impl RepoSubscription {
@@ -70,8 +77,12 @@ impl RepoSubscription {
     /// wraps it in a sequenced [`SseEnvelope`].
     pub async fn fresh_snapshot_envelope(&self) -> Result<SseEnvelope> {
         let path = self.repo_path.clone();
+        let agent_spool = self.agent_spool.clone();
         let snap = tokio::task::spawn_blocking(move || {
-            read_local_snapshot(&path, DEFAULT_OBSERVE_COMMIT_LIMIT)
+            read_local_snapshot(&path, DEFAULT_OBSERVE_COMMIT_LIMIT).map(|mut snap| {
+                attach_agents(&mut snap, agent_spool.as_deref(), &path);
+                snap
+            })
         })
         .await??;
         let id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -90,11 +101,19 @@ impl Drop for RepoSubscription {
 
 impl RepoWatcherHub {
     /// Creates a new watcher hub running background refresh tasks on `runtime`.
-    pub fn new(runtime: Handle) -> Arc<Self> {
+    /// With `agent_spool`, snapshots and streams carry the agent sessions of
+    /// each repository (protocol v3).
+    pub fn new(runtime: Handle, agent_spool: Option<PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             runtime,
             active: Mutex::new(HashMap::new()),
+            agent_spool,
         })
+    }
+
+    /// The agent hooks spool, if agent status is on.
+    pub fn agent_spool(&self) -> Option<&Path> {
+        self.agent_spool.as_deref()
     }
 
     /// Subscribes to live events for `(repo_id, repo_path)` and returns the
@@ -105,9 +124,11 @@ impl RepoWatcherHub {
         repo_path: PathBuf,
     ) -> Result<(SseEnvelope, RepoSubscription)> {
         let path_for_snap = repo_path.clone();
+        let agent_spool = self.agent_spool.clone();
         let (initial_snapshot, initial_head_fp, initial_refs_fp, initial_wt_fp) =
             tokio::task::spawn_blocking(move || -> Result<_> {
-                let snap = read_local_snapshot(&path_for_snap, DEFAULT_OBSERVE_COMMIT_LIMIT)?;
+                let mut snap = read_local_snapshot(&path_for_snap, DEFAULT_OBSERVE_COMMIT_LIMIT)?;
+                attach_agents(&mut snap, agent_spool.as_deref(), &path_for_snap);
                 let head_fp = get_head_fingerprint(&path_for_snap);
                 let refs_fp = get_refs_fingerprint(&path_for_snap);
                 let wt_fp = compute_linked_worktree_fingerprint(&snap.worktrees);
@@ -157,6 +178,7 @@ impl RepoWatcherHub {
                     shutdown_rx,
                     task_tx,
                     task_seq,
+                    self.agent_spool.clone(),
                 ));
 
                 active.insert(
@@ -187,6 +209,7 @@ impl RepoWatcherHub {
             repo_path,
             rx,
             seq,
+            agent_spool: self.agent_spool.clone(),
         };
 
         Ok((initial_envelope, subscription))
@@ -247,6 +270,11 @@ struct WatchBaseline {
     current_branch: String,
     head_fingerprint: Option<String>,
     refs_fingerprint: Option<String>,
+    /// Las últimas sesiones de agente enviadas.
+    agents: Vec<AgentRecord>,
+    /// Con qué se calcularon: huella del spool, worktrees y minuto (para que
+    /// las sesiones viejas caigan aunque el spool no cambie).
+    agent_inputs: Option<(SpoolFingerprint, Vec<String>, u64)>,
 }
 
 impl WatchBaseline {
@@ -264,6 +292,8 @@ impl WatchBaseline {
             current_branch: snapshot.current_branch.clone(),
             head_fingerprint,
             refs_fingerprint,
+            agents: snapshot.agents.clone(),
+            agent_inputs: None,
         }
     }
 }
@@ -398,7 +428,11 @@ async fn run_repo_watch_loop(
     mut shutdown_rx: oneshot::Receiver<()>,
     tx: broadcast::Sender<SseEnvelope>,
     seq: Arc<AtomicU64>,
+    agent_spool: Option<PathBuf>,
 ) {
+    let mut agent_poll = tokio::time::interval(AGENT_POLL_INTERVAL);
+    agent_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    agent_poll.tick().await;
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Skip the immediate first tick so we don't spam a heartbeat right after Snapshot.
@@ -411,6 +445,40 @@ async fn run_repo_watch_loop(
         tokio::select! {
             _ = &mut shutdown_rx => {
                 break;
+            }
+            _ = agent_poll.tick(), if agent_spool.is_some() => {
+                let Some(dir) = agent_spool.clone() else {
+                    continue;
+                };
+                let path = repo_path.clone();
+                let worktrees: Vec<String> =
+                    baseline.worktrees.iter().map(|w| w.path.clone()).collect();
+                let prev_inputs = baseline.agent_inputs.clone();
+                let probe = tokio::task::spawn_blocking(move || {
+                    let now = now_ms();
+                    let inputs = (spool::fingerprint(&dir), worktrees, now / 60_000);
+                    if prev_inputs.as_ref() == Some(&inputs) {
+                        return None;
+                    }
+                    let agents =
+                        agents_for_repository(&spool::read_all(&dir), &path, &inputs.1, now);
+                    Some((inputs, agents))
+                })
+                .await;
+                if let Ok(Some((inputs, agents))) = probe {
+                    baseline.agent_inputs = Some(inputs);
+                    if agents != baseline.agents {
+                        baseline.agents = agents.clone();
+                        let id = seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        let _ = tx.send(SseEnvelope {
+                            id,
+                            event: ObserveEvent::AgentsUpdated {
+                                agents,
+                                timestamp_ms: now_timestamp_ms(),
+                            },
+                        });
+                    }
+                }
             }
             _ = heartbeat.tick() => {
                 let id = seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -663,7 +731,7 @@ mod tests {
         git(root, &["add", "."]);
         git(root, &["commit", "-m", "Initial"]);
 
-        let hub = RepoWatcherHub::new(Handle::current());
+        let hub = RepoWatcherHub::new(Handle::current(), None);
         assert_eq!(hub.active_watcher_count(), 0);
 
         let (env1, sub1) = hub
@@ -695,7 +763,7 @@ mod tests {
         git(root, &["add", "."]);
         git(root, &["commit", "-m", "Initial"]);
 
-        let hub = RepoWatcherHub::new(Handle::current());
+        let hub = RepoWatcherHub::new(Handle::current(), None);
         let (_init, mut sub) = hub
             .subscribe("repo-main-only".into(), root.to_path_buf())
             .await
@@ -747,7 +815,7 @@ mod tests {
         // Make `a.txt` already dirty with +1/-1 before subscribing.
         std::fs::write(wt_dir.join("a.txt"), "bravo\n").unwrap();
 
-        let hub = RepoWatcherHub::new(Handle::current());
+        let hub = RepoWatcherHub::new(Handle::current(), None);
         let (_init, mut sub) = hub
             .subscribe("repo-linked".into(), main_dir.clone())
             .await

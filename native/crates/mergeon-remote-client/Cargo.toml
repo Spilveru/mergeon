@@ -17,6 +17,7 @@ ureq = "3.4"
 url = "2.5"
 
 [dev-dependencies]
+mergeon-agent.workspace = true
 mergeon-remote-host.workspace = true
 tempfile.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

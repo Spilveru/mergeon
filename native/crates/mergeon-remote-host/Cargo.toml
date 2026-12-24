@@ -18,6 +18,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 log.workspace = true
+mergeon-agent.workspace = true
 mergeon-git-query.workspace = true
 mergeon-observe.workspace = true
 mergeon-remote-protocol.workspace = true

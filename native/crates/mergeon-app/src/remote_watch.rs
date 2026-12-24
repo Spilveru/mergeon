@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use gpui_kit::{AppContext as _, Context, Task};
+use mergeon_agent::{AgentMark, AgentRecord};
 use mergeon_remote_client::{
     PairedHostCredentials, RemoteHostClient, RemoteObserveSource, pair_with_uri,
 };
@@ -51,11 +52,23 @@ pub struct OpenRemoteRepoTab {
     pub repo_path: String,
     pub current_branch: String,
     pub is_dirty: bool,
+    /// Sesiones de agente en el repositorio del host (protocolo v3; vacío
+    /// con un host v2).
+    pub agents: Vec<AgentRecord>,
 }
 
 impl OpenRemoteRepoTab {
     pub fn make_id(host_id: &str, repo_id: &str) -> String {
         format!("remote:{host_id}:{repo_id}")
+    }
+
+    /// Lo que la pestaña muestra del agente más urgente. En un host remoto
+    /// no hay "visto": un fin se muestra hasta que la sesión cambie.
+    pub fn agent_mark(&self) -> Option<AgentMark> {
+        self.agents
+            .iter()
+            .filter_map(|record| AgentMark::new(record, true))
+            .max_by_key(|mark| mark.state.urgency())
     }
 }
 
@@ -340,6 +353,9 @@ impl AppModel {
         let settings = self.remote_watch.host_settings.clone();
         let known_ts = self.remote_watch.tailscale.clone();
         let settings_path = default_mergeon_settings_path();
+        // Los terminales de la app escriben aquí: el host embebido muestra a
+        // los clientes las sesiones de los repositorios que expone.
+        let agent_spool = self.agent_spool_dir().map(PathBuf::from);
         self.remote_watch.host_error = None;
         cx.notify();
 
@@ -395,6 +411,7 @@ impl AppModel {
                         state_dir,
                         mergeon_settings_path: settings_path,
                         allow_non_tailscale_for_tests: false,
+                        agent_spool,
                     };
                     let handle = start_host(config)?;
                     Ok::<_, anyhow::Error>((Arc::new(handle), ts))
@@ -728,6 +745,7 @@ impl AppModel {
                 repo_path: repo.path,
                 current_branch: repo.current_branch,
                 is_dirty: repo.is_dirty,
+                agents: Vec::new(),
             });
         }
         self.select_remote_tab(&tab_id, cx);
@@ -802,6 +820,55 @@ impl AppModel {
                 cx.notify();
             }
         }
+    }
+
+    /// Reemplaza las sesiones de agente de una pestaña remota con las que
+    /// mandó el host, y avisa (con la ventana sin foco) de cada sesión que
+    /// pasó a pedir atención.
+    pub fn update_remote_tab_agents(
+        &mut self,
+        tab_id: &str,
+        agents: Vec<AgentRecord>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self
+            .remote_watch
+            .open_remote_tabs
+            .iter_mut()
+            .find(|t| t.tab_id == tab_id)
+        else {
+            return;
+        };
+        if tab.agents == agents {
+            return;
+        }
+        let place = format!("{} ({})", tab.repo_name, tab.host_label);
+        let changed: Vec<AgentRecord> = agents
+            .iter()
+            .filter(|record| {
+                record.state.wants_attention()
+                    && !tab
+                        .agents
+                        .iter()
+                        .any(|old| old.session == record.session && old.state == record.state)
+            })
+            .cloned()
+            .collect();
+        tab.agents = agents;
+        if !self.shell.window_focused && self.settings.desktop_notifications {
+            for record in &changed {
+                if let Some((title, body)) = crate::agents::agent_notification_text(record, &place)
+                {
+                    cx.show_system_notification(gpui_kit::SystemNotification {
+                        tag: format!("mergeon-remote-agent-{}", record.session).into(),
+                        title: title.into(),
+                        body: body.into(),
+                        actions: Vec::new(),
+                    });
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Clears the active remote tab (called when switching to Home or a local repo).

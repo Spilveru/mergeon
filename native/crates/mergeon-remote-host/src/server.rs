@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::agents::attach_agents;
 use crate::auth::{HostAuthStore, PairRateLimiter, VerifiedSession, now_unix_secs};
 use crate::discovery::RepoCatalog;
 use crate::watchers::RepoWatcherHub;
@@ -109,6 +110,9 @@ pub struct HostConfig {
     pub state_dir: PathBuf,
     pub mergeon_settings_path: Option<PathBuf>,
     pub allow_non_tailscale_for_tests: bool,
+    /// Spool de los hooks de agentes cuyo estado se manda a los clientes
+    /// (protocolo v3); `None` no manda estado de agentes.
+    pub agent_spool: Option<PathBuf>,
 }
 
 struct ServerState {
@@ -243,6 +247,7 @@ pub fn start_host(config: HostConfig) -> Result<RemoteHostHandle> {
     let bind_addr = config.bind_addr;
     let configured_advertise = config.advertise_host.trim().to_string();
     let allow_non_tailscale = config.allow_non_tailscale_for_tests;
+    let agent_spool = config.agent_spool.clone();
     let admin_token = generate_random_token(32)?;
     let admin_token_for_state = admin_token.clone();
 
@@ -290,7 +295,7 @@ pub fn start_host(config: HostConfig) -> Result<RemoteHostHandle> {
                     configured_advertise
                 };
 
-                let watchers = RepoWatcherHub::new(tokio::runtime::Handle::current());
+                let watchers = RepoWatcherHub::new(tokio::runtime::Handle::current(), agent_spool);
                 let (shutdown_broadcast, _) = broadcast::channel::<()>(16);
                 let state = Arc::new(ServerState {
                     host_id,
@@ -892,7 +897,14 @@ async fn handle_snapshot(
         );
     };
 
-    match tokio::task::spawn_blocking(move || read_local_snapshot(&repo_path, limit)).await {
+    let agent_spool = state.watchers.agent_spool().map(Path::to_path_buf);
+    let read = move || {
+        read_local_snapshot(&repo_path, limit).map(|mut snapshot| {
+            attach_agents(&mut snapshot, agent_spool.as_deref(), &repo_path);
+            snapshot
+        })
+    };
+    match tokio::task::spawn_blocking(read).await {
         Ok(Ok(snapshot)) => json_response(StatusCode::OK, &snapshot),
         Ok(Err(err)) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1498,6 +1510,7 @@ mod tests {
             state_dir: tmp.path().join("state"),
             mergeon_settings_path: None,
             allow_non_tailscale_for_tests: false,
+            agent_spool: None,
         })
         .unwrap();
 
@@ -1562,6 +1575,7 @@ mod tests {
             state_dir: tmp.path().join("state"),
             mergeon_settings_path: None,
             allow_non_tailscale_for_tests: false,
+            agent_spool: None,
         })
         .unwrap();
 

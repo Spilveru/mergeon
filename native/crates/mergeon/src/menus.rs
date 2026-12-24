@@ -26,7 +26,7 @@ use crate::shortcuts::{
     CloneFromGitHub, CloneFromUrl, CloseRepository, CloseTab, Fetch, MinimizeWindow, NewBranch,
     NextRepositoryTab, OpenCommandPalette, OpenInEditor, OpenPreferences, OpenRepository,
     OpenShortcutsHelp, PreviousRepositoryTab, Pull, Push, Quit, ReloadApplication,
-    ReopenClosedRepository, ShowOperationsLog, ShowReflog, SwitchWorkspace,
+    ReopenClosedRepository, ShowOperationsLog, ShowReflog, SwitchWorkspace, ToggleTerminal,
 };
 
 actions!(
@@ -157,6 +157,7 @@ fn view_menu() -> Menu {
     Menu::new("View").items([
         MenuItem::action("Commits", ShowCommits),
         MenuItem::action("Local Changes", ShowChanges),
+        MenuItem::action("Terminal", ToggleTerminal),
         MenuItem::separator(),
         MenuItem::action("Operation Log", ShowOperationsLog),
         MenuItem::action("Reflog", ShowReflog),

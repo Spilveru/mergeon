@@ -546,6 +546,11 @@ impl Sidebar {
                 {
                     this.load_expanded_sections(cx);
                 }
+                if let AppEvent::AgentTurnEnded { repo_id, .. } = event
+                    && this.last_repo_id.as_deref() == Some(repo_id.as_str())
+                {
+                    this.agent_turn_ended(cx);
+                }
                 // Apertura externa de la búsqueda (atajo Cmd/Ctrl+F).
                 if matches!(event, AppEvent::FocusCommitSearch) {
                     this.show_search_panel(window, cx);
@@ -1130,6 +1135,7 @@ impl Sidebar {
         // `render` pinta desde la copia sin volver a leer el modelo.
         let data_changed = self.sync_data(window, cx);
         changed |= self.sync_render_key(cx);
+        changed |= self.sync_worktree_agents(cx);
 
         if changed || data_changed {
             cx.notify();
