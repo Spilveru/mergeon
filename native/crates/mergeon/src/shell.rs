@@ -3011,5 +3011,28 @@ mod tests {
             assert!(tab(&paths[0]).right() <= home.right(), "no se desplazó");
         })
         .expect("ventana");
+
+        // Minimizar, maximizar y cerrar siguen en la esquina. La ventana de
+        // prueba solo los dibuja en Windows.
+        if cfg!(target_os = "windows") {
+            cx.update_window(window, |_, window, cx| {
+                let settings = window.find("titlebar-settings").bounds();
+                let corner = point(window.viewport_size().width - px(8.), settings.center().y);
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: corner,
+                        pressed_button: None,
+                        modifiers: Default::default(),
+                    }),
+                    cx,
+                );
+            })
+            .expect("ventana");
+            assert_eq!(
+                cx.simulate_hit_test_window_control(window),
+                Some(WindowControlArea::Close),
+                "el botón de cerrar salió de la ventana"
+            );
+        }
     }
 }
