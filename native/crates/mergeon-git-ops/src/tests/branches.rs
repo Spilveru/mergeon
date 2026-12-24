@@ -365,11 +365,10 @@ fn fast_forward_refuses_a_branch_checked_out_in_a_worktree() {
         "{}",
         result.message
     );
+    // Solo la carpeta: en Windows la temporal puede venir en forma corta
+    // (`RUNNER~1`) y git responde con la larga.
     assert!(
-        result
-            .message
-            .contains(&worktree.to_string_lossy().replace('\\', "/"))
-            || result.message.contains(worktree.to_str().unwrap()),
+        result.message.contains("/wt-feature. "),
         "{}",
         result.message
     );
