@@ -5,6 +5,8 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+## [0.21.1] — 2026-12-24
+
 ### Cambiado
 
 - **Los menús y los botones de la ventana tienen su propia fila (Windows y Linux):** *File*, *Edit*, *View*… y minimizar, maximizar y cerrar van ahora en una fila baja encima de las pestañas, que ganan todo el ancho de la ventana. Esa fila es la que arrastra la ventana (doble clic la maximiza). En macOS no cambia nada: el menú sigue en la barra del sistema.
