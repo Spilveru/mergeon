@@ -51,6 +51,8 @@ use mergeon_ui::dialog::{AppDialog, DialogId, DialogWidth};
 use mergeon_view_sidebar::SidebarCommand;
 
 const TAB_BAR_HEIGHT: f32 = 36.0;
+/// Alto de la fila de los menús y los botones de la ventana (Windows y Linux).
+const MENU_ROW_HEIGHT: f32 = 28.0;
 /// Ancho máximo de una pestaña (el nombre se corta con elipsis). Las pestañas
 /// no se encogen por debajo de su contenido, como en VS Code y Zed: con
 /// muchas, la tira se desplaza (rueda), la activa se trae a la vista y "▾"
@@ -583,8 +585,8 @@ pub struct AppShell {
     scrolled_tab: Option<(usize, usize, bool, bool)>,
     /// Archivos de cada repositorio para "Go to file…".
     file_index: Entity<FileIndex>,
-    /// Menús de la ventana para Windows y Linux (`AppMenuBar` no encaja en la
-    /// barra de título estrecha; se pintan con los botones de `mergeon_ui`).
+    /// Menús de la ventana para Windows y Linux (`AppMenuBar` no encaja en una
+    /// fila tan baja; se pintan con los botones de `mergeon_ui`).
     /// En macOS los lleva la barra del sistema y no se dibujan aquí.
     app_menus: Vec<TitleBarMenu>,
     palette: Option<OpenPalette>,
@@ -2255,7 +2257,7 @@ impl AppShell {
         }
     }
 
-    /// La barra de menús de Windows y Linux, a la izquierda de las pestañas.
+    /// La barra de menús de Windows y Linux, en la fila de encima de las pestañas.
     /// En macOS devuelve `None`: el menú lo pinta el sistema.
     fn render_app_menu_bar(&self) -> Option<gpui_kit::AnyElement> {
         if cfg!(target_os = "macos") || self.app_menus.is_empty() {
@@ -2279,7 +2281,11 @@ impl AppShell {
         )
     }
 
-    fn render_tab_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tab_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
         let repositories: Vec<RepositoryTabInfo> = self.shown.tabs.clone();
         let remote_tabs: Vec<OpenRemoteRepoTab> = self.shown.remote_tabs.clone();
         let active_index = self.shown.active_tab_index;
@@ -2579,40 +2585,73 @@ impl AppShell {
             cx,
         );
 
-        TitleBar::new()
-            .h(px(TAB_BAR_HEIGHT))
-            // En macOS se queda el margen de `TitleBar` para los semáforos.
-            .when(!cfg!(target_os = "macos"), |bar| bar.pl_2())
-            .bg(cx.theme().background)
-            .border_color(cx.theme().border)
-            .child(
-                // Fuera del flujo, a todo lo ancho de la barra. El contenedor de
-                // `TitleBar` es un `flex_1` sin `min-width: 0`: crecía hasta el
-                // ancho de todas las pestañas juntas, así que la tira nunca se
-                // desplazaba y "+", "▾", el log y Settings salían de la ventana
-                // (#27). Así la barra mide lo que la ventana y la tira encoge.
-                div()
-                    .absolute()
-                    .inset_0()
-                    // El margen que `TitleBar` le pone a su contenedor en
-                    // pantalla completa (no alcanza a un hijo absoluto).
-                    .when(window.is_fullscreen(), |row| row.pl_3())
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .children(self.render_app_menu_bar())
-                    .child(home_tab)
-                    .children(workspace_switcher)
-                    .when(
-                        repository_count > 0 || remote_tab_count > 0 || settings_open,
-                        |bar| bar.child(tabs),
-                    )
-                    .child(open_repository)
-                    // Hueco libre: arrastra la ventana.
-                    .child(div().flex_1().min_w(px(24.)).h_full())
-                    .children(tab_list)
-                    .child(self.render_title_bar_actions(cx)),
+        let tab_row = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(home_tab)
+            .children(workspace_switcher)
+            .when(
+                repository_count > 0 || remote_tab_count > 0 || settings_open,
+                |bar| bar.child(tabs),
             )
+            .child(open_repository)
+            // Hueco libre: en macOS arrastra la ventana.
+            .child(div().flex_1().min_w(px(24.)).h_full())
+            .children(tab_list)
+            .child(self.render_title_bar_actions(cx));
+
+        let background = cx.theme().background;
+        let border = cx.theme().border;
+        if cfg!(target_os = "macos") {
+            // El menú va en la barra del sistema: las pestañas comparten fila
+            // con los semáforos, que tienen su margen en `TitleBar`.
+            return TitleBar::new()
+                .h(px(TAB_BAR_HEIGHT))
+                .bg(background)
+                .border_color(border)
+                .child(
+                    // Fuera del flujo, a todo lo ancho de la barra. El
+                    // contenedor de `TitleBar` es un `flex_1` sin `min-width:
+                    // 0`: crecía hasta el ancho de todas las pestañas juntas,
+                    // así que la tira nunca se desplazaba y "+", "▾", el log y
+                    // Settings salían de la ventana (#27). Así la barra mide lo
+                    // que la ventana y la tira encoge.
+                    tab_row
+                        .absolute()
+                        .inset_0()
+                        // El margen que `TitleBar` le pone a su contenedor en
+                        // pantalla completa (no alcanza a un hijo absoluto).
+                        .when(window.is_fullscreen(), |row| row.pl_3()),
+                )
+                .into_any_element();
+        }
+
+        // Windows y Linux: arriba los menús y los botones de la ventana (la fila
+        // que la arrastra); debajo, las pestañas a todo el ancho.
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .child(
+                TitleBar::new()
+                    .h(px(MENU_ROW_HEIGHT))
+                    .pl_2()
+                    .bg(background)
+                    // Sin línea entre las dos filas.
+                    .border_color(background)
+                    .children(self.render_app_menu_bar()),
+            )
+            .child(
+                tab_row
+                    .w_full()
+                    .h(px(TAB_BAR_HEIGHT))
+                    .px_2()
+                    .bg(background)
+                    .border_b_1()
+                    .border_color(border),
+            )
+            .into_any_element()
     }
 
     fn render_content(
@@ -2841,14 +2880,19 @@ mod tests {
             assert_eq!(control_area_over(cx, window, id), None, "{id}");
         }
 
-        // El hueco libre de la barra, a la derecha de las pestañas, sí mueve la
-        // ventana: la consulta funciona y la prueba de arriba no pasa por vacía.
+        // El hueco libre sí mueve la ventana (junto a los menús o, en macOS, a
+        // la derecha de las pestañas): la consulta funciona y la prueba de
+        // arriba no pasa por vacía.
         let empty = cx
             .update_window(window, |_, window, cx| {
                 window.render_frame(cx);
-                // Pasado "+" (que va pegado a la última pestaña).
-                let plus = window.find("titlebar-open-repository").bounds();
-                let empty = point(plus.right() + px(80.), plus.center().y);
+                // Pasado "Help" o, en macOS, "+" (pegado a la última pestaña).
+                let last = if cfg!(target_os = "macos") {
+                    window.find("titlebar-open-repository").bounds()
+                } else {
+                    window.find("app-menu-5").bounds()
+                };
+                let empty = point(last.right() + px(80.), last.center().y);
                 window.dispatch_event(
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position: empty,
@@ -2994,6 +3038,15 @@ mod tests {
                     "{id} fuera de la ventana ({width:?}): {bounds:?}"
                 );
             }
+            // Windows y Linux: los menús van en su fila, encima de las pestañas.
+            if !cfg!(target_os = "macos") {
+                let menu = window.find("app-menu-0").bounds();
+                let home = window.find("tab-home").bounds();
+                assert!(
+                    menu.top() >= px(0.) && menu.bottom() <= home.top(),
+                    "menús {menu:?}, Home {home:?}"
+                );
+            }
             // La tira se desplaza: la pestaña activa (la última abierta) se ve
             // entera entre Home y "+", y la primera quedó a la izquierda.
             let home = window.find("tab-home").bounds();
@@ -3016,8 +3069,8 @@ mod tests {
         // prueba solo los dibuja en Windows.
         if cfg!(target_os = "windows") {
             cx.update_window(window, |_, window, cx| {
-                let settings = window.find("titlebar-settings").bounds();
-                let corner = point(window.viewport_size().width - px(8.), settings.center().y);
+                let menu = window.find("app-menu-0").bounds();
+                let corner = point(window.viewport_size().width - px(8.), menu.center().y);
                 window.dispatch_event(
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position: corner,
