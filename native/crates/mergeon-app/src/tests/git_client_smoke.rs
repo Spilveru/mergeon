@@ -537,13 +537,15 @@ async fn history_rewriting_and_remotes(cx: &mut TestAppContext) {
     let colleague = repo.colleague(&origin);
     let remote_head = colleague.commit_and_push("c.txt", "c\n", "Remote change");
     repo.git(&["fetch", "origin"]);
-    let blocked = git!(app, cx, |model, cx| model.fast_forward_branch(
+    // Sin estar en `main`, la rama se avanza igual sin cambiar de rama.
+    let inactive = git!(app, cx, |model, cx| model.fast_forward_branch(
         &path,
         "main",
         "origin/main",
         cx
     ));
-    assert!(!blocked.success());
+    assert!(inactive.success(), "{}", inactive.message());
+    assert_eq!(repo.git(&["rev-parse", "main"]).trim(), remote_head);
     repo.git(&["checkout", "main"]);
     let forwarded = git!(app, cx, |model, cx| model.fast_forward_branch(
         &path,

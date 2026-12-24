@@ -408,6 +408,26 @@ fn moved(capture: &RefCapture) -> Option<(&str, &str)> {
         .then_some((before, after))
 }
 
+/// Una rama que no es la actual se movió (`before` → `after`) sin mover HEAD.
+fn branch_ref_move(capture: &RefCapture) -> Option<(String, String, String)> {
+    if capture.before.head != capture.after.head
+        || capture.before.head_ref != capture.after.head_ref
+    {
+        return None;
+    }
+    let (reference, before) = capture
+        .before
+        .refs
+        .iter()
+        .find(|(reference, _)| reference.starts_with("refs/heads/"))?;
+    let branch = reference.strip_prefix("refs/heads/")?;
+    if capture.before.branch() == Some(branch) {
+        return None;
+    }
+    let after = capture.after.rev(reference)?;
+    (before != after).then(|| (branch.to_string(), before.clone(), after.to_string()))
+}
+
 /// Merge / rebase con rama destino: la operación cambió antes a otra rama
 /// (la única `refs/heads/...` capturada) y esa rama estaba en este commit.
 fn switched_branch(capture: &RefCapture) -> Option<(&str, &str)> {
@@ -554,6 +574,20 @@ pub fn plan_undo(
                         before,
                         after,
                         ResetMode::Keep,
+                    ));
+                } else if let Some((branch, before, after)) = branch_ref_move(capture) {
+                    plan.entry = Some(UndoEntry::simple(
+                        label.clone(),
+                        vec![UndoStep::MoveBranch {
+                            name: branch.clone(),
+                            from: after.clone(),
+                            to: before.clone(),
+                        }],
+                        vec![UndoStep::MoveBranch {
+                            name: branch,
+                            from: before,
+                            to: after,
+                        }],
                     ));
                 } else if let Some((target, target_before)) = switched
                     && capture.after.branch() == Some(target)
@@ -1788,6 +1822,75 @@ mod tests {
             ..capture
         };
         assert_eq!(plan_undo(&intent, &still, &completed(), None).entry, None);
+    }
+
+    #[test]
+    fn a_fast_forward_of_another_branch_plans_a_branch_move() {
+        let mut before = snapshot("mmm", Some("main"));
+        before
+            .refs
+            .insert("refs/heads/feature".into(), "111".into());
+        let mut after = before.clone();
+        after.refs.insert("refs/heads/feature".into(), "222".into());
+        let capture = RefCapture {
+            before,
+            after,
+            discard: None,
+        };
+        let intent = UndoIntent::Pull {
+            label: "fast-forward of 'feature'".into(),
+        };
+        let plan = plan_undo(&intent, &capture, &completed(), None);
+        let entry = plan.entry.expect("entrada");
+        assert_eq!(
+            entry.undo,
+            [UndoStep::MoveBranch {
+                name: "feature".into(),
+                from: "222".into(),
+                to: "111".into(),
+            }]
+        );
+        assert_eq!(
+            entry.redo,
+            [UndoStep::MoveBranch {
+                name: "feature".into(),
+                from: "111".into(),
+                to: "222".into(),
+            }]
+        );
+
+        // Sin mover la rama no deja nada.
+        let still = RefCapture {
+            after: capture.before.clone(),
+            ..capture.clone()
+        };
+        assert_eq!(plan_undo(&intent, &still, &completed(), None).entry, None);
+
+        // En la rama actual sigue siendo un movimiento de HEAD.
+        let mut current_before = snapshot("111", Some("feature"));
+        current_before
+            .refs
+            .insert("refs/heads/feature".into(), "111".into());
+        let mut current_after = snapshot("222", Some("feature"));
+        current_after
+            .refs
+            .insert("refs/heads/feature".into(), "222".into());
+        let current = RefCapture {
+            before: current_before,
+            after: current_after,
+            discard: None,
+        };
+        let plan = plan_undo(&intent, &current, &completed(), None);
+        let entry = plan.entry.expect("entrada");
+        assert_eq!(
+            entry.undo,
+            [UndoStep::MoveHead {
+                branch: Some("feature".into()),
+                from: "222".into(),
+                to: "111".into(),
+                mode: ResetMode::Keep,
+            }]
+        );
     }
 
     #[test]

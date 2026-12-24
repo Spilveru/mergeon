@@ -1733,6 +1733,71 @@ async fn pushes_pulls_and_fast_forwards_the_current_branch_from_its_menu(cx: &mu
 }
 
 #[gpui_kit::test]
+async fn fast_forwards_an_inactive_branch_from_its_menu(cx: &mut TestAppContext) {
+    let repo = TestRepo::new();
+    let origin = repo.publish_to_origin();
+    repo.git(&["checkout", "-b", "feature"]);
+    repo.commit_file("feature.txt", "feature\n", "Feature commit");
+    repo.git(&["push", "-u", "origin", "feature"]);
+    repo.git(&["checkout", "main"]);
+    let main_tip = repo.head();
+    let h = Harness::open(&repo, cx).await;
+
+    // Alguien publica un commit en `feature`: queda por detrás sin salir de `main`.
+    let colleague = repo.root().join("colleague");
+    support::git_in(
+        &repo.root(),
+        &[
+            "clone",
+            &origin.to_string_lossy(),
+            &colleague.to_string_lossy(),
+        ],
+    );
+    for (key, value) in [("user.name", "Colleague"), ("user.email", "c@example.com")] {
+        support::git_in(&colleague, &["config", key, value]);
+    }
+    support::git_in(&colleague, &["checkout", "feature"]);
+    std::fs::write(colleague.join("theirs.txt"), "theirs\n").unwrap();
+    support::git_in(&colleague, &["add", "."]);
+    support::git_in(&colleague, &["commit", "-m", "Their feature commit"]);
+    support::git_in(&colleague, &["push", "origin", "feature"]);
+    let their_commit = support::git_in(&colleague, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    repo.git(&["fetch", "origin"]);
+    h.click(cx, "sidebar-refresh");
+    h.wait_repo(cx, "feature to be behind", |repository| {
+        repository
+            .branches
+            .iter()
+            .find(|branch| branch.name == "feature")
+            .is_some_and(|branch| branch.behind == 1 && !branch.active)
+    });
+    h.settle(cx);
+
+    let entries = h
+        .sidebar
+        .read_with(cx, |sidebar, cx| sidebar.local_branch_menu("feature", cx));
+    h.choose_menu_entry(
+        cx,
+        "branch:feature",
+        &entries,
+        "Fast-Forward to 'origin/feature'",
+    );
+    h.wait_repo(cx, "the inactive fast-forward", |repository| {
+        repository
+            .branches
+            .iter()
+            .find(|branch| branch.name == "feature")
+            .is_some_and(|branch| branch.behind == 0)
+    });
+    h.settle(cx);
+    assert_eq!(repo.rev_parse("feature"), their_commit);
+    assert_eq!(repo.current_branch(), "main");
+    assert_eq!(repo.head(), main_tip);
+}
+
+#[gpui_kit::test]
 async fn a_conflicting_merge_closes_branch_actions_and_records_the_conflict(
     cx: &mut TestAppContext,
 ) {

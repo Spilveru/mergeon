@@ -270,7 +270,7 @@ pub fn local_branch_menu(
     let tracking_reference = branch_tracking_reference(branch);
     let tracking_parts = parse_upstream_reference(tracking_reference.as_deref(), &repo.remotes);
     let can_run_tracking_actions = branch.active && tracking_parts.is_some();
-    let can_fast_forward = branch.active && tracking_reference.is_some() && branch.behind > 0;
+    let can_fast_forward = tracking_reference.is_some() && branch.behind > 0;
     let can_mutate_branch = can_mutate(repo);
 
     let mut items = vec![
@@ -801,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_forward_needs_the_active_branch_to_be_behind() {
+    fn fast_forward_needs_a_tracking_branch_to_be_behind() {
         let mut repo = repo();
         repo.branches[0].behind = 2;
         let menu = local_branch_menu(&repo, &repo.branches[0], IDLE);
@@ -811,6 +811,17 @@ mod tests {
         let busy = |operation: &str| operation == "fast-forward-branch";
         let menu = local_branch_menu(&repo, &repo.branches[0], &busy);
         assert!(entry(&menu, "Fast-Forward to 'origin/main'").is_disabled());
+
+        // Una rama inactiva también se puede avanzar hasta su upstream.
+        repo.branches[1].upstream = Some("origin/feature".to_string());
+        repo.branches[1].behind = 1;
+        let menu = local_branch_menu(&repo, &repo.branches[1], IDLE);
+        assert!(!entry(&menu, "Fast-Forward to 'origin/feature'").is_disabled());
+
+        // Sin nada por traer, apagado igual que en la rama actual.
+        repo.branches[1].behind = 0;
+        let menu = local_branch_menu(&repo, &repo.branches[1], IDLE);
+        assert!(entry(&menu, "Fast-Forward to 'origin/feature'").is_disabled());
     }
 
     #[test]

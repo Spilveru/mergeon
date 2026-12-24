@@ -555,7 +555,7 @@ impl GitApi {
                 "Failed to fast-forward branch",
                 json!([path_text(repo), branch_name, upstream_branch]),
             )
-            .capture(RefProbe::head())
+            .capture(RefProbe::head().with_branch(branch_name))
             .extra(json!({
                 "branch": or_null(branch_name),
                 "remote": or_null(upstream_branch),
