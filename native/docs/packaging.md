@@ -153,6 +153,9 @@ release lo corre antes de subir nada.
   --locked -- -D warnings` y `tools/in-x.sh cargo test --workspace --locked`
   (Xvfb + openbox). Corre en `ubuntu-latest` por defecto (configurable vía
   `CI_RUNNER`; los PRs de forks externos corren siempre en `ubuntu-latest`).
+- `dependencies`: `cargo deny check` (avisos de seguridad, licencias y orígenes,
+  según `native/deny.toml`). No es obligatorio: un aviso nuevo lo hace fallar sin
+  que cambie el código.
 - `cross`: `cargo build -p mergeon --locked` en `macos-latest` y tests en
   `windows-latest`, solo en pull requests y a mano; `CI_CROSS=always` lo corre
   también en cada push.
@@ -162,6 +165,12 @@ borrador) → `linux`, `windows`, `macos` (construyen, generan, firman y
 verifican su manifiesto, suben al borrador) → `publish` (comprueba los
 artefactos y publica como "latest"). El tag tiene que coincidir con la versión
 de `native/Cargo.toml`.
+
+En paralelo, `quality` espera a que las pruebas de Linux de "Quality" pasen en
+ese mismo commit (`packaging/require-quality.sh`); sin eso, `publish` no corre y
+el release se queda en borrador. Si fallaron por algo ajeno al código, o un push
+posterior a `main` las canceló, se relanzan y después se relanzan los jobs
+fallidos del release.
 
 | Variable de repositorio     | Efecto                                                                                                      |
 | --------------------------- | ----------------------------------------------------------------------------------------------------------- |
