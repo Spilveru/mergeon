@@ -333,6 +333,7 @@ fn list_branches(repo_path: &Path) -> Result<mergeon_git_query::BranchesOverview
 fn setup_tracking(
     repo_path: &Path,
     branch_name: Option<&str>,
+    remote: &str,
 ) -> Result<SetupTrackingResult, Thrown> {
     let git = exec::open(repo_path)?;
 
@@ -379,8 +380,8 @@ fn setup_tracking(
         });
     }
 
-    // Verificar si existe rama remota con el mismo nombre
-    let remote_branch = format!("origin/{target_branch}");
+    // Verificar si el remoto tiene una rama con el mismo nombre
+    let remote_branch = format!("{remote}/{target_branch}");
     let has_remote = branches
         .all
         .iter()
@@ -540,24 +541,26 @@ impl GitApi {
         )
     }
 
-    /// Canal `git:setupTracking`: hace que la rama siga a `origin/<rama>` si
+    /// Canal `git:setupTracking`: hace que la rama siga a `<remote>/<rama>` si
     /// esa rama remota existe. Sin `branch_name` usa la rama actual.
     pub fn setup_tracking(
         &self,
         repo_path: impl AsRef<Path>,
         branch_name: Option<&str>,
+        remote: &str,
     ) -> Mutation<SetupTrackingResult> {
         let repo = repo_path.as_ref();
+        let remote_arg = remote.to_string();
         let branch_arg = branch_name.map(str::to_string);
         self.mutate(
             repo,
             MutationConfig::new(
                 "setup-tracking",
                 "Failed to set up tracking",
-                json!([optional(branch_name)]),
+                json!([optional(branch_name), remote]),
             )
             .extra(json!({ "branch": or_null(branch_name.unwrap_or_default()) })),
-            move |repo| setup_tracking(repo, branch_arg.as_deref()),
+            move |repo| setup_tracking(repo, branch_arg.as_deref(), &remote_arg),
         )
     }
 

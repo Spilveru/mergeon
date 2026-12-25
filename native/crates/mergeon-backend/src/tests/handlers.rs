@@ -968,7 +968,7 @@ fn every_mutation_channel_queues_with_its_operation_name_and_reports_its_extra()
         (
             "setup-tracking",
             json!({ "branch": "main" }),
-            Box::new(|| git.setup_tracking(path, Some("main")).to_json()),
+            Box::new(|| git.setup_tracking(path, Some("main"), "origin").to_json()),
         ),
         (
             "reset",

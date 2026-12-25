@@ -307,6 +307,7 @@ pub(crate) fn setup_tracking(
     model: &Model,
     repo: RepoRef,
     branch_name: String,
+    remote: String,
     cx: &mut App,
 ) -> Task<()> {
     single_flight(
@@ -317,7 +318,7 @@ pub(crate) fn setup_tracking(
         async move |model, cx| {
             let result = model
                 .update(cx, |model, cx| {
-                    model.setup_tracking(&repo.path, Some(&branch_name), cx)
+                    model.setup_tracking(&repo.path, Some(&branch_name), &remote, cx)
                 })
                 .await;
             apply(&model, &repo, &result, cx);

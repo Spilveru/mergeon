@@ -5,6 +5,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+### Corregido
+
+- **«Set Upstream» funciona aunque el remoto no se llame `origin`:** el menú de una rama sin upstream propone el remoto que de verdad tiene una rama con su nombre, y usa ese mismo para traer, subir, avanzar y borrar también la copia remota. Antes daba por hecho que era `origin`. Si la rama está en varios remotos, se prefiere `origin`.
+
 ## [0.22.1] — 2026-12-25
 
 ### Seguridad

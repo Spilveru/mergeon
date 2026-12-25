@@ -353,13 +353,13 @@ async fn classifies_setup_tracking_outcomes_without_noisy_errors(cx: &mut TestAp
     let noop_result = app
         .model
         .update(cx, |model, cx| {
-            model.setup_tracking(&path, Some("main"), cx)
+            model.setup_tracking(&path, Some("main"), "origin", cx)
         })
         .await;
     let blocked_result = app
         .model
         .update(cx, |model, cx| {
-            model.setup_tracking(&path, Some("feature"), cx)
+            model.setup_tracking(&path, Some("feature"), "origin", cx)
         })
         .await;
 

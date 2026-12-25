@@ -368,17 +368,38 @@ pub fn parse_upstream_reference(
     })
 }
 
-/// `getBranchTrackingReference`: el upstream configurado o, si la rama tiene
-/// copia remota con su nombre, `origin/<rama>`.
-pub fn branch_tracking_reference(branch: &BranchItem) -> Option<String> {
+/// El remoto que tiene una rama llamada `branch_name`: `origin` si es uno de
+/// ellos; si no, el primero.
+pub fn remote_with_branch<'a>(branch_name: &str, remotes: &'a [RemoteItem]) -> Option<&'a str> {
+    let mut with_branch = remotes
+        .iter()
+        .filter(|remote| remote.branches.iter().any(|name| name == branch_name))
+        .map(|remote| remote.name.as_str());
+    let first = with_branch.next()?;
+    if first == "origin" {
+        return Some(first);
+    }
+    Some(with_branch.find(|name| *name == "origin").unwrap_or(first))
+}
+
+/// El remoto que propone "Set Upstream" para una rama sin upstream: el que ya
+/// la tiene o, si ninguno, el mismo que usan los tags.
+pub fn upstream_remote<'a>(branch_name: &str, remotes: &'a [RemoteItem]) -> &'a str {
+    remote_with_branch(branch_name, remotes)
+        .or_else(|| tag_remote(remotes))
+        .unwrap_or("origin")
+}
+
+/// `getBranchTrackingReference`: el upstream configurado o, si algún remoto
+/// tiene una rama con su nombre, esa.
+pub fn branch_tracking_reference(branch: &BranchItem, remotes: &[RemoteItem]) -> Option<String> {
     branch
         .upstream
         .clone()
         .filter(|upstream| !upstream.is_empty())
         .or_else(|| {
-            branch
-                .has_tracking
-                .then(|| format!("origin/{}", branch.name))
+            remote_with_branch(&branch.name, remotes)
+                .map(|remote| format!("{remote}/{}", branch.name))
         })
 }
 
@@ -759,6 +780,13 @@ mod tests {
         );
     }
 
+    fn remote_with(name: &str, branches: &[&str]) -> RemoteItem {
+        RemoteItem {
+            branches: branches.iter().map(ToString::to_string).collect(),
+            ..remote_named(name)
+        }
+    }
+
     fn remote_named(name: &str) -> RemoteItem {
         RemoteItem {
             name: name.to_string(),
@@ -801,18 +829,63 @@ mod tests {
     #[test]
     fn tracking_reference_prefers_the_configured_upstream() {
         let mut item = branch("feature");
-        assert_eq!(branch_tracking_reference(&item), None);
-
-        item.has_tracking = true;
+        let remotes = [remote_with("origin", &["main", "feature"])];
+        assert_eq!(branch_tracking_reference(&item, &[]), None);
         assert_eq!(
-            branch_tracking_reference(&item).as_deref(),
+            branch_tracking_reference(&item, &remotes).as_deref(),
             Some("origin/feature")
         );
 
         item.upstream = Some("upstream/feature".into());
         assert_eq!(
-            branch_tracking_reference(&item).as_deref(),
+            branch_tracking_reference(&item, &remotes).as_deref(),
             Some("upstream/feature")
+        );
+    }
+
+    #[test]
+    fn a_branch_without_upstream_belongs_to_the_remote_that_has_it() {
+        let item = branch("feature");
+        let company = remote_with("company", &["main", "feature"]);
+        let reference = |remotes: &[RemoteItem]| branch_tracking_reference(&item, remotes);
+
+        // Sin `origin`, o con un `origin` que no tiene la rama.
+        assert_eq!(
+            reference(std::slice::from_ref(&company)).as_deref(),
+            Some("company/feature")
+        );
+        assert_eq!(
+            reference(&[company.clone(), remote_with("origin", &["main"])]).as_deref(),
+            Some("company/feature")
+        );
+        // Con la rama en los dos, `origin`.
+        assert_eq!(
+            reference(&[company, remote_with("origin", &["feature"])]).as_deref(),
+            Some("origin/feature")
+        );
+        // Otra rama que solo termina igual no es su copia.
+        assert_eq!(
+            reference(&[remote_with("company", &["team/feature"])]),
+            None
+        );
+    }
+
+    #[test]
+    fn upstream_remote_falls_back_to_the_repository_remote() {
+        assert_eq!(upstream_remote("feature", &[]), "origin");
+        assert_eq!(
+            upstream_remote("feature", &[remote_with("company", &["main"])]),
+            "company"
+        );
+        assert_eq!(
+            upstream_remote(
+                "feature",
+                &[
+                    remote_with("company", &["main"]),
+                    remote_with("origin", &[])
+                ]
+            ),
+            "origin"
         );
     }
 
