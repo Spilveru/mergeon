@@ -160,18 +160,27 @@ impl AppModel {
         let current_branch = normalize_commit_view_branch(current_branch).to_string();
         let loaded: Arc<Vec<CommitRow>> = loaded.into();
         self.read(Some("Error loading commits"), cx, move |backend| {
-            let raw = backend.git().get_commits(
-                &repo_path,
-                &CommitLogOptions {
-                    max_count: Some(HISTORY_PAGE_SIZE),
-                    skip: Some(u32::try_from(loaded.len()).unwrap_or(u32::MAX)),
-                },
-            )?;
-            let has_more = raw.len() == HISTORY_PAGE_SIZE as usize;
+            let mut skip = u32::try_from(loaded.len()).unwrap_or(u32::MAX);
+            let (fresh, has_more) = loop {
+                let raw = backend.git().get_commits(
+                    &repo_path,
+                    &CommitLogOptions {
+                        max_count: Some(HISTORY_PAGE_SIZE),
+                        skip: Some(skip),
+                    },
+                )?;
+                let has_more = raw.len() == HISTORY_PAGE_SIZE as usize;
 
-            // Si el historial mutó entre páginas el offset puede desalinearse:
-            // el dedupe por fullHash absorbe los solapes.
-            let fresh = fresh_commits(raw, &loaded);
+                // Si el historial mutó entre páginas el offset puede
+                // desalinearse: el dedupe por fullHash absorbe los solapes. Una
+                // página llena sin nada nuevo no es el final: se pasa a la
+                // siguiente, o la vista pediría la misma una y otra vez.
+                let fresh = fresh_commits(raw, &loaded);
+                if !fresh.is_empty() || !has_more {
+                    break (fresh, has_more);
+                }
+                skip = skip.saturating_add(HISTORY_PAGE_SIZE);
+            };
             if fresh.is_empty() {
                 return Ok(CommitHistory {
                     commits: Arc::unwrap_or_clone(loaded),

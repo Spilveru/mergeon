@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use crate::commit_log::{COMMIT_SEPARATOR, FIELD_SEPARATOR};
+use crate::commit_log::{nul_fields, nul_pretty_argument};
 use crate::error::{QueryResult, read};
 use crate::exec;
 use crate::text::js_trim;
@@ -29,20 +29,20 @@ pub struct ReflogEntry {
     pub date: String,
 }
 
+const REFLOG_FIELDS: [&str; 5] = ["%H", "%h", "%gd", "%gs", "%aI"];
+
 /*
  * Reflog de HEAD: la red de seguridad. Cada entrada dice a qué commit apuntaba
  * HEAD y por qué se movió (%gs), en orden del más reciente al más viejo.
  */
 pub(crate) fn parse_reflog_output(output: &str) -> Vec<ReflogEntry> {
-    output
-        .split(COMMIT_SEPARATOR)
-        .map(js_trim)
-        .filter(|entry| !entry.is_empty())
+    nul_fields(output)
+        .chunks(REFLOG_FIELDS.len())
         .map(|entry| {
-            let mut fields = entry.split(FIELD_SEPARATOR);
+            let mut fields = entry.iter().copied();
             let mut next = || fields.next().unwrap_or_default().to_string();
             ReflogEntry {
-                full_hash: next(),
+                full_hash: js_trim(&next()).to_string(),
                 hash: next(),
                 selector: next(),
                 subject: next(),
@@ -60,7 +60,6 @@ pub fn get_reflog(repo_path: &Path, options: &ReflogOptions) -> QueryResult<Vec<
             .max_count
             .filter(|count| *count != 0)
             .unwrap_or(DEFAULT_MAX_COUNT);
-        let format = ["%H", "%h", "%gd", "%gs", "%aI"].join(&FIELD_SEPARATOR.to_string());
 
         // Sin --date: con él, %gd muestra timestamps en vez de HEAD@{n}.
         // %aI ya es ISO estricto por sí mismo.
@@ -69,7 +68,7 @@ pub fn get_reflog(repo_path: &Path, options: &ReflogOptions) -> QueryResult<Vec<
             &[
                 "reflog".to_string(),
                 format!("--max-count={max_count}"),
-                format!("--pretty=format:{format}{COMMIT_SEPARATOR}"),
+                nul_pretty_argument(&REFLOG_FIELDS),
             ],
         )?;
 
@@ -119,8 +118,20 @@ mod tests {
     }
 
     #[test]
+    fn control_characters_in_a_subject_stay_in_the_subject() {
+        let repo = TestRepo::new();
+        repo.commit_file("file.txt", "one\n", "first");
+        repo.commit_file("file.txt", "two\n", "odd \u{1f} and \u{1e} end");
+
+        let entries = get_reflog(&repo.path, &ReflogOptions::default()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].subject, "commit: odd \u{1f} and \u{1e} end");
+        assert!(entries[0].date.contains('T'));
+    }
+
+    #[test]
     fn skips_entries_without_a_hash() {
-        let entries = parse_reflog_output("\u{1f}x\u{1e}\nabc\u{1f}ab\u{1f}HEAD@{0}\u{1e}");
+        let entries = parse_reflog_output("\0x\0\0\0\0\nabc\0ab\0HEAD@{0}\0");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].full_hash, "abc");
         assert_eq!(entries[0].selector, "HEAD@{0}");

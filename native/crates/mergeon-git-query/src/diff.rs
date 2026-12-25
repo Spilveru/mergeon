@@ -11,7 +11,7 @@ use mergeon_gitcmd::Git;
 use crate::error::{Inner, QueryResult, read};
 use crate::exec::{self, Capped};
 use crate::fs_util::{node_error_message, realpath};
-use crate::paths::{PathError, normalize_repository_file_path};
+use crate::paths::{PathError, literal_pathspec, normalize_repository_file_path};
 use crate::text::{js_trim, parse_count};
 
 /// Un parche más grande que esto no se manda al visor: congelaría la interfaz.
@@ -135,7 +135,7 @@ fn has_git_metadata_segment(file_path: &str) -> bool {
 }
 
 pub(crate) fn is_git_untracked_file(git: &Git, file_path: &str) -> Inner<bool> {
-    let literal_spec = format!(":(literal){file_path}");
+    let literal_spec = literal_pathspec(file_path);
     let output = exec::raw(
         git,
         &[
@@ -371,7 +371,8 @@ pub fn get_diff(
             args.push("--cached");
         }
         options.push_args(&mut args);
-        args.extend(["--", &normalized_path]);
+        let pathspec = literal_pathspec(&normalized_path);
+        args.extend(["--", &pathspec]);
 
         git_diff_payload(&git, &args)
     })
@@ -400,7 +401,8 @@ pub fn get_commit_diff(
         // si fueran líneas del archivo.
         let mut args = vec!["show", "--format=", MERGE_DIFF_ARG, "-M"];
         options.push_args(&mut args);
-        args.extend(["--end-of-options", commit_hash, "--", &normalized_path]);
+        let pathspec = literal_pathspec(&normalized_path);
+        args.extend(["--end-of-options", commit_hash, "--", &pathspec]);
         let payload = git_diff_payload(&git, &args)?;
 
         // Con solo la ruta nueva en el pathspec git no ve el renombre y lo
@@ -412,6 +414,7 @@ pub fn get_commit_diff(
         let Some(source) = rename_source(&git, commit_hash, &normalized_path)? else {
             return Ok(payload);
         };
+        let source = literal_pathspec(&source);
         args.push(&source);
         git_diff_payload(&git, &args)
     })
@@ -604,6 +607,46 @@ mod tests {
             additions,
             deletions,
         }
+    }
+
+    /// `[id].tsx` leído como patrón es también `i.tsx`.
+    #[test]
+    fn a_name_that_looks_like_a_pattern_only_shows_its_file() {
+        let repo = TestRepo::new();
+        repo.write("[id].tsx", "route base\n");
+        repo.write("i.tsx", "other base\n");
+        repo.git(&["add", "--all"]);
+        repo.git(&["commit", "-qm", "Add both"]);
+        repo.write("[id].tsx", "route next\n");
+        repo.write("i.tsx", "other next\n");
+        let options = DiffOptions::default();
+        let only_route = |payload: DiffPayload| {
+            assert!(payload.diff.contains("+route next"), "{}", payload.diff);
+            assert!(!payload.diff.contains("other"), "{}", payload.diff);
+        };
+
+        only_route(get_diff(&repo.path, "[id].tsx", false, false, &options).unwrap());
+        repo.git(&["add", "--all"]);
+        only_route(get_diff(&repo.path, "[id].tsx", true, false, &options).unwrap());
+
+        repo.git(&["stash", "push", "-q"]);
+        only_route(
+            crate::stashes::get_stash_diff(&repo.path, "stash@{0}", "[id].tsx", &options).unwrap(),
+        );
+        repo.git(&["stash", "pop", "-q", "--index"]);
+
+        repo.git(&["commit", "-qm", "Change both"]);
+        only_route(get_commit_diff(&repo.path, &repo.head(), "[id].tsx", &options).unwrap());
+
+        // Y el historial del archivo no trae los commits del otro.
+        repo.commit_file("i.tsx", "other last\n", "Only the other");
+        let history = crate::file_history::get_file_history(
+            &repo.path,
+            "[id].tsx",
+            &crate::file_history::FileHistoryOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(history.revisions.len(), 2);
     }
 
     #[test]

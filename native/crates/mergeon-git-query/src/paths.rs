@@ -50,11 +50,21 @@ pub fn normalize_repo_relative_path(file_path: &str) -> Result<String, PathError
 
     let normalized = raw_path.strip_prefix("./").unwrap_or(raw_path);
 
-    if normalized.is_empty() || normalized.split('/').any(|segment| segment == "..") {
+    // `.` no es un archivo: es el repositorio entero.
+    let names_something = normalized
+        .split('/')
+        .any(|segment| !segment.is_empty() && segment != ".");
+    if !names_something || normalized.split('/').any(|segment| segment == "..") {
         return Err(PathError::OutsideRepository);
     }
 
     Ok(normalized.to_string())
+}
+
+/// La ruta como pathspec que solo casa con ella: git no trata `*`, `?`, `[ ]`
+/// ni un `:` inicial como patrón.
+pub(crate) fn literal_pathspec(path: &str) -> String {
+    format!(":(literal){path}")
 }
 
 /// `path.resolve(path)`: absoluta y sin `.` ni `..`, sin tocar el disco.
@@ -143,7 +153,17 @@ mod tests {
 
     #[test]
     fn rejects_empty_paths_and_parent_segments() {
-        for path in ["", "   ", "./", "../secret", "src/../../secret", "a/.."] {
+        for path in [
+            "",
+            "   ",
+            "./",
+            ".",
+            "./.",
+            ".//",
+            "../secret",
+            "src/../../secret",
+            "a/..",
+        ] {
             let error = normalize_repo_relative_path(path).unwrap_err();
             assert_eq!(error, PathError::OutsideRepository, "{path:?}");
             assert_eq!(

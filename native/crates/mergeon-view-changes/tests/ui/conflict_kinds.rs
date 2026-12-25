@@ -314,3 +314,75 @@ async fn space_on_a_conflict_does_not_stage_it(cx: &mut TestAppContext) {
     );
     assert!(app.exists(cx, "conflict:file:kept.txt"));
 }
+
+/// Un merge parado con `a.txt` y `b.txt` en conflicto (dos bloques cada uno),
+/// y `free.txt` cambiado sin conflicto.
+fn repo_with_two_conflicts() -> TestRepo {
+    let repo = TestRepo::empty();
+    let text = |side: &str| format!("one {side}\n1\n2\n3\n4\n5\ntwo {side}\n");
+    let commit = |side: &str| {
+        for name in ["a.txt", "b.txt"] {
+            repo.commit_file(name, &text(side), &format!("{side} {name}"));
+        }
+    };
+    commit("base");
+    repo.commit_file("free.txt", "free\n", "free");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    commit("feature");
+    repo.git(&["checkout", "-q", "main"]);
+    commit("main");
+    assert!(repo.try_git(&["merge", "feature"]).is_err());
+    repo.write("free.txt", "free and changed\n");
+    repo
+}
+
+fn resolver_status(app: &TestApp, cx: &mut TestAppContext) -> Option<String> {
+    app.label(cx, "resolver-status")
+}
+
+#[gpui_kit::test]
+async fn resolving_a_file_keeps_what_was_decided_in_the_others(cx: &mut TestAppContext) {
+    let app = TestApp::with_size(1400., 1000., cx);
+    let repo = repo_with_two_conflicts();
+    let repo_id = app.open(&repo, cx).await;
+    let view = app.mount(cx, &repo_id, ChangesMode::Full);
+    app.settle(cx, &view);
+
+    open_conflict(&app, &view, cx, "a.txt");
+    app.click(cx, "take-incoming");
+    let status = resolver_status(&app, cx);
+    assert_eq!(status.as_deref(), Some("1 of 2 resolved"));
+    let decided = |view: &Entity<ChangesView>, cx: &mut TestAppContext| {
+        view.read_with(cx, |view, cx| {
+            view.conflict_resolver().read(cx).result_text(cx)
+        })
+    };
+    let text = decided(&view, cx);
+
+    // Mirar un archivo sin conflicto y volver no pierde nada.
+    app.click(cx, "unstaged:file:free.txt");
+    app.settle(cx, &view);
+    assert!(!app.exists(cx, "resolver-status"));
+    open_conflict(&app, &view, cx, "a.txt");
+    assert_eq!(resolver_status(&app, cx), status);
+    assert_eq!(decided(&view, cx), text);
+
+    // Resolver otro archivo tampoco.
+    open_conflict(&app, &view, cx, "b.txt");
+    assert_eq!(
+        resolver_status(&app, cx).as_deref(),
+        Some("0 of 2 resolved")
+    );
+    app.click(cx, "take-incoming");
+    app.click(cx, "conflict-next");
+    app.click(cx, "take-incoming");
+    assert_eq!(
+        resolver_status(&app, cx).as_deref(),
+        Some("2 of 2 resolved")
+    );
+    mark_resolved(&app, &view, cx, &repo_id, "b.txt");
+    assert_eq!(pending(&app, cx, &repo_id), ["a.txt"]);
+    open_conflict(&app, &view, cx, "a.txt");
+    assert_eq!(resolver_status(&app, cx), status);
+    assert_eq!(decided(&view, cx), text);
+}

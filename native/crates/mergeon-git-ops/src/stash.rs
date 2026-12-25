@@ -4,7 +4,8 @@ use mergeon_gitcmd::{FileStatus, get_structured_status};
 use std::path::Path;
 
 use crate::exec::{
-    OperationError, OperationOutcome, exec_checked, exec_with_stdin_checked, git, raw,
+    OperationError, OperationOutcome, exec_checked, exec_with_stdin_checked, git, git_for_paths,
+    raw,
 };
 use crate::messages::js_trim;
 use crate::results::{
@@ -286,11 +287,12 @@ pub fn stash_push_operation(repo_path: &Path, options: &StashOptions) -> Mutatio
         let before = stash_head(repo_path)?;
         // Rutas literales: `*` o `:` en un nombre no son comodines ni magia.
         // Solo con rutas: sin ellas, `stash --keep-index` usa `:/` por dentro
-        // y con `GIT_LITERAL_PATHSPECS` falla a medias.
-        let mut runner = git(repo_path);
-        if !pathspecs.is_empty() {
-            runner = runner.with_env("GIT_LITERAL_PATHSPECS", "1");
-        }
+        // y con rutas literales falla a medias.
+        let runner = if pathspecs.is_empty() {
+            git(repo_path)
+        } else {
+            git_for_paths(repo_path)
+        };
         let output = match &stdin {
             Some(stdin) => exec_with_stdin_checked(&runner, &arguments, stdin),
             None => exec_checked(&runner, &arguments),

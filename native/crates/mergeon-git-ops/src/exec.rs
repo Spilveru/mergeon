@@ -124,6 +124,13 @@ pub(crate) fn git(repo_path: &Path) -> Git {
     apply_test_env(Git::new(repo_path))
 }
 
+/// Como [`git`], para comandos que reciben rutas de archivos concretos: las
+/// toma literales. Sin esto `[id].tsx` también casa con `i.tsx`, y descartar
+/// un archivo llamado `*` descartaba todos los cambios.
+pub(crate) fn git_for_paths(repo_path: &Path) -> Git {
+    git(repo_path).with_env("GIT_LITERAL_PATHSPECS", "1")
+}
+
 /// `withAuthenticatedGit`: como [`git`], autenticando con el token de GitHub si lo hay.
 pub(crate) fn authenticated_git(repo_path: &Path, auth_token: Option<&str>) -> Git {
     git(repo_path).with_github_token(auth_token)

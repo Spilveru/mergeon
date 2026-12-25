@@ -7,8 +7,29 @@ use crate::error::{Inner, QueryResult, read};
 use crate::exec;
 use crate::text::js_trim;
 
-pub(crate) const FIELD_SEPARATOR: char = '\u{1f}';
-pub(crate) const COMMIT_SEPARATOR: char = '\u{1e}';
+/// Fin de cada campo en un `--pretty`: un NUL, lo único que no puede llevar un
+/// mensaje. Con 0x1f y 0x1e, un solo commit con uno de esos caracteres en el
+/// texto impedía cargar el historial entero.
+const FIELD_END: &str = "%x00";
+const COMMIT_FIELDS: usize = 9;
+
+/// `--pretty` con `fields`, cada uno terminado en NUL. Todas las entradas
+/// traen los mismos campos: no hace falta otro separador entre ellas.
+pub(crate) fn nul_pretty_argument(fields: &[&str]) -> String {
+    let format: String = fields
+        .iter()
+        .flat_map(|field| [*field, FIELD_END])
+        .collect();
+    format!("--pretty=format:{format}")
+}
+
+/// Los campos de una salida de [`nul_pretty_argument`], seguidos.
+pub(crate) fn nul_fields(output: &str) -> Vec<&str> {
+    let mut fields: Vec<&str> = output.split('\0').collect();
+    // Lo que queda tras el último NUL no es un campo.
+    fields.pop();
+    fields
+}
 
 const DEFAULT_MAX_COUNT: u32 = 100;
 
@@ -87,21 +108,15 @@ fn max_count(value: Option<u32>) -> u32 {
 }
 
 fn pretty_argument() -> String {
-    let format = ["%H", "%h", "%an", "%ae", "%aI", "%s", "%b", "%D", "%P"]
-        .join(&FIELD_SEPARATOR.to_string());
-    format!("--pretty=format:{format}{COMMIT_SEPARATOR}")
+    const FIELDS: [&str; COMMIT_FIELDS] = ["%H", "%h", "%an", "%ae", "%aI", "%s", "%b", "%D", "%P"];
+    nul_pretty_argument(&FIELDS)
 }
 
 pub(crate) fn parse_commit_log_output(output: &str) -> Result<Vec<Commit>, String> {
-    let mut commits = Vec::new();
+    let fields = nul_fields(output);
+    let mut commits = Vec::with_capacity(fields.len() / COMMIT_FIELDS);
 
-    for entry in output.split(COMMIT_SEPARATOR) {
-        let entry = js_trim(entry);
-        if entry.is_empty() {
-            continue;
-        }
-
-        let fields: Vec<&str> = entry.split(FIELD_SEPARATOR).collect();
+    for entry in fields.chunks(COMMIT_FIELDS) {
         let &[
             full_hash,
             short_hash,
@@ -112,17 +127,18 @@ pub(crate) fn parse_commit_log_output(output: &str) -> Result<Vec<Commit>, Strin
             body,
             refs,
             parents,
-        ] = fields.as_slice()
+        ] = entry
         else {
             return Err(format!(
-                "Unexpected commit log entry shape: expected 9 fields, received {}",
-                fields.len()
+                "Unexpected commit log entry shape: expected {COMMIT_FIELDS} fields, received {}",
+                entry.len()
             ));
         };
 
         commits.push(Commit {
             hash: short_hash.to_string(),
-            full_hash: full_hash.to_string(),
+            // git separa las entradas con un salto de línea.
+            full_hash: js_trim(full_hash).to_string(),
             message: message.to_string(),
             author: author.to_string(),
             email: email.to_string(),
@@ -606,11 +622,47 @@ mod tests {
 
     #[test]
     fn rejects_entries_with_an_unexpected_shape() {
-        let error = parse_commit_log_output("abc\u{1f}def\u{1e}").unwrap_err();
+        let error = parse_commit_log_output("abc\0def\0").unwrap_err();
         assert_eq!(
             error,
             "Unexpected commit log entry shape: expected 9 fields, received 2"
         );
+    }
+
+    // Un commit con los antiguos separadores en el mensaje o en el autor
+    // impedía leer todo el historial, también el de los demás commits.
+    #[test]
+    fn control_characters_in_a_commit_do_not_break_the_history() {
+        let repo = TestRepo::new();
+        repo.commit_file("file.txt", "a\n", "before");
+        let subject = "odd \u{1f} subject \u{1e} end";
+        let body = "body \u{1e} one\n\nbody \u{1f} two";
+        repo.git(&[
+            "commit",
+            "--allow-empty",
+            "--author=An\u{1f}n <ann@x>",
+            "-m",
+            &format!("{subject}\n\n{body}"),
+        ]);
+        repo.commit_file("file.txt", "b\n", "after");
+
+        let commits = log(&repo, 10);
+        let messages: Vec<_> = commits.iter().map(|c| c.message.as_str()).collect();
+        assert_eq!(messages, ["after", subject, "before"]);
+        assert_eq!(commits[1].body.trim_end(), body);
+        assert_eq!(commits[1].author, "An\u{1f}n");
+        assert_eq!(commits[1].parents, commits[2].full_hash);
+
+        let found = search_commits(
+            &repo.path,
+            &CommitSearchOptions {
+                text: Some("odd".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].message, subject);
     }
 
     #[test]
@@ -1071,10 +1123,9 @@ mod tests {
         assert_eq!(options.max_count, Some(25));
         assert_eq!(options.skip, None);
 
-        let commits = parse_commit_log_output(
-            "full\u{1f}short\u{1f}Ann\u{1f}ann@x\u{1f}2024-01-01T00:00:00Z\u{1f}msg\u{1f}\u{1f}\u{1f}\u{1e}\n",
-        )
-        .unwrap();
+        let commits =
+            parse_commit_log_output("full\0short\0Ann\0ann@x\x002024-01-01T00:00:00Z\0msg\0\0\0\0")
+                .unwrap();
         let json = serde_json::to_value(&commits[0]).unwrap();
         assert_eq!(json["hash"], "short");
         assert_eq!(json["fullHash"], "full");

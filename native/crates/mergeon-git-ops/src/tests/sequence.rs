@@ -463,6 +463,44 @@ fn resolve_conflict_deletes_or_keeps_a_file_deleted_on_one_side() {
     assert!(result.conflict_state.ready_to_continue);
 }
 
+/// Resolver `[id].tsx` no resuelve ni borra `i.tsx`, también en conflicto.
+#[test]
+fn resolving_a_name_that_looks_like_a_pattern_leaves_the_others_pending() {
+    for resolution in [
+        ConflictResolution::Content("merged\n".to_string()),
+        ConflictResolution::Keep(ConflictSide::Theirs),
+        ConflictResolution::Delete,
+    ] {
+        let (_root, repo_path) = create_repository();
+        let commit_both = |content: &str| {
+            for name in ["[id].tsx", "i.tsx"] {
+                commit_file_at(&repo_path, content, "change", name);
+            }
+        };
+        commit_both("base\n");
+        run_git(&repo_path, &["checkout", "-b", "feature"]);
+        commit_both("feature\n");
+        run_git(&repo_path, &["checkout", "main"]);
+        commit_both("main\n");
+        merge_operation(&repo_path, "feature", &MergeOptions::default());
+        let before = read_file(&repo_path.join("i.tsx"));
+
+        let result = resolve_conflict_with_operation(&repo_path, "[id].tsx", &resolution);
+
+        assert!(result.success, "{resolution:?}: {}", result.message);
+        assert_eq!(
+            result.conflict_state.pending_files,
+            ["i.tsx"],
+            "{resolution:?}"
+        );
+        assert_eq!(read_file(&repo_path.join("i.tsx")), before);
+        assert_eq!(
+            repo_path.join("[id].tsx").exists(),
+            !matches!(resolution, ConflictResolution::Delete)
+        );
+    }
+}
+
 #[test]
 fn keeping_a_missing_stage_fails_without_touching_the_conflict() {
     let (_root, repo_path) = delete_modify_conflict();

@@ -40,7 +40,7 @@ fn non_empty(text: &str) -> Option<String> {
 
 pub(crate) fn parse_tag_details(tag_name: &str, raw: &str) -> TagDetails {
     let raw = raw.strip_suffix('\n').unwrap_or(raw);
-    let mut parts = raw.split('\u{1f}');
+    let mut parts = raw.splitn(7, '\u{1f}');
     let mut next = || js_trim(parts.next().unwrap_or_default());
 
     let object_type = next();
@@ -79,7 +79,8 @@ pub(crate) fn parse_tag_details(tag_name: &str, raw: &str) -> TagDetails {
 pub fn get_tag_details(repo_path: &Path, tag_name: &str) -> QueryResult<TagDetails> {
     read("Failed to get tag details", || {
         let git = exec::open(repo_path)?;
-        // Use a unit-separator delimiter (robust against empty fields and multi-line contents).
+        // Use a unit-separator delimiter (robust against empty fields and multi-line contents);
+        // the contents go last, so a separator inside them stays in the message.
         let format = [
             "%(objecttype)",
             "%(objectname)",

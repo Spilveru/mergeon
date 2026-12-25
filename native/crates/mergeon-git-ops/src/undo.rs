@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use mergeon_gitcmd::{FileStatus, Git, get_structured_status};
 
-use crate::exec::{OperationError, exec_checked, exec_with_stdin_checked, git};
+use crate::exec::{OperationError, exec_checked, exec_with_stdin_checked, git, git_for_paths};
 use crate::messages::js_trim;
 use crate::results::{
     MutationExtra, MutationPayload, build_mutation_error_result, finalize_mutation_result,
@@ -329,7 +329,7 @@ fn back_up_discard_inner(repo_path: &Path, probe: &DiscardProbe) -> DiscardBacku
 
     let mut patch = Vec::new();
     if !tracked.is_empty() {
-        let runner = git(repo_path).with_env("GIT_LITERAL_PATHSPECS", "1");
+        let runner = git_for_paths(repo_path);
         for chunk in tracked.chunks(PATHS_PER_DIFF) {
             let remaining = probe.limit.saturating_sub(bytes + patch.len() as u64);
             let mut arguments = vec![
