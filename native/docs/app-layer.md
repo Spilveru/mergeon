@@ -1,17 +1,19 @@
 # Capa de aplicación
 
-Entre el backend (crates sin UI) y las vistas (GPUI) hay dos capas. Juntas
-reemplazan a `electron/preload.js` + `electron/ipc/*` y a los stores y
-composables de Vue (`src/stores`, `src/composables`, el `<script>` de `App.vue`).
+Entre el backend (crates sin UI) y las vistas (GPUI) hay dos capas. Conservan la
+división y los nombres de la app Electron de la que viene Mergeon: donde había un
+canal IPC, un store o un composable, hay un método con el mismo nombre en
+snake_case. Aquella versión ya no existe ni está en este repositorio (ver
+[`backend-port.md`](backend-port.md)).
 
 ```
 vistas (mergeon-view-*, mergeon)
         │  observan y llaman
         ▼
-mergeon-app      AppModel (Entity de GPUI): estado global + flujos async   ← src/stores, src/composables, App.vue
+mergeon-app      AppModel (Entity de GPUI): estado global + flujos async
         │
         ▼
-mergeon-backend  Backend: equivalente síncrono de `window.api`            ← electron/preload.js, electron/ipc/*
+mergeon-backend  Backend: un método síncrono por operación, sin GPUI
         │
         ▼
 mergeon-git-ops · mergeon-git-query · mergeon-runtime · mergeon-store · mergeon-github · mergeon-updater · mergeon-gitcmd
@@ -19,23 +21,19 @@ mergeon-git-ops · mergeon-git-query · mergeon-runtime · mergeon-store · merg
 
 ## `mergeon-backend` (sin GPUI)
 
-Un `Backend` (`Send + Sync`, se comparte con `Arc`) que expone **un método por
-canal IPC** de `electron/preload.js`, con el mismo nombre en snake_case, los
-mismos argumentos y la misma forma de resultado:
+Un `Backend` (`Send + Sync`, se comparte con `Arc`) con un método por operación,
+agrupados por área. `channels.rs` relaciona cada uno con el canal IPC del que
+viene:
 
-- `backend.git()` — los 79 canales `git:*`. Las lecturas delegan en
+- `backend.git()` — los canales `git:*`. Las lecturas delegan en
   `mergeon-git-query` y devuelven `Result`. Las mutaciones pasan por la cola de
-  `mergeon-runtime` exactamente como lo hace `registerRepoMutationHandler` en
-  `electron/ipc/git-handlers.js` (misma `operation`, misma clave de dedupe, mismo
-  timeout local/red, misma política de cancelación) y devuelven siempre el
-  resultado estructurado de `mergeon-git-ops`, nunca `Err`. Aquí viven también los
-  handlers que mezclan lógica propia con una operación (clone, initRepository,
-  addToIgnore, setupTracking, watchStatus/unwatchStatus/setStatusWatchWindowFocus,
-  cancelOperation, getOperationQueue...).
+  `mergeon-runtime`, que fija su `operation`, su clave de dedupe, su timeout
+  (local o de red) y si se pueden cancelar, y devuelven siempre un resultado
+  estructurado, nunca `Err`. Aquí viven también las que mezclan lógica propia con
+  una operación (`clone`, `init_repository`, `add_to_ignore`, `setup_tracking`...).
 - `backend.storage()` — `mergeon_store::Store`.
 - `backend.github()` — `mergeon_github::GitHubClient`.
-- `backend.shell()` — `shell:*` (`electron/ipc/shell-handlers.js`): abrir URL,
-  abrir ruta, mostrar en el explorador, abrir terminal; nativo por plataforma.
+- `backend.shell()` — abrir URL, abrir ruta, mostrar en el explorador, abrir terminal; nativo por plataforma.
 - `backend.updater()` — `mergeon_updater::AppUpdater`.
 - Eventos hacia arriba (`git:status-changed`, `git:operation-event`,
   `updater:event`): un único `BackendEvent` entregado por un callback
@@ -48,20 +46,17 @@ título) no van aquí: son de la ventana y los resuelve la capa GPUI.
 
 ## `mergeon-app` (GPUI, sin render)
 
-- `AppModel`: una `Entity` de GPUI con el estado que hoy tienen los stores de
-  Pinia (`repositories`, `github`, `operationsLog`, `updater`) y los ajustes.
+- `AppModel`: una `Entity` de GPUI con el estado global (repositorios, GitHub,
+  registro de operaciones, actualizador) y los ajustes.
   `AppModel::init(backend, cx)` la crea y la registra; `AppModel::global(cx)`
   devuelve el `Entity<AppModel>`. Las vistas la observan con `cx.observe` y leen
   con `model.read(cx)`.
 - Los repositorios abiertos son `mergeon_model::Repository` (las transformaciones
   puras ya están ahí). `AppModel` añade lo que persiste o llama al backend.
-- Cada acción del store, cada función de `useGit` y cada flujo de `App.vue` /
-  composables es un método de `AppModel` (o de un sub-objeto suyo) con el mismo
-  nombre en snake_case. Los que hacen trabajo async devuelven `Task<T>`:
-  lanzan el backend con `cx.background_spawn`, y al volver aplican el resultado
-  al modelo y hacen `cx.notify()`. El orden de pasos, los `sync` posteriores y
-  los textos de notificación son los del original.
-- Lo que en Vue es UI global se pide a través de un trait inyectado, `UiHost`:
+- Cada acción es un método de `AppModel` (o de un sub-objeto suyo). Los que hacen
+  trabajo async devuelven `Task<T>`: lanzan el backend con `cx.background_spawn`,
+  y al volver aplican el resultado al modelo y hacen `cx.notify()`.
+- La interfaz global se pide a través de un trait inyectado, `UiHost`:
   notificaciones (`notify.success/error/warning/info` con sus opciones),
   `confirm`, `prompt` y el selector de directorio. La cáscara instala la
   implementación real; los tests usan una que registra lo pedido y responde lo
@@ -76,4 +71,4 @@ título) no van aquí: son de la ventana y los resuelve la capa GPUI.
   aquí: es de cada vista.
 
 Tests: `#[gpui_kit::test]` con repos git reales en temporales y un `UiHost` de
-prueba; se portan los tests de vitest de stores y composables.
+prueba.

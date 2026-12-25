@@ -1,7 +1,9 @@
 # Estado del port a GPUI
 
-Bitácora breve del port (qué está hecho, dónde y qué falta). Se actualiza al
-cerrar cada pieza.
+Bitácora del port de la app Electron a GPUI, terminado en octubre de 2026, y de
+las versiones siguientes hasta la 0.14.0. Cada nota vale para su fecha: los
+conteos de tests, las ramas y lo «pendiente» de entonces no describen el estado
+actual. Lo posterior está en el `CHANGELOG.md`.
 
 ## Backend
 
@@ -31,9 +33,9 @@ cerrar cada pieza.
 |---|---|---|
 | `mergeon-ui` tema/fuentes/íconos | hecho | Tema «Señal» (claro y oscuro) generado con `tools/gen-theme.py`; Geist + Geist Mono embebidas; `Lucide` = catálogo completo (trazo 1,5 con terminal recto). La paridad visual con Electron de `native/e2e/` deja de cumplirse a propósito. |
 | `mergeon-ui` componentes base | hecho, 58 tests | Los 18 componentes de `src/components/ui/*`; catálogo en `docs/ui-components.md`; galería `examples/gallery.rs` comparada contra la referencia Electron (`target-shots/reference-ui/`). |
-| Capturas de referencia de la app Electron | retirado (2026-11-12) | Servían para la paridad visual; se eliminaron junto con la app Electron (`reference-shots.mjs` y `reference-ui-shots.mjs` siguen en el historial de git). |
+| Capturas de referencia de la app Electron | retirado (2026-11-12) | Servían para la paridad visual; se eliminaron junto con la app Electron (no están en este repositorio). |
 
-Ver `docs/ui-port.md` (convenciones) cuando exista.
+Ver `docs/ui-port.md` (convenciones).
 
 ## Defectos heredados de la app Electron
 

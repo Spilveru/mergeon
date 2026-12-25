@@ -1,14 +1,16 @@
-# Empaquetado y CI de la versión nativa
+# Empaquetado y CI
 
-Cómo se construyen, publican y actualizan los instaladores de la versión nativa
-(Rust + GPUI). Todo vive en `native/packaging/` y no depende de Node ni de
-electron-builder. La app Electron y sus workflows (`ci.yml`, `release.yml`,
-`electron-builder.config.cjs`) no se tocan: se siguen publicando igual.
+Cómo se construyen, publican y actualizan los instaladores de Mergeon. Todo vive
+en `native/packaging/`, `ci.yml` y `release.yml`, sin Node ni electron-builder.
+
+Mergeon fue una app Electron hasta la 0.9.0 y ya no se publica en esa forma. Se
+la menciona donde un nombre, un formato o un paso del instalador existe por
+compatibilidad con ella.
 
 ## Qué se publica
 
-Los mismos artefactos y nombres que publica hoy electron-builder, para que el
-actualizador (el nativo y el de Electron) los encuentre:
+Los nombres y el formato de los manifiestos son los de electron-builder: es lo
+que busca el actualizador.
 
 | Plataforma | Artefacto                                                        | Manifiesto         | Se actualiza sola                    |
 | ---------- | ---------------------------------------------------------------- | ------------------ | ------------------------------------ |
@@ -21,8 +23,8 @@ actualizador (el nativo y el de Electron) los encuentre:
 binario lleva dentro (`CARGO_PKG_VERSION`) y la que compara el actualizador.
 Los artefactos quedan en `native/dist/`.
 
-Tamaños medidos (0.9.0, cáscara aún sin todas las vistas): AppImage 20,8 MB y
-`.deb` 15,1 MB, contra 146,7 MB y 114,5 MB de la versión Electron.
+Tamaños de la 0.22.1: AppImage 31,2 MB, `.deb` 21,8 MB e instalador de Windows
+17,4 MB.
 
 ## Estructura
 
@@ -70,7 +72,7 @@ En esta máquina compartida: `CARGO_BUILD_FLAGS="-j 2" MERGEON_NICE=15`.
   (calculadas con `dpkg-shlibdeps`) + `libvulkan1` (se carga con `dlopen`) +
   `git`. `Recommends` = Wayland/EGL (también `dlopen`), `mesa-vulkan-drivers`,
   `xdg-desktop-portal`, `xdg-utils`. `Suggests` = `gnome-keyring`.
-  El paquete se llama `mergeon`, igual que el de Electron: lo reemplaza. El
+  El paquete se llama `mergeon`, igual que el de la versión Electron: lo reemplaza. El
   `preinst` retira la alternativa `/usr/bin/mergeon -> /opt/Mergeon/mergeon`
   que dejaba aquel.
 - El `.desktop` se llama como el `app_id` de la ventana (`io.github.spilveru.Mergeon`) y
@@ -120,8 +122,7 @@ native/packaging/macos/build-macos.sh --arch universal   # arm64 + x86_64 (lipo)
 Arma `Mergeon.app` (`Info.plist`, `packaging/icons/icon.icns`, binario), firma y crea el
 zip con `ditto --keepParent`, que deja `Mergeon.app` en la raíz del zip.
 
-- **Arquitectura**: por defecto una sola (arm64 en `macos-latest`), como publica
-  publicaba Electron. `universal` duplica el tiempo de compilación en el runner
+- **Arquitectura**: por defecto una sola (arm64 en `macos-latest`). `universal` duplica el tiempo de compilación en el runner
   más caro; se elige con la variable `MAC_ARCH`. Los nombres siguen la regla
   del actualizador: los zip con `arm64` solo los toma Apple Silicon.
 - **Firma**: sin secretos, ad-hoc (`codesign --sign -`). Con `CSC_LINK` (`.p12`
@@ -211,14 +212,16 @@ que no se ha probado; lo seguro es reinstalarlas a mano.
   de la misma carpeta: publicar una versión es dejar en el feed los artefactos y
   su manifiesto (los manifiestos, al final).
 - El feed es el `APP_UPDATE_FEED_URL` del entorno al ejecutar o, si no está, el
-  que se fijó al compilar (`option_env!`, ver abajo), así que vale para todos
-  los formatos si se compiló con la variable. El repositorio es privado y el
-  feed de GitHub queda desactivado en `UpdaterConfig::from_env`. El AppImage
+  que se fijó al compilar (`option_env!("APP_UPDATE_FEED_URL")`, ver
+  `BUILT_IN_UPDATE_FEED_URL` en `mergeon-updater`), así que vale para todos los
+  formatos. En los releases, la variable de repositorio apunta a
+  `releases/latest/download`; sin ella, la app no busca actualizaciones. El AppImage
   además la exporta desde `AppRun` si se empaquetó con `APP_UPDATE_FEED_URL`.
 
-## Verificado
+## Verificado con la 0.9.0
 
-En esta máquina (Ubuntu 26.04, sin GPU), con el binario de la cáscara actual:
+Pruebas hechas al preparar la primera versión nativa, en Ubuntu 26.04 sin GPU. No
+se han repetido enteras desde entonces:
 
 - AppImage y `.deb` construidos de verdad en el contenedor (glibc mínima 2.35).
 - El AppImage arranca en el display virtual, con FUSE y con
@@ -240,22 +243,18 @@ En esta máquina (Ubuntu 26.04, sin GPU), con el binario de la cáscara actual:
 
 ## Pendiente y no verificado
 
-**Windows (nada probado en Windows real):**
+**Windows:** `release.yml` construye el instalador en `windows-latest` con cada
+versión.
 
-- Compilar `mergeon.exe` (MSVC, `fxc.exe`) y que `build.rs` incruste el ícono y
-  los metadatos; que no se abra consola.
-- El instalador con el binario real: la prueba bajo wine usa `notepad.exe` como
-  relleno y sin el filtro `/fi "USERNAME eq ..."` de `taskkill`, que wine no
-  admite. Falta probar la actualización desde la app y la instalación encima
-  de la versión Electron en un Windows de verdad.
-- `build-windows.sh` en Git Bash (conversión de rutas con `cygpath`, opciones
-  `/D` de `makensis`). Solo se ejecutó en Linux.
-- Sin firma de código: SmartScreen avisará, igual que hoy.
+- No consta que se hayan probado la actualización desde la app ni la instalación
+  encima de la versión Electron.
+- Sin firma de código: SmartScreen avisará.
 
-**macOS (nada probado en un Mac):**
+**macOS:** los releases no lo construyen salvo con `RELEASE_MAC=true`; el CI solo
+compila el binario.
 
-- `build-macos.sh` solo se ejecutó con `--layout-only` en Linux (estructura del
-  bundle, `Info.plist` válido, `Mergeon.app` en la raíz del zip). No se
+- `build-macos.sh` solo consta ejecutado con `--layout-only` en Linux (estructura
+  del bundle, `Info.plist` válido, `Mergeon.app` en la raíz del zip). No se
   probaron `lipo`, `codesign`, el llavero temporal, `notarytool`, `ditto` ni
   la compatibilidad con bash 3.2.
 - Que la app firmada ad-hoc abra, y el paso "Ensure Metal toolchain".
@@ -271,24 +270,3 @@ En esta máquina (Ubuntu 26.04, sin GPU), con el binario de la cáscara actual:
 - arm64: los scripts lo contemplan pero no se construyó.
 - Instalar la actualización descargada (reemplazo del AppImage y relanzado)
   desde la interfaz: se verificó hasta "descargada y verificada".
-
-**CI:**
-
-- `ci.yml` exige que fmt, clippy y los tests de todo el workspace pasen.
-- `windows-latest` y `macos-latest` son de pago en un repositorio privado y la
-  facturación de Actions estaba bloqueada: si sigue así, esos jobs no arrancan
-  (hay variables para apagarlos).
-- El runner propio necesita `docker`.
-
-**Para los dueños de los crates:**
-
-- `mergeon-updater`: hecho. `UpdaterConfig::from_env` / `for_current_process`
-  usan `option_env!("APP_UPDATE_FEED_URL")` (`BUILT_IN_UPDATE_FEED_URL`) cuando
-  la variable no está (o está en blanco) al ejecutar. Los workflows ya la pasan
-  al compilar, así que el `.exe`, el `.deb` y el `.app` también llevan canal.
-- `crates/mergeon`: `build.rs` y la dependencia `winresource` son nuevos;
-  `main.rs` trata cualquier argumento como ruta de repositorio, por eso el
-  instalador relanza la app sin argumentos.
-- Cuando la versión nativa reemplace a la Electron: pasar a tags `vX.Y.Z` y a
-  "latest", y decidir si Windows se construye en `windows-latest` o con
-  compilación cruzada desde Linux (no explorada).
