@@ -8,7 +8,6 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 base64 = "0.22"
-chrono = { version = "0.4", features = ["serde"] }
 mergeon-git-query.workspace = true
 mergeon-observe.workspace = true
 ring = "0.17"

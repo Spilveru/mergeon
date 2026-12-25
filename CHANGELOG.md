@@ -5,6 +5,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+### Seguridad
+
+- **Dependencias actualizadas:** las que validan certificados y cifran las conexiones (`rustls`, `rustls-webpki`, `webpki-roots`), y `serde_json`, `url`, `tokio`, `rustix` y `ctutils`, que tenían avisos de seguridad publicados. Desde ahora cada cambio se revisa contra la lista de avisos.
+
 ### Corregido
 
 - **Descartar, preparar o resolver un archivo como `[id].tsx` ya no toca otros:** git leía el nombre como un patrón, así que descartar `[id].tsx` descartaba también los cambios de `i.tsx`, y uno llamado `*`, los de todo el repositorio. Ahora cada operación de *Local Changes*, de los conflictos, del stash y de deshacer actúa solo sobre el archivo elegido, su diff y su historial muestran solo ese archivo, e *Ignore* lo escribe en `.gitignore` de forma que no ignore a otros.
