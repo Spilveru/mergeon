@@ -76,7 +76,7 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-          packages="build-essential clang cmake pkg-config git python3 xvfb openbox mesa-vulkan-drivers libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev libvulkan-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev"
+          packages="build-essential clang cmake pkg-config git python3 zsh xvfb openbox mesa-vulkan-drivers libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev libvulkan-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev"
           check() {
             missing=()
             for cmd in git cc clang cmake pkg-config python3 xvfb-run openbox; do

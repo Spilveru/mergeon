@@ -18,6 +18,8 @@ pub mod osc;
 pub mod prompts;
 mod pty_loop;
 mod search;
+#[cfg(unix)]
+mod shell_integration;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -112,6 +114,10 @@ pub struct TerminalOptions {
     pub env: HashMap<String, String>,
     /// Variables del proceso de Mergeon que el hijo no debe heredar.
     pub env_remove: Vec<String>,
+    /// Carpeta donde dejar los scripts que hacen que bash y zsh emitan las
+    /// marcas de comando (OSC 133); `None` = el shell se lanza tal cual. En
+    /// Windows no hace nada.
+    pub shell_integration: Option<PathBuf>,
     pub size: TerminalSize,
     /// Líneas de historial.
     pub scrollback: usize,
@@ -129,6 +135,7 @@ impl TerminalOptions {
             cwd: cwd.into(),
             env: HashMap::new(),
             env_remove: Vec::new(),
+            shell_integration: None,
             size: TerminalSize::default(),
             scrollback: 10_000,
             osc52_copy: false,
@@ -343,9 +350,31 @@ impl Terminal {
             .or_insert_with(|| "truecolor".into());
         env.entry("TERM_PROGRAM".into())
             .or_insert_with(|| "Mergeon".into());
-        let shell = shell_command(options.program, options.args, &options.env_remove);
+        #[cfg(unix)]
+        let (program, args) = match &options.shell_integration {
+            Some(dir) => {
+                let (program, args) = integrated_shell(
+                    dir,
+                    options.program,
+                    options.args,
+                    &mut env,
+                    &options.env_remove,
+                );
+                (Some(program), args)
+            }
+            None => (options.program, options.args),
+        };
         #[cfg(not(unix))]
-        for name in &options.env_remove {
+        let (program, args) = (options.program, options.args);
+        // Lo que se pone a propósito (también la integración) no se quita.
+        let env_remove: Vec<String> = options
+            .env_remove
+            .into_iter()
+            .filter(|name| !env.contains_key(name))
+            .collect();
+        let shell = shell_command(program, args, &env_remove);
+        #[cfg(not(unix))]
+        for name in &env_remove {
             // ConPTY hereda el entorno de Mergeon y alacritty solo sabe añadir:
             // lo más cerca de quitar una variable es dejarla vacía.
             env.entry(name.clone()).or_default();
@@ -839,6 +868,38 @@ fn shell_command(
     program.map(|program| tty::Shell::new(program, args))
 }
 
+/// El shell con la integración puesta en `args` y `env`, si es uno de los que
+/// se integran. Un fallo al escribir los scripts no impide abrir el terminal.
+#[cfg(unix)]
+fn integrated_shell(
+    dir: &std::path::Path,
+    program: Option<String>,
+    args: Vec<String>,
+    env: &mut HashMap<String, String>,
+    env_remove: &[String],
+) -> (String, Vec<String>) {
+    let (program, mut args) = match program {
+        Some(program) => (program, args),
+        None => default_shell(),
+    };
+    let user_var = |name: &str| {
+        env.get(name).cloned().or_else(|| {
+            (!env_remove.iter().any(|removed| removed == name))
+                .then(|| std::env::var(name).ok())
+                .flatten()
+        })
+    };
+    match shell_integration::prepare(dir, &program, &args, user_var) {
+        Ok(Some(injection)) => {
+            args.splice(0..0, injection.args);
+            env.extend(injection.env);
+        }
+        Ok(None) => {}
+        Err(error) => log::warn!("no se pudo preparar la integración del shell: {error}"),
+    }
+    (program, args)
+}
+
 /// El shell del usuario como shell de login (en macOS es lo que da el `PATH`
 /// de Homebrew y compañía; en Linux no estorba).
 #[cfg(unix)]
@@ -1206,6 +1267,32 @@ mod tests {
         );
     }
 
+    /// Un Enter en vacío no deja marca, y si el shell repinta la línea del
+    /// comando (y borra la marca) al ejecutarlo, se vuelve a poner.
+    #[test]
+    fn only_executed_commands_keep_their_mark() {
+        let (terminal, rx) = spawn_sh(
+            "printf '\\033]133;A\\007p1 \\033]133;B\\007\\n'; \
+             printf '\\033]133;A\\007p2 \\033]133;B\\007'; \
+             printf '\\r\\033[K> cmd\\n\\033]133;C\\007out\\n\\033]133;D;0\\007'; \
+             printf '\\033]133;A\\007p3 \\033]133;B\\007'",
+        );
+        wait_for(&rx, |event| matches!(event, TerminalEvent::ChildExit(_)));
+        let snapshot = terminal.snapshot();
+        let marks: Vec<_> = snapshot
+            .prompts
+            .iter()
+            .map(|(row, status)| (row_text(&snapshot, *row), *status))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                ("> cmd".to_string(), CommandStatus::Succeeded),
+                ("p3".to_string(), CommandStatus::Pending),
+            ]
+        );
+    }
+
     #[test]
     fn searches_the_scrollback_from_the_bottom_up() {
         let (terminal, rx) = spawn_sh(TWO_COMMANDS);
@@ -1254,5 +1341,147 @@ mod tests {
                 .flatten()
                 .all(|run| run.search == SearchHighlight::None)
         );
+    }
+
+    /// Un shell de verdad con la integración, en un `HOME` propio con esos
+    /// archivos. `None` si no está instalado.
+    fn spawn_integrated(
+        shell: &str,
+        files: &[(&str, &str)],
+    ) -> Option<(Terminal, tempfile::TempDir)> {
+        let program = ["/usr/bin", "/bin", "/usr/local/bin"]
+            .iter()
+            .map(|dir| format!("{dir}/{shell}"))
+            .find(|path| std::path::Path::new(path).exists());
+        let Some(program) = program else {
+            eprintln!("{shell} no está instalado: prueba omitida");
+            return None;
+        };
+        let home = tempfile::tempdir().unwrap();
+        for (name, content) in files {
+            std::fs::write(home.path().join(name), content).unwrap();
+        }
+        let mut options = TerminalOptions::new(home.path());
+        options.program = Some(program);
+        options.args = vec!["-l".into()];
+        options
+            .env
+            .insert("HOME".into(), home.path().to_string_lossy().into_owned());
+        options.env_remove = ["ENV", "ZDOTDIR", "HISTFILE", "VTE_VERSION"]
+            .map(String::from)
+            .to_vec();
+        options.shell_integration = Some(home.path().join("con espacios"));
+        options.size = TerminalSize {
+            columns: 100,
+            lines: 30,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        Some((Terminal::spawn(options, |_| {}).expect("spawn"), home))
+    }
+
+    fn wait_for_text(terminal: &Terminal, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let snapshot = terminal.snapshot();
+            let rows: Vec<_> = (0..snapshot.lines)
+                .map(|row| row_text(&snapshot, row))
+                .collect();
+            if rows.iter().any(|row| row == text) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "falta {text:?}: {rows:#?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Las líneas con marca y cómo terminaron, cuando `ready` se cumple.
+    fn marked_lines(
+        terminal: &Terminal,
+        ready: impl Fn(&[(String, CommandStatus)]) -> bool,
+    ) -> Vec<(String, CommandStatus)> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let snapshot = terminal.snapshot();
+            let lines: Vec<_> = snapshot
+                .prompts
+                .iter()
+                .map(|(row, status)| (row_text(&snapshot, *row), *status))
+                .collect();
+            if ready(&lines) {
+                return lines;
+            }
+            if Instant::now() > deadline {
+                let screen: Vec<_> = (0..snapshot.lines)
+                    .map(|row| row_text(&snapshot, row))
+                    .collect();
+                panic!("marcas: {lines:?}\npantalla: {screen:#?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Lo que se teclea en ambos shells y las marcas que deben quedar: una por
+    /// comando, ninguna por el Enter en vacío, y la del prompt que espera.
+    fn check_integrated_shell(terminal: &Terminal) {
+        let idle = |lines: &[(String, CommandStatus)]| {
+            lines.last().is_some_and(|(text, _)| text == "listo>")
+        };
+        marked_lines(terminal, idle);
+        for (step, line) in ["true", "", "(exit 3)", "echo $SEEN"].iter().enumerate() {
+            terminal.write(format!("{line}\r").into_bytes());
+            let commands = [1, 1, 2, 3][step];
+            // El Enter en vacío no cambia el conteo: se espera su prompt.
+            if line.is_empty() {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            marked_lines(terminal, |lines| idle(lines) && lines.len() == commands + 1);
+        }
+        assert_eq!(
+            marked_lines(terminal, idle),
+            [
+                ("listo> true".to_string(), CommandStatus::Succeeded),
+                ("listo> (exit 3)".to_string(), CommandStatus::Failed),
+                ("listo> echo $SEEN".to_string(), CommandStatus::Succeeded),
+                ("listo>".to_string(), CommandStatus::Pending),
+            ]
+        );
+        // El `PROMPT_COMMAND` o `precmd` del usuario sigue viendo `$?`.
+        wait_for_text(terminal, "estado=3");
+    }
+
+    // El bash 3.2 de macOS no se integra.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bash_marks_each_command_with_the_users_own_startup_files() {
+        let profile = ". ~/.bashrc\n";
+        // Un PROMPT_COMMAND que rehace el prompt y lee `$?`, como los temas.
+        let bashrc = "PROMPT_COMMAND='last=$?; PS1=\"listo> \"; SEEN=\"estado=$last\"'\n";
+        let Some((terminal, _home)) =
+            spawn_integrated("bash", &[(".bash_profile", profile), (".bashrc", bashrc)])
+        else {
+            return;
+        };
+        check_integrated_shell(&terminal);
+
+        // El shell queda como uno normal: ni modo POSIX ni variables nuestras.
+        terminal.write(
+            &b"clear; shopt -qo posix || echo normal:${ENV-}:${HISTFILE##*/}:$(shopt -q login_shell && echo login)\r"[..],
+        );
+        wait_for_text(&terminal, "normal::.bash_history:login");
+    }
+
+    #[test]
+    fn zsh_marks_each_command_with_the_users_own_startup_files() {
+        let zshrc =
+            "unsetopt zle_bracketed_paste\nprecmd() { SEEN=\"estado=$?\"; PS1='listo> ' }\n";
+        let Some((terminal, _home)) =
+            spawn_integrated("zsh", &[(".zshenv", "FROM_ENV=1\n"), (".zshrc", zshrc)])
+        else {
+            return;
+        };
+        check_integrated_shell(&terminal);
+        terminal.write(&b"clear; echo normal:${ZDOTDIR-}:$FROM_ENV:${+MERGEON_USER_ZDOTDIR}\r"[..]);
+        wait_for_text(&terminal, "normal::1:0");
     }
 }

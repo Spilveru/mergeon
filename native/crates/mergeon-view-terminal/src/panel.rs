@@ -153,6 +153,8 @@ pub struct TerminalPanel {
     resizing: Option<ResizeDrag>,
     focus_handle: FocusHandle,
     agent_env: AgentEnv,
+    /// Ver [`TerminalOptions::shell_integration`].
+    shell_integration: Option<PathBuf>,
     /// Estado por id de pestaña, tal como lo manda la cáscara.
     statuses: HashMap<String, TabAgentStatus>,
 }
@@ -203,6 +205,7 @@ impl TerminalPanel {
             resizing: None,
             focus_handle: cx.focus_handle(),
             agent_env: AgentEnv::default(),
+            shell_integration: None,
             statuses: HashMap::new(),
         }
     }
@@ -211,6 +214,12 @@ impl TerminalPanel {
     /// ahora.
     pub fn set_agent_env(&mut self, env: AgentEnv) {
         self.agent_env = env;
+    }
+
+    /// Carpeta de los scripts con los que bash y zsh emiten las marcas de
+    /// comando en las pestañas que se abran a partir de ahora.
+    pub fn set_shell_integration(&mut self, dir: Option<PathBuf>) {
+        self.shell_integration = dir;
     }
 
     /// Ids de las pestañas abiertas, en orden.
@@ -414,6 +423,7 @@ impl TerminalPanel {
         options.program = self.program.clone();
         options.args = self.args.clone();
         options.env_remove = self.env_remove.clone();
+        options.shell_integration = self.shell_integration.clone();
         options
             .env
             .insert(ENV_TERMINAL.to_string(), terminal_id.clone());
