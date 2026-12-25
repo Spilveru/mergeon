@@ -6,7 +6,7 @@ name: Release
 # UN job (prepare) crea el release como borrador, cada job de build sube sus
 # artefactos y su manifiesto de actualizacion (latest*.yml) a ese borrador, y
 # un ultimo job (publish) lo publica cuando todos los builds pedidos
-# terminaron bien. La app instalada se actualiza desde releases/latest, asi que
+# terminaron bien y las pruebas de Linux de "Quality" pasaron en ese commit. La app instalada se actualiza desde releases/latest, asi que
 # el release se publica como "latest" salvo RELEASE_PRERELEASE=true.
 #
 # Runners y variables de repositorio (Settings > Secrets and variables > Actions):
@@ -39,6 +39,7 @@ on:
 
 permissions:
   contents: write
+  actions: read # consultar las ejecuciones de Quality (job quality)
 
 # Dos runs sobre el mismo tag se pisarian al subir artefactos.
 concurrency:
@@ -135,6 +136,22 @@ jobs:
               --title "$VERSION" \
               --generate-notes
           fi
+
+  # Las pruebas corren en ci.yml con el push a main; aqui solo se esperan, en
+  # paralelo con los builds. Siempre en una maquina de GitHub: con un unico
+  # runner propio, esperar en el no dejaria correr lo que se espera.
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Wait for Quality on this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: native/packaging/require-quality.sh "$(git rev-parse HEAD)"
 
   linux:
     needs: prepare
@@ -430,12 +447,14 @@ jobs:
           gh release upload "$TAG" --clobber "${assets[@]}"
 
   publish:
-    # Solo corre si todos los builds pedidos subieron sus artefactos. Si alguno
-    # falla, el release se queda en borrador y no llega a los usuarios a medias.
-    needs: [prepare, linux, windows, macos]
+    # Solo corre si todos los builds pedidos subieron sus artefactos y las
+    # pruebas pasaron en este commit. Si algo falla, el release se queda en
+    # borrador y no llega a los usuarios.
+    needs: [prepare, quality, linux, windows, macos]
     if: >-
       always() &&
       needs.prepare.result == 'success' &&
+      needs.quality.result == 'success' &&
       needs.linux.result == 'success' &&
       (needs.windows.result == 'success' || needs.windows.result == 'skipped') &&
       (needs.macos.result == 'success' || needs.macos.result == 'skipped')
