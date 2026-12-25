@@ -289,8 +289,8 @@ Pendiente tras la fase 4:
   a la vista se marcan y la actual más fuerte; «No results» si no hay. Mientras
   la barra está abierta, lo tecleado y lo pegado van a ella y no al shell. En
   el resto de la app `Ctrl+Shift+F` sigue siendo Fetch.
-- **Marcas de comando (OSC 133).** Con un shell que las emite (fish 4, o bash
-  y zsh con integración de shell), cada comando lleva una raya en el margen
+- **Marcas de comando (OSC 133).** Con un shell que las emite (fish 4, y bash y
+  zsh con la integración de más abajo), cada comando lleva una raya en el margen
   izquierdo: gris mientras corre, verde si salió con 0 y roja si falló.
   `Ctrl+Shift+↑/↓` (`⌘↑/↓`) salta al comando anterior o siguiente (y, sin más,
   al final). Las marcas viven en la rejilla: un carácter de ancho cero privado
@@ -454,3 +454,32 @@ resuelve cada `cwd` a su repositorio y publica el estado a las vistas.
 | Rarezas de ConPTY | Windows sigue marcado beta como el resto de esa build |
 | Cambios en los hooks de Claude Code | Parser tolerante, fixtures versionados, respaldo OSC/bell |
 | Tocar `~/.claude/settings.json` | Opt-in, respaldo, entradas marcadas, `uninstall`; por defecto `--settings` |
+
+## Integración con bash y zsh (2026-12-25)
+
+`mergeon-terminal/src/shell_integration.rs` hace que bash y zsh emitan OSC 133
+sin tocar los archivos del usuario. Los scripts van dentro del ejecutable y se
+escriben en `<datos>/shell` al abrir un terminal, solo si cambiaron.
+
+- **bash ≥ 4.4:** `bash --posix -l` con `ENV` apuntando a `integration.bash`. En
+  modo POSIX bash lee solo ese archivo, que vuelve al modo normal y carga
+  `/etc/profile` y el perfil del usuario. Se prefirió a `--init-file` porque el
+  shell sigue siendo de login de verdad (`shopt login_shell`, `~/.bash_logout`).
+  Hay que deshacer lo que el modo POSIX cambia al arrancar: `inherit_errexit`,
+  `HISTFILE` y `MAILCHECK`.
+- **zsh:** `ZDOTDIR` apunta a `<datos>/shell/zsh`, cuyo `.zshenv` lo devuelve a
+  su valor antes de cargar los del usuario.
+- **Prompt.** `A` y `B` envuelven `PS1` en cada prompt, después de los temas;
+  `C` sale de `PS0` o `preexec` y `D` solo si hubo un comando. Se conserva `$?`
+  para los hooks del usuario.
+- **Marcas que sobran.** Un prompt nuevo sin `C` de por medio (Enter en vacío,
+  Ctrl+C, repintado) borra la marca anterior; si el shell repintó la línea al
+  ejecutar (prompt transitorio), `C` la vuelve a poner.
+- **No se integran:** el bash 3.2 de Apple (no lee `ENV`), otros shells, un shell
+  con argumentos propios y Windows. `MERGEON_SHELL_INTEGRATION=off` en el archivo
+  de configuración del shell la apaga. `VTE_VERSION` ya no llega al shell: el
+  `vte.sh` de Fedora emitiría sus propias marcas.
+- **Verificado en contenedores:** bash 3.2 (sin marcas, por lo demás normal),
+  4.4, 5.0 y 5.3; zsh 5.9; starship, bash-preexec, oh-my-zsh y powerlevel10k con
+  prompt transitorio. Comparado con un `bash -l` normal (`shopt`, `set -o`,
+  `bind`, variables, funciones), solo difiere en lo que la integración agrega.

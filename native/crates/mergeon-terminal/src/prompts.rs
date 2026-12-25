@@ -55,6 +55,8 @@ pub(crate) fn status_of(cell: &Cell) -> Option<CommandStatus> {
 pub(crate) struct PromptTracker {
     /// Ya se marcó la línea del comando en curso.
     marked: bool,
+    /// El comando de esa línea llegó a ejecutarse (`C`).
+    executed: bool,
 }
 
 impl PromptTracker {
@@ -62,20 +64,35 @@ impl PromptTracker {
     pub fn apply<T>(&mut self, term: &mut Term<T>, mark: PromptMark) {
         let cursor = term.grid().cursor.point;
         match mark {
-            PromptMark::PromptStart => self.marked = false,
+            PromptMark::PromptStart => {
+                // Un prompt que no ejecutó nada (Enter en vacío, Ctrl+C) o que
+                // el shell vuelve a pintar no es un comando: pierde su marca.
+                if self.marked
+                    && !self.executed
+                    && let Some(line) = pending_line(term, cursor.line)
+                {
+                    unmark_line(term, line);
+                }
+                self.marked = false;
+                self.executed = false;
+            }
             PromptMark::CommandStart => {
                 if !self.marked && cursor.column.0 > 0 {
                     mark_line(term, cursor.line);
                     self.marked = true;
                 }
             }
-            // Sin `B` (algunas integraciones solo mandan A, C y D): el
-            // comando se escribió en la línea anterior a la salida.
+            // Sin `B` (algunas integraciones solo mandan A, C y D), o si el
+            // shell repintó la línea y se llevó la marca (prompts que se
+            // abrevian al ejecutar): el comando se escribió en la línea
+            // anterior a la salida.
             PromptMark::CommandExecuted => {
-                if !self.marked && cursor.line > term.topmost_line() {
+                let lost = !self.marked || pending_line(term, cursor.line).is_none();
+                if lost && cursor.line > term.topmost_line() {
                     mark_line(term, cursor.line - 1);
                 }
                 self.marked = true;
+                self.executed = true;
             }
             PromptMark::CommandFinished { exit_code } => {
                 let result = match exit_code {
@@ -83,14 +100,38 @@ impl PromptTracker {
                     Some(_) => FAILED,
                     None => return,
                 };
-                if let Some(line) = find(term, cursor.line + 1, Direction::Up) {
-                    let cell = &mut term.grid_mut()[line][Column(0)];
-                    if status_of(cell) == Some(CommandStatus::Pending) {
-                        cell.push_zerowidth(result);
-                    }
+                if let Some(line) = pending_line(term, cursor.line) {
+                    term.grid_mut()[line][Column(0)].push_zerowidth(result);
                 }
             }
         }
+    }
+}
+
+/// La línea marcada más cercana desde `from` (incluida) hacia arriba, si su
+/// comando no tiene resultado.
+fn pending_line<T>(term: &Term<T>, from: Line) -> Option<Line> {
+    let line = find(term, from + 1, Direction::Up)?;
+    let status = status_of(&term.grid()[line][Column(0)]);
+    (status == Some(CommandStatus::Pending)).then_some(line)
+}
+
+/// Quita la marca y conserva el resto de la celda (acentos combinados, link).
+fn unmark_line<T>(term: &mut Term<T>, line: Line) {
+    let cell = &mut term.grid_mut()[line][Column(0)];
+    let kept: Vec<char> = cell
+        .zerowidth()
+        .unwrap_or_default()
+        .iter()
+        .copied()
+        .filter(|c| !is_marker(*c))
+        .collect();
+    let (underline, link) = (cell.underline_color(), cell.hyperlink());
+    cell.extra = None;
+    cell.set_underline_color(underline);
+    cell.set_hyperlink(link);
+    for c in kept {
+        cell.push_zerowidth(c);
     }
 }
 

@@ -5,6 +5,14 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+### Añadido
+
+- **Marcas de comando en bash y zsh en el terminal integrado:** la raya verde o roja junto a cada comando y el salto entre comandos con `Ctrl+Shift+↑/↓` (`⌘↑/↓`) funcionan ahora sin configurar nada en bash (4.4 o posterior) y zsh, no solo en fish 4. Mergeon agrega la integración al abrir el shell y no modifica tus archivos: `~/.bashrc`, `~/.zshrc` y el resto se cargan como siempre. Para apagarla, pon `MERGEON_SHELL_INTEGRATION=off` en cualquiera de ellos. El bash 3.2 que trae macOS y los shells de Windows siguen sin marcas.
+
+### Corregido
+
+- **Enter en vacío y Ctrl+C ya no dejan una raya gris en el terminal:** solo conservan su marca los comandos que se ejecutaron.
+
 ## [0.21.1] — 2026-12-24
 
 ### Cambiado

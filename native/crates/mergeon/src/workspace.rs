@@ -35,8 +35,10 @@ use mergeon_view_sidebar::{Sidebar, SidebarResizer};
 use mergeon_view_terminal::{AgentEnv, Launch, TabAgentStatus, TerminalPanel, TerminalPanelEvent};
 
 /// Variables del entorno de Mergeon que no llegan al shell del panel de
-/// terminal: las del AppImage (y su canal de actualizaciones) y las de git
-/// que fijaría un hook desde el que se lanzó la app.
+/// terminal: las del AppImage (y su canal de actualizaciones), las de git
+/// que fijaría un hook desde el que se lanzó la app y la que identifica a los
+/// terminales VTE (con ella, `/etc/profile.d/vte.sh` emitiría sus propias
+/// marcas de comando si Mergeon se lanzó desde GNOME Terminal o Ptyxis).
 const TERMINAL_ENV_REMOVE: &[&str] = &[
     "APPIMAGE",
     "APPDIR",
@@ -46,6 +48,7 @@ const TERMINAL_ENV_REMOVE: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
+    "VTE_VERSION",
 ];
 
 /// Alto de la barra de documentos.
@@ -396,9 +399,16 @@ impl RepositoryWorkspaceView {
                 claude_settings: model.claude_settings_path().map(Into::into),
             }
         };
+        // Sin spool (tests) no se escribe nada en la carpeta de datos real.
+        let shell_integration = agent_env
+            .spool
+            .as_ref()
+            .and_then(|_| crate::user_data_dir())
+            .map(|dir| dir.join("shell"));
         let panel = cx.new(|cx| {
             let mut panel = TerminalPanel::new(path, height, env_remove, cx);
             panel.set_agent_env(agent_env);
+            panel.set_shell_integration(shell_integration);
             panel
         });
         let repo_path = path.to_string();
