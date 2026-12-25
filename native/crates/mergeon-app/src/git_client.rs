@@ -1419,21 +1419,23 @@ impl AppModel {
         })
     }
 
-    /// `setupTracking`.
+    /// `setupTracking`: la rama pasa a seguir a la de su nombre en `remote`.
     pub fn setup_tracking(
         &mut self,
         repo_path: &str,
         branch_name: Option<&str>,
+        remote: &str,
         cx: &mut Context<Self>,
     ) -> Task<Mutation<SetupTrackingResult>> {
-        let spec = OperationSpec::new("setup-tracking", repo_path, json!([branch_name]))
+        let spec = OperationSpec::new("setup-tracking", repo_path, json!([branch_name, remote]))
             .notify(NotifyMode::SetupTracking);
         let repo_path = repo_path.to_string();
         let branch_name = branch_name.map(str::to_string);
+        let remote = remote.to_string();
         self.invoke_structured_operation(spec, cx, move |backend| {
             backend
                 .git()
-                .setup_tracking(&repo_path, branch_name.as_deref())
+                .setup_tracking(&repo_path, branch_name.as_deref(), &remote)
         })
     }
 

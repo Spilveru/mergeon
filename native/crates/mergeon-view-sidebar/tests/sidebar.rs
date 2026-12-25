@@ -522,6 +522,47 @@ async fn sets_up_tracking_and_refreshes_branches_plus_remotes_once(cx: &mut Test
     assert_eq!(after[STATUS], before[STATUS]);
 }
 
+/// `feature` está en `company` y no en `origin`: ni el menú ni el borrado
+/// pueden suponer que su copia es la de `origin`.
+#[gpui_kit::test]
+async fn a_branch_published_on_another_remote_is_tracked_there(cx: &mut TestAppContext) {
+    let repo = TestRepo::with_feature();
+    repo.publish_to_origin();
+    repo.add_bare_remote("company");
+    repo.git(&["push", "company", "feature"]);
+    let h = Harness::open(&repo, cx).await;
+    h.host.answer_confirm_with_option(false, false);
+
+    let entries = h
+        .sidebar
+        .read_with(cx, |sidebar, cx| sidebar.local_branch_menu("feature", cx));
+    h.choose_menu_entry(cx, "branch:feature", &entries, "Delete 'feature'...");
+    h.settle(cx);
+    assert_eq!(
+        h.host.option_confirms()[0].option_label.as_deref(),
+        Some("Also delete 'company/feature' on company")
+    );
+
+    h.choose_menu_entry(
+        cx,
+        "branch:feature",
+        &entries,
+        "Set Upstream to company/feature",
+    );
+    h.wait_repo(cx, "the upstream", |repository| {
+        repository
+            .branches
+            .iter()
+            .any(|branch| branch.name == "feature" && branch.upstream_set)
+    });
+    h.settle(cx);
+    assert_eq!(
+        repo.git(&["rev-parse", "--abbrev-ref", "feature@{upstream}"])
+            .trim(),
+        "company/feature"
+    );
+}
+
 #[gpui_kit::test]
 async fn does_not_refresh_sections_when_setup_tracking_is_already_configured(
     cx: &mut TestAppContext,
@@ -534,7 +575,10 @@ async fn does_not_refresh_sections_when_setup_tracking_is_already_configured(
     h.in_window(cx, |window, cx| {
         h.sidebar.update(cx, |sidebar, cx| {
             sidebar.run_command(
-                SidebarCommand::SetupTracking("main".to_string()),
+                SidebarCommand::SetupTracking {
+                    branch: "main".to_string(),
+                    remote: "origin".to_string(),
+                },
                 window,
                 cx,
             );

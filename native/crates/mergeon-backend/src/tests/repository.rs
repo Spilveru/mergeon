@@ -232,7 +232,9 @@ fn setup_tracking_returns_structured_outcomes_for_noop_and_missing_remote_branch
     repo.publish_to_origin();
     repo.git(&["branch", "feature"]);
 
-    let tracked = test.git().setup_tracking(&repo.path, Some("main"));
+    let tracked = test
+        .git()
+        .setup_tracking(&repo.path, Some("main"), "origin");
     assert_eq!(
         tracked.to_json(),
         json!({
@@ -253,7 +255,9 @@ fn setup_tracking_returns_structured_outcomes_for_noop_and_missing_remote_branch
         HandlerOperation::SetupTracking
     );
 
-    let missing = test.git().setup_tracking(&repo.path, Some("feature"));
+    let missing = test
+        .git()
+        .setup_tracking(&repo.path, Some("feature"), "origin");
     assert_eq!(
         missing.to_json(),
         json!({
@@ -286,7 +290,7 @@ fn setup_tracking_configures_the_upstream_when_the_remote_branch_exists() {
     repo.git(&["push", "origin", "feature"]);
 
     // Sin nombre de rama se usa la actual.
-    let result = test.git().setup_tracking(&repo.path, None);
+    let result = test.git().setup_tracking(&repo.path, None, "origin");
 
     assert!(result.success(), "{}", result.message());
     let tracking = result.result().unwrap();
@@ -308,9 +312,36 @@ fn setup_tracking_configures_the_upstream_when_the_remote_branch_exists() {
     );
 
     // La segunda vez ya no hay nada que hacer.
-    let again = test.git().setup_tracking(&repo.path, Some("feature"));
+    let again = test
+        .git()
+        .setup_tracking(&repo.path, Some("feature"), "origin");
     assert_eq!(again.code(), "ALREADY_TRACKING");
     assert_eq!(again.outcome(), Some(Outcome::Noop));
+}
+
+#[test]
+fn setup_tracking_follows_the_requested_remote() {
+    let test = TestBackend::new();
+    let repo = TestRepo::new();
+    repo.publish_to_origin();
+    repo.add_bare_remote("company");
+    repo.git(&["branch", "feature"]);
+    repo.git(&["push", "company", "feature"]);
+
+    let missing = test
+        .git()
+        .setup_tracking(&repo.path, Some("feature"), "origin");
+    assert_eq!(missing.code(), "REMOTE_BRANCH_NOT_FOUND");
+
+    let result = test
+        .git()
+        .setup_tracking(&repo.path, Some("feature"), "company");
+    assert!(result.success(), "{}", result.message());
+    assert_eq!(
+        repo.git(&["rev-parse", "--abbrev-ref", "feature@{upstream}"])
+            .trim(),
+        "company/feature"
+    );
 }
 
 #[test]
@@ -319,7 +350,7 @@ fn setup_tracking_reports_a_handler_failure_when_the_repository_is_gone() {
     let directory = tempfile::tempdir().unwrap();
     let missing = directory.path().join("gone");
 
-    let result = test.git().setup_tracking(&missing, Some("main"));
+    let result = test.git().setup_tracking(&missing, Some("main"), "origin");
 
     assert!(!result.success());
     assert_eq!(result.code(), "IPC_ERROR");

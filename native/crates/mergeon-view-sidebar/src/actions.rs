@@ -156,7 +156,10 @@ impl Sidebar {
     fn branch_upstream(&self, branch_name: &str, cx: &App) -> Option<UpstreamReference> {
         let branch = self.branch_or_stub(branch_name, cx)?;
         let remotes = &self.model.read(cx).active_repository()?.remotes;
-        parse_upstream_reference(branch_tracking_reference(&branch).as_deref(), remotes)
+        parse_upstream_reference(
+            branch_tracking_reference(&branch, remotes).as_deref(),
+            remotes,
+        )
     }
 
     /// Ejecuta una orden: la acción de una entrada de menú, de un botón de fila
@@ -175,11 +178,8 @@ impl Sidebar {
         match command {
             SidebarCommand::CheckoutBranch(name) => self.checkout_branch(&name, window, cx),
             SidebarCommand::FastForwardBranch(name) => {
-                let tracking = self
-                    .branch_or_stub(&name, cx)
-                    .and_then(|branch| branch_tracking_reference(&branch));
-                if let Some(tracking) = tracking {
-                    flows::fast_forward_branch(&model, repo, name, tracking, cx).detach();
+                if let Some(upstream) = self.branch_upstream(&name, cx) {
+                    flows::fast_forward_branch(&model, repo, name, upstream.full_name, cx).detach();
                 }
             }
             SidebarCommand::PullBranch(name) => {
@@ -256,8 +256,8 @@ impl Sidebar {
                 })
                 .detach();
             }
-            SidebarCommand::SetupTracking(name) => {
-                flows::setup_tracking(&model, repo, name, cx).detach();
+            SidebarCommand::SetupTracking { branch, remote } => {
+                flows::setup_tracking(&model, repo, branch, remote, cx).detach();
             }
             SidebarCommand::RenameBranch(name) => {
                 flows::rename_branch(&model, repo, name, cx).detach();

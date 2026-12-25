@@ -14,6 +14,7 @@ use mergeon_ui::Lucide;
 
 use crate::logic::{
     branch_tracking_reference, build_pull_request_url, parse_upstream_reference, tag_remote,
+    upstream_remote,
 };
 
 /// Pestaña con la que se abre el diálogo Branch Actions.
@@ -53,7 +54,10 @@ pub enum SidebarCommand {
     CompareWithCurrent(String),
     NewBranchFromBranch(String),
     NewTagFromBranch(String),
-    SetupTracking(String),
+    SetupTracking {
+        branch: String,
+        remote: String,
+    },
     RenameBranch(String),
     DeleteBranch(String),
     CopyBranchName(String),
@@ -273,7 +277,7 @@ pub fn local_branch_menu(
 
     let name = branch.name.clone();
     let current_branch = repo.current_branch.clone().unwrap_or_default();
-    let tracking_reference = branch_tracking_reference(branch);
+    let tracking_reference = branch_tracking_reference(branch, &repo.remotes);
     let tracking_parts = parse_upstream_reference(tracking_reference.as_deref(), &repo.remotes);
     let can_run_tracking_actions = branch.active && tracking_parts.is_some();
     let can_fast_forward = tracking_reference.is_some() && branch.behind > 0;
@@ -378,14 +382,15 @@ pub fn local_branch_menu(
             ));
         }
         _ => {
-            let target = tracking_reference
-                .clone()
-                .unwrap_or_else(|| format!("origin/{name}"));
+            let remote = upstream_remote(&name, &repo.remotes);
             items.push(
                 MenuEntry::item(
-                    format!("Set Upstream to {target}"),
+                    format!("Set Upstream to {remote}/{name}"),
                     Lucide::Link2,
-                    SidebarCommand::SetupTracking(name.clone()),
+                    SidebarCommand::SetupTracking {
+                        branch: name.clone(),
+                        remote: remote.to_string(),
+                    },
                 )
                 .disabled(!can_mutate_branch || is_running("setup-tracking")),
             );
@@ -783,7 +788,35 @@ mod tests {
         assert!(entry(&menu, "Delete 'feature'...").is_danger());
         assert_eq!(
             entry(&menu, "Set Upstream to origin/feature").command(),
-            Some(&SidebarCommand::SetupTracking("feature".to_string()))
+            Some(&SidebarCommand::SetupTracking {
+                branch: "feature".to_string(),
+                remote: "origin".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn local_branch_menu_uses_the_remote_that_has_the_branch() {
+        let mut repo = repo();
+        repo.remotes[0].name = "company".to_string();
+        repo.remotes[0].branches.push("feature".to_string());
+        repo.branches[1].active = true;
+        let menu = local_branch_menu(&repo, &repo.branches[1], IDLE);
+
+        for label in [
+            "Pull 'company/feature'",
+            "Push 'feature' to 'company'",
+            "Set Upstream to company/feature",
+        ] {
+            assert!(!entry(&menu, label).is_disabled(), "{label}");
+        }
+        assert!(!labels(&menu).iter().any(|label| label.contains("origin")));
+        assert_eq!(
+            entry(&menu, "Set Upstream to company/feature").command(),
+            Some(&SidebarCommand::SetupTracking {
+                branch: "feature".to_string(),
+                remote: "company".to_string(),
+            })
         );
     }
 
