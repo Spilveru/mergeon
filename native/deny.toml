@@ -1,9 +1,14 @@
 # cargo-deny configuration for Mergeon
-# Run with: cd native && cargo deny check licenses advisories bans
+# Run with: cd native && cargo deny check
+# CI runs it on every pull request and push (.github/workflows/ci.yml).
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    # Unmaintained, not vulnerable: there is no fixed version, and GPUI depends
+    # on it too. Remove once GPUI and our crates move to another date crate.
+    { id = "RUSTSEC-2026-0543", reason = "chrono: no fixed version, required by gpui-pre" },
+]
 
 [licenses]
 version = 2
@@ -34,6 +39,8 @@ license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+# The workspace crates depend on each other by path and are never published.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"
