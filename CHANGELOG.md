@@ -5,6 +5,8 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+## [0.22.1] — 2026-12-25
+
 ### Seguridad
 
 - **Dependencias actualizadas:** las que validan certificados y cifran las conexiones (`rustls`, `rustls-webpki`, `webpki-roots`), y `serde_json`, `url`, `tokio`, `rustix` y `ctutils`, que tenían avisos de seguridad publicados. Desde ahora cada cambio se revisa contra la lista de avisos.
