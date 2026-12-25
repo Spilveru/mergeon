@@ -1475,8 +1475,11 @@ mod tests {
     fn zsh_marks_each_command_with_the_users_own_startup_files() {
         let zshrc =
             "unsetopt zle_bracketed_paste\nprecmd() { SEEN=\"estado=$?\"; PS1='listo> ' }\n";
+        // El zshrc global de Ubuntu corre `compinit`, que se detiene a preguntar
+        // si las carpetas de zsh tienen permisos abiertos (los runners de CI).
+        let zshenv = "FROM_ENV=1\nskip_global_compinit=1\n";
         let Some((terminal, _home)) =
-            spawn_integrated("zsh", &[(".zshenv", "FROM_ENV=1\n"), (".zshrc", zshrc)])
+            spawn_integrated("zsh", &[(".zshenv", zshenv), (".zshrc", zshrc)])
         else {
             return;
         };
