@@ -15,7 +15,7 @@
 use crate::error::{Inner, QueryResult, read};
 use crate::exec::open;
 use crate::files::{MAX_READ_FILE_BYTES, read_capped_utf8_optional};
-use crate::paths::{assert_path_inside_repository, normalize_repo_relative_path};
+use crate::paths::{assert_path_inside_repository, literal_pathspec, normalize_repo_relative_path};
 
 /// Lo que git mira para decidir si un blob es binario: un NUL en los primeros
 /// 8000 bytes (`buffer_is_binary`).
@@ -282,7 +282,7 @@ pub fn read_conflict_versions(
         let full_path = assert_path_inside_repository(repo_path, &path)?;
         let git = open(repo_path)?;
         // `:(literal)`: la ruta no es un patrón aunque lleve `*` o `?`.
-        let pathspec = format!(":(literal){path}");
+        let pathspec = literal_pathspec(&path);
         let listing = git.raw(["ls-files", "-u", "-z", "--", pathspec.as_str()])?;
 
         let mut versions = ConflictVersions {

@@ -7,7 +7,7 @@ use mergeon_model::commit_view_utils::is_head_commit;
 use mergeon_model::notify::NotifyType;
 
 use super::support::{TestApp, TestRepo};
-use crate::history::CommitHistoryRequest;
+use crate::history::{CommitHistoryRequest, HISTORY_PAGE_SIZE};
 
 fn request() -> CommitHistoryRequest {
     CommitHistoryRequest {
@@ -97,6 +97,57 @@ async fn loading_more_keeps_what_was_loaded_and_dedupes_overlaps(cx: &mut TestAp
         .await
         .unwrap();
     assert_eq!(unchanged.commits, first.commits);
+}
+
+/// Una página llena de commits ya conocidos (llegaron otros nuevos mientras
+/// tanto) no deja la vista pidiendo lo mismo sin avanzar.
+#[gpui_kit::test]
+async fn loading_more_goes_past_a_page_without_anything_new(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let repo = TestRepo::empty();
+    let page = HISTORY_PAGE_SIZE as usize;
+    let import: String = (0..page * 2 + 5)
+        .map(|index| {
+            format!(
+                "commit refs/heads/main\ncommitter T <t@x> {} +0000\ndata 1\nx\n",
+                1_700_000_000 + index
+            )
+        })
+        .collect();
+    mergeon_gitcmd::Git::new(&repo.path)
+        .raw_with_stdin(["fast-import", "--quiet"], import.as_bytes())
+        .unwrap();
+    let path = repo.path_string();
+    let first = app
+        .model
+        .update(cx, |model, cx| {
+            model.load_commit_history(&path, request(), cx)
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.commits.len(), page);
+    let mut both = app
+        .model
+        .update(cx, |model, cx| {
+            model.load_more_commit_history(&path, Some("main"), first.commits, cx)
+        })
+        .await
+        .unwrap();
+    assert_eq!(both.commits.len(), page * 2);
+    assert!(both.has_more);
+
+    // Lo cargado son justo los commits de la segunda página.
+    let loaded = both.commits.split_off(page);
+    let more = app
+        .model
+        .update(cx, |model, cx| {
+            model.load_more_commit_history(&path, Some("main"), loaded, cx)
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(more.commits.len(), page + 5);
+    assert!(!more.has_more);
 }
 
 #[gpui_kit::test]

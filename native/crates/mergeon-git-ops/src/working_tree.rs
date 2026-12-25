@@ -1,9 +1,11 @@
 //! Área de trabajo e índice: preparar, quitar del stage, descartar y confirmar.
 
 use mergeon_gitcmd::{FileStatus, StructuredStatus, get_structured_status};
-use std::path::Path;
+use std::path::{Component, Path};
 
-use crate::exec::{OperationError, OperationOutcome, exec_checked, git, parse_commit_hash, raw};
+use crate::exec::{
+    OperationError, OperationOutcome, exec_checked, git, git_for_paths, parse_commit_hash, raw,
+};
 use crate::messages::{clean_message, js_trim};
 use crate::results::{
     MutationExtra, MutationPayload, build_mutation_error_result, finalize_mutation_result,
@@ -89,7 +91,19 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
 
 /// `discardFile`: los archivos sin seguimiento se borran; el resto se restaura del índice.
 fn discard_file(repo_path: &Path, file_path: &str) -> OperationOutcome<bool> {
-    let git = git(repo_path);
+    // Lo que no nombra algo dentro del repositorio (`.`, vacía, `..`) nunca se
+    // descarta: `.` borraba el repositorio entero, con su `.git`.
+    let mut components = Path::new(file_path).components();
+    let inside = components
+        .clone()
+        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
+    if !inside || !components.any(|component| matches!(component, Component::Normal(_))) {
+        return Err(OperationError::new(format!(
+            "Invalid file path '{file_path}'."
+        )));
+    }
+
+    let git = git_for_paths(repo_path);
     let file_status = raw(&git, &["status", "--porcelain", "--", file_path])?;
     let normalized_status = js_trim(&file_status);
 
@@ -129,7 +143,7 @@ pub fn stage_operation(repo_path: &Path, file_path: &str) -> MutationResult {
             ));
         }
 
-        raw(&git(repo_path), &["add", "--", file_path])?;
+        raw(&git_for_paths(repo_path), &["add", "--", file_path])?;
 
         Ok(finalize_mutation_result(
             repo_path,
@@ -344,7 +358,7 @@ pub fn stage_all_operation(repo_path: &Path) -> MutationResult {
 
         let mut arguments = vec!["add".to_string(), "--".to_string()];
         arguments.extend(files_to_stage.iter().cloned());
-        raw(&git(repo_path), &arguments)?;
+        raw(&git_for_paths(repo_path), &arguments)?;
 
         Ok(finalize_mutation_result(
             repo_path,
@@ -395,7 +409,10 @@ pub fn unstage_operation(repo_path: &Path, file_path: &str) -> MutationResult {
             ));
         }
 
-        raw(&git(repo_path), &["reset", "HEAD", "--", file_path])?;
+        raw(
+            &git_for_paths(repo_path),
+            &["reset", "HEAD", "--", file_path],
+        )?;
 
         Ok(finalize_mutation_result(
             repo_path,
@@ -443,7 +460,7 @@ pub fn unstage_all_operation(repo_path: &Path) -> MutationResult {
 
         let mut arguments = vec!["reset".to_string(), "HEAD".to_string(), "--".to_string()];
         arguments.extend(files_to_unstage.iter().cloned());
-        raw(&git(repo_path), &arguments)?;
+        raw(&git_for_paths(repo_path), &arguments)?;
 
         Ok(finalize_mutation_result(
             repo_path,

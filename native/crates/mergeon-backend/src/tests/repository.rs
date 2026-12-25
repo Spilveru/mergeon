@@ -445,6 +445,48 @@ fn add_to_ignore_creates_and_appends_to_gitignore() {
     assert_eq!(repo.read(".gitignore"), "node_modules\ncoverage\n");
 }
 
+/// Un nombre con caracteres de patrón se ignora él, no lo que casaría.
+#[test]
+fn add_to_ignore_escapes_the_characters_of_a_pattern() {
+    let test = TestBackend::new();
+    let repo = TestRepo::new();
+    for name in ["[id].tsx", "i.tsx", "#notes", "!keep"] {
+        repo.write(name, "x\n");
+    }
+
+    for name in ["[id].tsx", "#notes", "!keep"] {
+        let added = test.git().add_to_ignore(&repo.path, name);
+        assert!(added.success(), "{name}");
+        assert_eq!(added.result().unwrap().file_path, name);
+    }
+    assert_eq!(repo.read(".gitignore"), "\\[id].tsx\n\\#notes\n\\!keep\n");
+    assert_eq!(
+        repo.git(&["ls-files", "--others", "--exclude-standard"])
+            .lines()
+            .collect::<Vec<_>>(),
+        [".gitignore", "i.tsx"]
+    );
+
+    let again = test.git().add_to_ignore(&repo.path, "[id].tsx");
+    assert_eq!(
+        again.result().unwrap().code,
+        AddToIgnoreCode::AlreadyIgnored
+    );
+}
+
+#[test]
+fn discard_all_never_takes_the_repository_itself() {
+    let test = TestBackend::new();
+    let repo = TestRepo::new();
+    repo.write("mine.txt", "mine\n");
+
+    let result = test.git().discard_all(&repo.path, Some(&[".".to_string()]));
+
+    assert!(!result.success());
+    assert!(repo.path.join(".git").exists());
+    assert_eq!(repo.read("mine.txt"), "mine\n");
+}
+
 #[test]
 fn add_to_ignore_does_nothing_when_the_path_is_already_ignored() {
     let test = TestBackend::new();

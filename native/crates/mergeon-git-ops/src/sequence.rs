@@ -4,7 +4,9 @@
 use mergeon_gitcmd::{OperationType, detect_operation_state, get_structured_status};
 use std::path::Path;
 
-use crate::exec::{OperationOutcome, exec_checked, git, raw, reject_option_like_arg};
+use crate::exec::{
+    OperationOutcome, exec_checked, git, git_for_paths, raw, reject_option_like_arg,
+};
 use crate::messages::{
     capitalize, clean_message, has_conflict_output, is_already_up_to_date, is_continue_blocked,
     normalize_branch_name, normalize_success_message,
@@ -475,7 +477,7 @@ pub fn resolve_conflict_with_operation(
     }
 
     let stage = || -> OperationOutcome<_> {
-        let git = git(repo_path);
+        let git = git_for_paths(repo_path);
         match resolution {
             ConflictResolution::Content(_) => {
                 raw(&git, &["add", "--", file_path])?;

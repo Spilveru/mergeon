@@ -193,6 +193,15 @@ pub struct ConflictResolver {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Los dos son el mismo conflicto: las mismas etapas en el índice.
+fn same_stages(left: &ConflictVersions, right: &ConflictVersions) -> bool {
+    let stages = |versions: &ConflictVersions| {
+        [&versions.base, &versions.ours, &versions.theirs]
+            .map(|stage| stage.as_ref().map(|s| (s.oid.clone(), s.mode.clone())))
+    };
+    stages(left) == stages(right)
+}
+
 impl EventEmitter<ConflictResolverEvent> for ConflictResolver {}
 
 impl ConflictResolver {
@@ -254,6 +263,9 @@ impl ConflictResolver {
     ) {
         let files: Vec<SharedString> = files.into_iter().map(Into::into).collect();
         if files != self.files {
+            // Un archivo que ya no está en conflicto no tiene nada a medias.
+            self.drafts
+                .retain(|path, _| files.iter().any(|file| file.as_ref() == path));
             self.files = files;
             cx.notify();
         }
@@ -358,7 +370,13 @@ impl ConflictResolver {
             return;
         }
         self.versions = Some(versions.clone());
-        if self.file.as_ref().is_some_and(|file| file.touched) {
+        // Lo decidido se conserva mientras siga siendo el mismo conflicto. Si el
+        // índice trae otras versiones (otra operación), ya no vale.
+        if self
+            .file
+            .as_ref()
+            .is_some_and(|file| file.touched && same_stages(&file.versions, &versions))
+        {
             return;
         }
         self.analyze(versions, cx);
@@ -384,6 +402,30 @@ impl ConflictResolver {
             ..ConflictVersions::default()
         };
         self.set_versions(selected_file, Some(Arc::new(versions)), cx);
+    }
+
+    /// Olvida lo decidido en `path`, ya resuelto. Lo que quedó a medias en los
+    /// demás archivos se conserva.
+    pub fn forget(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.drafts.remove(path);
+        if self.selected_file.as_ref() == path {
+            self.file = None;
+            self.set_aside(cx);
+        }
+    }
+
+    /// Deja de enseñar el archivo elegido, guardando lo decidido en él: el
+    /// anfitrión muestra otra cosa y el conflicto sigue pendiente.
+    pub fn set_aside(&mut self, cx: &mut Context<Self>) {
+        if self.selected_file.is_empty() {
+            return;
+        }
+        self.leave_file(cx);
+        self.selected_file = SharedString::default();
+        self.legacy_content = SharedString::default();
+        self.versions = None;
+        self.pending_text = Some(String::new());
+        cx.notify();
     }
 
     /// Vuelve al estado inicial: sin archivo y sin borradores.
@@ -420,7 +462,11 @@ impl ConflictResolver {
         if let Some(file) = self.file.take()
             && file.touched
         {
-            let text = self.editor.read(cx).text().clone();
+            // Un texto que el editor todavía no tomó es el del archivo.
+            let text = match self.pending_text.take() {
+                Some(text) => Rope::from(text.as_str()),
+                None => self.editor.read(cx).text().clone(),
+            };
             self.drafts
                 .insert(self.selected_file.to_string(), (file, text));
         }

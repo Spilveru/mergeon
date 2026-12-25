@@ -10,7 +10,7 @@ use mergeon_gitcmd::GitError;
 use crate::diff::{DiffOptions, DiffPayload, git_diff_payload};
 use crate::error::{Cause, Inner, QueryResult, join, read};
 use crate::exec;
-use crate::paths::normalize_repo_relative_path;
+use crate::paths::{literal_pathspec, normalize_repo_relative_path};
 use crate::simple_log::{LogEntry, parse_log_entries, pretty_argument};
 use crate::text::{js_trim, parse_count, utf16_prefix};
 
@@ -622,7 +622,9 @@ pub fn get_comparison_diff(
             .map(normalize_repo_relative_path)
             .transpose()
             .map_err(|error| error.to_string())?
-            .filter(|old| *old != path);
+            .filter(|old| *old != path)
+            .map(|old| literal_pathspec(&old));
+        let path = literal_pathspec(&path);
 
         let mut args = vec!["diff", "--find-renames"];
         options.push_args(&mut args);

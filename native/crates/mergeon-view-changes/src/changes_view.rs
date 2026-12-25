@@ -2523,7 +2523,8 @@ impl ChangesView {
             if result.success() {
                 // Lo decidido sobre este archivo ya está guardado.
                 this.update(cx, |this, cx| {
-                    this.resolver.update(cx, |resolver, cx| resolver.reset(cx));
+                    this.resolver
+                        .update(cx, |resolver, cx| resolver.forget(&current_path, cx));
                 })
                 .ok();
                 Self::apply_operation_result(&this, &result, None, false, cx).await;
@@ -3234,9 +3235,16 @@ impl ChangesView {
             .on_discard(cx.listener(|this, _, _, cx| this.discard_selected(cx)));
 
         if !self.is_conflict() {
-            // Sin conflicto a la vista el original desmontaba el resolvedor, y
-            // con él sus borradores.
-            self.resolver.update(cx, |resolver, cx| resolver.reset(cx));
+            // Mientras queden conflictos, lo decidido a medias espera a que se
+            // vuelva a su archivo.
+            let pending = !self.shown_model.conflict_state.pending_files.is_empty();
+            self.resolver.update(cx, |resolver, cx| {
+                if pending {
+                    resolver.set_aside(cx);
+                } else {
+                    resolver.reset(cx);
+                }
+            });
             return panel;
         }
 

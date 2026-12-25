@@ -131,7 +131,8 @@ pub struct AddToIgnoreResult {
     pub outcome: Outcome,
     pub code: AddToIgnoreCode,
     pub message: String,
-    /// La ruta ya normalizada, tal como quedó en `.gitignore`.
+    /// La ruta ya normalizada (en `.gitignore` queda escapada si lleva
+    /// caracteres de patrón).
     pub file_path: String,
 }
 
@@ -248,9 +249,25 @@ fn init_repository(repo_path: &Path) -> Result<InitRepositoryResult, Thrown> {
     ))
 }
 
+/// La línea de `.gitignore` que ignora `path` y nada más: un nombre como
+/// `[id].tsx` se leería como patrón, y uno que empieza por `#` como comentario.
+fn ignore_pattern(path: &str) -> String {
+    let mut pattern = String::with_capacity(path.len());
+    for (index, character) in path.chars().enumerate() {
+        if matches!(character, '*' | '?' | '[' | '\\')
+            || (index == 0 && matches!(character, '#' | '!'))
+        {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    pattern
+}
+
 fn add_to_ignore(repo_path: &Path, file_path: &str) -> Result<AddToIgnoreResult, Thrown> {
     let relative_path = normalize_repo_relative_path(file_path)?;
     assert_path_inside_repository(repo_path, &relative_path)?;
+    let pattern = ignore_pattern(&relative_path);
     let gitignore_path = repo_path.join(".gitignore");
 
     let content = match std::fs::read(&gitignore_path) {
@@ -262,7 +279,7 @@ fn add_to_ignore(repo_path: &Path, file_path: &str) -> Result<AddToIgnoreResult,
     let already_ignored = content
         .split('\n')
         .map(|entry| entry.strip_suffix('\r').unwrap_or(entry))
-        .any(|entry| js_trim(entry) == relative_path);
+        .any(|entry| js_trim(entry) == pattern);
     if already_ignored {
         return Ok(AddToIgnoreResult {
             success: true,
@@ -283,7 +300,7 @@ fn add_to_ignore(repo_path: &Path, file_path: &str) -> Result<AddToIgnoreResult,
         .append(true)
         .create(true)
         .open(&gitignore_path)
-        .and_then(|mut file| file.write_all(format!("{prefix}{relative_path}\n").as_bytes()))
+        .and_then(|mut file| file.write_all(format!("{prefix}{pattern}\n").as_bytes()))
         .map_err(|error| node_fs_error(&error, "open", &gitignore_path))?;
 
     Ok(AddToIgnoreResult {

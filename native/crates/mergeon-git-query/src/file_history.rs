@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::diff::{DiffOptions, DiffPayload, git_diff_payload};
 use crate::error::{Inner, QueryResult, read};
 use crate::exec;
-use crate::paths::normalize_repository_file_path;
+use crate::paths::{literal_pathspec, normalize_repository_file_path};
 use crate::text::js_trim;
 
 /// Revisiones por página.
@@ -240,7 +240,7 @@ fn file_history(
         args.push(revision.to_string());
     }
     args.push("--".to_string());
-    args.push(normalized_path.clone());
+    args.push(literal_pathspec(&normalized_path));
 
     let output = match exec::raw(&git, &args) {
         Ok(output) => output,
@@ -311,9 +311,9 @@ pub fn get_file_revision_diff(
         args.push(commit_hash.to_string());
         args.push("--".to_string());
         if let Some(previous) = previous {
-            args.push(previous);
+            args.push(literal_pathspec(&previous));
         }
-        args.push(normalized_path);
+        args.push(literal_pathspec(&normalized_path));
 
         git_diff_payload(&git, &args)
     })

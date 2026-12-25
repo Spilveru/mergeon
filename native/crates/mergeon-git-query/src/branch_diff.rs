@@ -19,7 +19,7 @@ use crate::diff::{
 };
 use crate::error::{Inner, QueryResult, read};
 use crate::exec;
-use crate::paths::normalize_repository_file_path;
+use crate::paths::{literal_pathspec, normalize_repository_file_path};
 use crate::status::get_status;
 use crate::text::{js_trim, parse_count};
 use crate::worktree_stats::{LineStats, get_working_tree_stats};
@@ -317,7 +317,7 @@ enum BaseBlobRead {
 }
 
 fn read_base_blob_mode(git: &Git, merge_base: &str, path: &str) -> Option<String> {
-    let literal_spec = format!(":(literal){path}");
+    let literal_spec = literal_pathspec(path);
     let out = exec::exec(git, &["ls-tree", "-z", merge_base, "--", &literal_spec]).ok()?;
     if out.exit_code != Some(0) {
         return None;
@@ -815,14 +815,10 @@ pub fn get_net_branch_file_diff(
             MergeBaseResolution::CommonAncestor(sha) => sha,
             MergeBaseResolution::UnbornHead => empty_tree_hash(&git).to_string(),
         };
+        let pathspec = literal_pathspec(&normalized_path);
         let mut args = vec!["diff", "-M"];
         options.push_args(&mut args);
-        args.extend([
-            "--end-of-options",
-            target_base.as_str(),
-            "--",
-            &normalized_path,
-        ]);
+        args.extend(["--end-of-options", target_base.as_str(), "--", &pathspec]);
         let payload = git_diff_payload(&git, &args)?;
 
         if !payload.diff.contains("\nnew file mode ") {
@@ -834,6 +830,7 @@ pub fn get_net_branch_file_diff(
         if is_git_untracked_file(&git, &source)? {
             return Ok(payload);
         }
+        let source = literal_pathspec(&source);
         args.push(&source);
         git_diff_payload(&git, &args)
     })

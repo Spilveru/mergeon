@@ -665,3 +665,94 @@ fn stages_files_whose_names_start_with_a_dash() {
     assert!(all.success, "{}", all.message);
     assert_eq!(index_of(&all, "-evil").as_deref(), Some("A"));
 }
+
+/// `[id].tsx` leído como patrón es también `i.tsx`: cada operación sobre uno no
+/// puede tocar el otro.
+#[test]
+fn a_name_that_looks_like_a_pattern_only_touches_its_file() {
+    let (_root, repo_path) = create_repository();
+    commit_file_at(&repo_path, "base\n", "route", "[id].tsx");
+    commit_file_at(&repo_path, "base\n", "neighbour", "i.tsx");
+    std::fs::write(repo_path.join("[id].tsx"), "route\n").unwrap();
+    std::fs::write(repo_path.join("i.tsx"), "mine\n").unwrap();
+
+    let staged = stage_operation(&repo_path, "[id].tsx");
+    assert!(staged.success, "{}", staged.message);
+    assert_eq!(index_of(&staged, "[id].tsx").as_deref(), Some("M"));
+    assert_ne!(index_of(&staged, "i.tsx").as_deref(), Some("M"));
+
+    run_git(&repo_path, &["add", "--all"]);
+    let unstaged = unstage_operation(&repo_path, "[id].tsx");
+    assert!(unstaged.success, "{}", unstaged.message);
+    assert_ne!(index_of(&unstaged, "[id].tsx").as_deref(), Some("M"));
+    assert_eq!(index_of(&unstaged, "i.tsx").as_deref(), Some("M"));
+    run_git(&repo_path, &["reset", "-q"]);
+
+    let discarded = discard_changes_operation(&repo_path, "[id].tsx");
+    assert!(discarded.success, "{}", discarded.message);
+    assert_eq!(read_file(&repo_path.join("[id].tsx")), "base\n");
+    assert_eq!(read_file(&repo_path.join("i.tsx")), "mine\n");
+}
+
+#[test]
+fn discarding_an_untracked_name_that_looks_like_a_pattern_removes_it() {
+    let (_root, repo_path) = create_repository();
+    commit_file_at(&repo_path, "base\n", "neighbour", "i.tsx");
+    std::fs::write(repo_path.join("i.tsx"), "mine\n").unwrap();
+    std::fs::write(repo_path.join("[id].tsx"), "new\n").unwrap();
+
+    let requested = vec!["[id].tsx".to_string()];
+    let result = discard_all_operation(&repo_path, Some(&requested));
+
+    assert!(result.success, "{}", result.message);
+    assert!(!repo_path.join("[id].tsx").exists());
+    assert_eq!(read_file(&repo_path.join("i.tsx")), "mine\n");
+}
+
+// Windows no admite `*` en un nombre de archivo.
+#[cfg(unix)]
+#[test]
+fn a_file_called_star_is_not_every_file() {
+    let (_root, repo_path) = create_repository();
+    commit_file_at(&repo_path, "base\n", "star", "*");
+    std::fs::write(repo_path.join("*"), "star\n").unwrap();
+    std::fs::write(repo_path.join("file.txt"), "mine\n").unwrap();
+
+    let result = discard_changes_operation(&repo_path, "*");
+
+    assert!(result.success, "{}", result.message);
+    assert_eq!(read_file(&repo_path.join("*")), "base\n");
+    assert_eq!(read_file(&repo_path.join("file.txt")), "mine\n");
+}
+
+/// Una ruta que no nombra nada dentro del repositorio lo borraría entero.
+#[test]
+fn discarding_the_repository_itself_is_rejected() {
+    let (root, repo_path) = create_repository();
+    std::fs::write(repo_path.join("file.txt"), "mine\n").unwrap();
+    let outside = root.path().join("outside.txt");
+    std::fs::write(&outside, "keep\n").unwrap();
+
+    for path in [
+        ".",
+        "./",
+        "",
+        "..",
+        "../outside.txt",
+        outside.to_str().unwrap(),
+    ] {
+        let requested = vec![path.to_string()];
+        assert!(
+            !discard_all_operation(&repo_path, Some(&requested)).success,
+            "{path:?}"
+        );
+        assert!(
+            !discard_changes_operation(&repo_path, path).success,
+            "{path:?}"
+        );
+    }
+
+    assert!(repo_path.join(".git").exists());
+    assert_eq!(read_file(&repo_path.join("file.txt")), "mine\n");
+    assert_eq!(read_file(&outside), "keep\n");
+}

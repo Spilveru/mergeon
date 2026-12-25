@@ -771,3 +771,36 @@ async fn large_conflict_timings(cx: &mut TestAppContext) {
     eprintln!("save: {:?}", started.elapsed());
     assert!(warning.is_some());
 }
+
+/// Lo decidido vale para el conflicto en que se decidió: el mismo archivo en
+/// otro conflicto (el paso siguiente de un rebase) empieza de cero.
+#[gpui_kit::test]
+async fn a_decision_is_not_restored_in_another_conflict_of_the_same_file(cx: &mut TestAppContext) {
+    let repo = TestRepo::empty();
+    repo.commit_file("a.txt", "base\n", "base");
+    for branch in ["first", "second"] {
+        repo.git(&["checkout", "-q", "-b", branch, "main"]);
+        repo.commit_file("a.txt", &format!("{branch}\n"), branch);
+    }
+    repo.git(&["checkout", "-q", "main"]);
+    repo.commit_file("a.txt", "main\n", "main");
+    assert!(repo.try_git(&["merge", "first"]).is_err());
+    let first = versions_of(&repo, "a.txt");
+    repo.git(&["merge", "--abort"]);
+    assert!(repo.try_git(&["merge", "second"]).is_err());
+    let second = versions_of(&repo, "a.txt");
+
+    let resolver = Resolver::mount(cx, &["a.txt", "b.txt"]);
+    resolver.load(cx, "a.txt", first);
+    resolver.app.click(cx, "take-incoming");
+    assert_eq!(resolver.result(cx), "first\n");
+
+    resolver
+        .resolver
+        .update(cx, |resolver, cx| resolver.set_aside(cx));
+    resolver.load(cx, "a.txt", second);
+    assert_eq!(resolver.status(cx).as_deref(), Some("0 of 1 resolved"));
+    let result = resolver.result(cx);
+    assert!(result.contains("second"), "{result}");
+    assert!(!result.contains("first"), "{result}");
+}

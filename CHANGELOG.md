@@ -5,6 +5,13 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+### Corregido
+
+- **Descartar, preparar o resolver un archivo como `[id].tsx` ya no toca otros:** git leía el nombre como un patrón, así que descartar `[id].tsx` descartaba también los cambios de `i.tsx`, y uno llamado `*`, los de todo el repositorio. Ahora cada operación de *Local Changes*, de los conflictos, del stash y de deshacer actúa solo sobre el archivo elegido, su diff y su historial muestran solo ese archivo, e *Ignore* lo escribe en `.gitignore` de forma que no ignore a otros.
+- **Un commit con caracteres de control en el mensaje ya no impide ver el historial:** bastaba uno para que no cargara ninguno. El reflog y los tags anotados tampoco se cortan.
+- **El historial ya no se queda pidiendo la misma página** cuando llegan muchos commits nuevos mientras se recorre: sigue con los más antiguos.
+- **Resolver un conflicto ya no borra lo decidido en los demás archivos:** al marcar uno como resuelto, o al mirar un archivo sin conflicto, lo que llevabas a medias en los otros se conserva hasta que vuelvas. Si el archivo entra en un conflicto distinto (el paso siguiente de un rebase), empieza de cero.
+
 ## [0.22.0] — 2026-12-25
 
 ### Añadido

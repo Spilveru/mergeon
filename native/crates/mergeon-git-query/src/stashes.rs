@@ -9,7 +9,7 @@ use mergeon_gitcmd::Git;
 
 use crate::error::{Inner, QueryResult, read};
 use crate::exec;
-use crate::paths::normalize_repository_file_path;
+use crate::paths::{literal_pathspec, normalize_repository_file_path};
 use crate::simple_log::{LogEntry, parse_log_entries, pretty_argument};
 
 /// Una entrada de `git stash list`, con la forma de `git.stashList().all`.
@@ -90,10 +90,11 @@ pub fn get_stash_diff(
     read("Failed to read the stash diff", || {
         let git = exec::open(repo_path)?;
         let normalized_path = normalize_repository_file_path(repo_path, file_path)?;
+        let pathspec = literal_pathspec(&normalized_path);
         let base = format!("{stash_ref}^1");
         let mut args = vec!["diff"];
         options.push_args(&mut args);
-        args.extend([base.as_str(), stash_ref, "--", &normalized_path]);
+        args.extend([base.as_str(), stash_ref, "--", pathspec.as_str()]);
 
         let payload = git_diff_payload(&git, &args)?;
         if !payload.diff.is_empty() || payload.too_large {
@@ -102,7 +103,6 @@ pub fn get_stash_diff(
         let Some(untracked) = untracked_commit(&git, stash_ref)? else {
             return Ok(payload);
         };
-        let pathspec = format!(":(literal){normalized_path}");
         let mut args = vec!["diff-tree", "-p", "-r", "--root", "--no-commit-id"];
         if options.ignore_whitespace {
             args.push("-w");
