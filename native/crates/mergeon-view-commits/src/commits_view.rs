@@ -32,7 +32,7 @@ use mergeon_ui::menu::MenuItem;
 
 pub use actions::{
     BatchCommand, BatchMenuEntry, CommitCommand, CommitCreated, CommitMenuEntry, batch_menu,
-    commit_menu, is_checkout_disabled,
+    commit_menu, full_message, is_checkout_disabled,
 };
 pub use multi::{MULTI_ROW_HEIGHT, MultiStats};
 

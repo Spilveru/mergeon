@@ -5,6 +5,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+### Añadido
+
+- **Copiar el mensaje de un commit:** el menú del commit tiene *Copy commit message*, que copia el mensaje entero (asunto y cuerpo), y el inspector un botón junto al título. Además, el título y el cuerpo del inspector ahora se pueden seleccionar con el ratón y copiar con `Ctrl+C` (`⌘C`). (#40)
+
 ### Corregido
 
 - **«Set Upstream» funciona aunque el remoto no se llame `origin`:** el menú de una rama sin upstream propone el remoto que de verdad tiene una rama con su nombre, y usa ese mismo para traer, subir, avanzar y borrar también la copia remota. Antes daba por hecho que era `origin`. Si la rama está en varios remotos, se prefiere `origin`.

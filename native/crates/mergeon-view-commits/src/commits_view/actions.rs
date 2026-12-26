@@ -66,6 +66,8 @@ pub enum CommitCommand {
     ResetMixed,
     ResetHard,
     CopySha,
+    /// "Copy commit message": el mensaje entero ([`full_message`]).
+    CopyMessage,
     /// "Copy GitHub link": `https://github.com/<owner>/<repo>/commit/<sha>`.
     /// Solo está en el menú si el repositorio tiene un remoto de GitHub.
     CopyGitHubLink,
@@ -179,16 +181,35 @@ pub fn commit_menu(
                 )
             },
         ],
-        std::iter::once(entry(CommitCommand::CopySha, "Copy SHA", Lucide::Copy))
-            .chain(on_github.then(|| {
-                entry(
-                    CommitCommand::CopyGitHubLink,
-                    "Copy GitHub link",
-                    Lucide::Link2,
-                )
-            }))
-            .collect(),
+        [
+            entry(CommitCommand::CopySha, "Copy SHA", Lucide::Copy),
+            entry(
+                CommitCommand::CopyMessage,
+                "Copy commit message",
+                Lucide::Copy,
+            ),
+        ]
+        .into_iter()
+        .chain(on_github.then(|| {
+            entry(
+                CommitCommand::CopyGitHubLink,
+                "Copy GitHub link",
+                Lucide::Link2,
+            )
+        }))
+        .collect(),
     ]
+}
+
+/// El mensaje entero de un commit, listo para usarlo en otro: el asunto y, si
+/// hay cuerpo, una línea en blanco y el cuerpo con sus trailers.
+pub fn full_message(commit: &CommitRow) -> String {
+    let body = commit.message_body.trim_end();
+    if body.is_empty() {
+        commit.message.clone()
+    } else {
+        format!("{}\n\n{body}", commit.message)
+    }
 }
 
 /// "Checkout" desactivado: la rama en la que está el repositorio ya apunta a
@@ -539,6 +560,7 @@ impl CommitsView {
             CommitCommand::ResetMixed => self.handle_reset(commit.clone(), "mixed", cx),
             CommitCommand::ResetHard => self.handle_reset(commit.clone(), "hard", cx),
             CommitCommand::CopySha => self.copy_to_clipboard(&commit.full_hash, cx),
+            CommitCommand::CopyMessage => self.copy_to_clipboard(&full_message(commit), cx),
             CommitCommand::CopyGitHubLink => self.copy_github_commit_link(commit, cx),
         }
     }
@@ -1981,7 +2003,7 @@ mod tests {
                 vec!["Create fixup for this commit", "Autosquash fixups"],
                 vec!["Cherry-pick", "Revert"],
                 vec!["Reset (Soft)", "Reset (Mixed)", "Reset (Hard)"],
-                vec!["Copy SHA"],
+                vec!["Copy SHA", "Copy commit message"],
             ]
         );
         let dangerous: Vec<&str> = menu
@@ -1995,11 +2017,25 @@ mod tests {
     }
 
     #[test]
+    fn the_full_message_is_the_subject_a_blank_line_and_the_body() {
+        let mut row = commit("", "1111111111111111");
+        row.message = "fix: round totals".to_string();
+        row.message_body = String::new();
+        assert_eq!(full_message(&row), "fix: round totals");
+
+        row.message_body = "First line.\n\nCo-Authored-By: Ana <a@x.cl>\n".to_string();
+        assert_eq!(
+            full_message(&row),
+            "fix: round totals\n\nFirst line.\n\nCo-Authored-By: Ana <a@x.cl>"
+        );
+    }
+
+    #[test]
     fn offers_the_github_link_next_to_the_sha_only_on_github() {
         let menu = commit_menu(&commit("", "1111111111111111"), "main", true);
         assert_eq!(
             labels(&menu).last().map(Vec::as_slice),
-            Some(["Copy SHA", "Copy GitHub link"].as_slice())
+            Some(["Copy SHA", "Copy commit message", "Copy GitHub link"].as_slice())
         );
         let menu = commit_menu(&commit("", "1111111111111111"), "main", false);
         assert!(
