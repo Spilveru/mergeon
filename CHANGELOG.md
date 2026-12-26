@@ -5,6 +5,8 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+## [0.22.2] — 2026-12-26
+
 ### Añadido
 
 - **Copiar el mensaje de un commit:** el menú del commit tiene *Copy commit message*, que copia el mensaje entero (asunto y cuerpo), y el inspector un botón junto al título. Además, el título y el cuerpo del inspector ahora se pueden seleccionar con el ratón y copiar con `Ctrl+C` (`⌘C`). (#40)
