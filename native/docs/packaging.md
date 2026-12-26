@@ -148,7 +148,9 @@ release lo corre antes de subir nada.
 
 ## CI
 
-`ci.yml` ("Quality"), en cada push y PR (salvo cambios solo en `.md`):
+`ci.yml` ("Quality"), en cada push y PR. Si solo cambian archivos `.md`, un push
+no lo lanza y un PR se salta todos los jobs salvo el que lo comprueba
+(`changes`), que basta para el control obligatorio:
 
 - `linux`: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
   --locked -- -D warnings` y `tools/in-x.sh cargo test --workspace --locked`
