@@ -15,6 +15,9 @@ name: Quality
 #   requests y a mano (workflow_dispatch); con CI_CROSS=always corre también en
 #   cada push. El release vuelve a compilar ambas plataformas.
 #
+# Un PR que solo toca `.md` se salta los demás jobs: `changes` lo detecta y
+# GitHub da por bueno un control obligatorio que se omite por su `if`.
+#
 # A mano (workflow_dispatch) se puede acotar para iterar sobre Windows sin
 # pagar el resto: windows_only salta Linux y macOS, y test_args sustituye a
 # --workspace en los tests de Windows (p. ej. "-p mergeon-app" o
@@ -25,9 +28,9 @@ on:
       - main
     paths-ignore:
       - '**.md'
+  # Sin paths-ignore: un PR de solo documentación se quedaría esperando para
+  # siempre el control obligatorio de Linux. Lo resuelve el job `changes`.
   pull_request:
-    paths-ignore:
-      - '**.md'
   workflow_dispatch:
     inputs:
       windows_only:
@@ -53,9 +56,33 @@ env:
   EPHEMERAL_RUNNER: ${{ vars.CI_RUNNER != 'self-hosted' }}
 
 jobs:
+  changes:
+    name: Changed files
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.diff.outputs.docs_only }}
+    steps:
+      # El commit de mezcla del PR y sus padres: el primero es la rama destino.
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+
+      - name: Check whether only documentation changed
+        id: diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          docs_only="$(native/tools/docs-only.sh HEAD^1 HEAD)"
+          echo "docs_only=$docs_only" | tee -a "$GITHUB_OUTPUT"
+
+  # `!cancelled()` y no el `if` por defecto: si `changes` falla (o no corre,
+  # como en un push), las pruebas corren igual en vez de darse por buenas.
   linux:
     name: Linux (fmt, clippy, tests)
-    if: ${{ !inputs.windows_only }}
+    needs: changes
+    if: ${{ !cancelled() && !inputs.windows_only && needs.changes.outputs.docs_only != 'true' }}
     # External fork PRs always run on `ubuntu-latest` instead of custom runners.
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || (vars.CI_RUNNER == 'github' && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest') }}
     defaults:
@@ -151,7 +178,8 @@ jobs:
 
   dependencies:
     name: Dependencies (cargo-deny)
-    if: ${{ !inputs.windows_only }}
+    needs: changes
+    if: ${{ !cancelled() && !inputs.windows_only && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -179,7 +207,10 @@ jobs:
 
   cross:
     name: Build check (${{ matrix.name }})
-    if: github.event_name != 'push' || vars.CI_CROSS == 'always'
+    needs: changes
+    if: >-
+      ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' &&
+      (github.event_name != 'push' || vars.CI_CROSS == 'always') }}
     strategy:
       fail-fast: false
       matrix:
