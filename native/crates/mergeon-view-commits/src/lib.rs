@@ -40,7 +40,7 @@ pub use checkout::{
 pub use commits_view::{
     BatchCommand, BatchMenuEntry, CommitCommand, CommitCreated, CommitLoadOptions, CommitMenuEntry,
     CommitsView, CommitsViewEvent, DEFAULT_HISTORY_WIDTH, MULTI_ROW_HEIGHT, MultiStats, batch_menu,
-    clamp_history_width, commit_menu, is_checkout_disabled,
+    clamp_history_width, commit_menu, full_message, is_checkout_disabled,
 };
 pub use compare_view::{
     CompareCommitRow, CompareView, CompareViewEvent, compare_commit_rows, compare_mode_description,

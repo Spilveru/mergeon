@@ -1255,6 +1255,51 @@ async fn offers_soft_mixed_and_hard_reset_in_that_order(cx: &mut TestAppContext)
     assert_eq!(app.host.confirms().len(), 1);
 }
 
+// Para reusar el mensaje en otra rama (#40): desde el menú de la fila y desde el
+// botón junto al título del inspector.
+#[gpui_kit::test]
+async fn copies_the_whole_message_of_a_commit(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let repo = TestRepo::empty();
+    let message = "older commit\n\nWhy it was needed.\n\nSigned-off-by: Ana <a@x.cl>";
+    repo.commit_file("older.txt", "old\n", message);
+    repo.commit_file("current.txt", "current\n", "current branch commit");
+    let (_, view) = open_view(&app, &repo, true, cx).await;
+
+    open_row_menu(&app, &view, "older commit", cx);
+    app.click_menu_item(cx, commit_menu_index("Copy commit message"));
+    assert_eq!(app.clipboard(cx).as_deref(), Some(message));
+    assert!(
+        app.host
+            .has_message(NotifyType::Success, "Copied to clipboard")
+    );
+
+    app.click(cx, "summary-copy-message");
+    let selected = view.read_with(cx, |view, _| {
+        view.selected_commit()
+            .map(mergeon_view_commits::full_message)
+    });
+    assert!(selected.is_some());
+    assert_eq!(app.clipboard(cx), selected);
+}
+
+// Con el ratón y la tecla de copiar: el clic deja el foco en la vista, que es
+// por donde llega la tecla.
+#[gpui_kit::test]
+async fn copies_the_selected_part_of_the_message_with_the_keyboard(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let (_, _view) = open_view(&app, &two_commit_repo(), true, cx).await;
+    let title = app.bounds(cx, "summary-title");
+    let inset = gpui_kit::point(gpui_kit::px(1.), gpui_kit::px(4.));
+    let selected =
+        crate::inspector::drag_select(&app, title.origin + inset, title.bottom_right() - inset, cx);
+    assert_eq!(selected, "current branch commit");
+
+    app.in_window(cx, |window, cx| window.press("secondary-c", cx));
+
+    assert_eq!(app.clipboard(cx).as_deref(), Some("current branch commit"));
+}
+
 #[gpui_kit::test]
 async fn copies_the_github_link_of_a_commit(cx: &mut TestAppContext) {
     let app = TestApp::new(cx);
@@ -1276,7 +1321,7 @@ async fn copies_the_github_link_of_a_commit(cx: &mut TestAppContext) {
     );
 }
 
-/// Sin remoto de GitHub el menú acaba en "Copy SHA".
+/// Sin remoto de GitHub el menú acaba en "Copy commit message".
 #[gpui_kit::test]
 async fn a_repository_off_github_has_no_github_link(cx: &mut TestAppContext) {
     let app = TestApp::new(cx);
@@ -1290,7 +1335,10 @@ async fn a_repository_off_github_has_no_github_link(cx: &mut TestAppContext) {
     let (_, view) = open_view(&app, &repo, true, cx).await;
 
     open_row_menu(&app, &view, "older commit", cx);
-    assert_eq!(app.menu_len(cx), commit_menu_index("Copy SHA") + 1);
+    assert_eq!(
+        app.menu_len(cx),
+        commit_menu_index("Copy commit message") + 1
+    );
 }
 
 /// "Changed Files": abrir en el editor, copiar la ruta y, en GitHub, el enlace

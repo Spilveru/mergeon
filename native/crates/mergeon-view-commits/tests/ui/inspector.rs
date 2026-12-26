@@ -101,6 +101,125 @@ async fn shows_a_short_body_whole_under_the_title(cx: &mut TestAppContext) {
     assert!(!app.exists(cx, "summary-toggle"));
 }
 
+/// Arrastra el ratón de un punto a otro; devuelve el texto que queda
+/// seleccionado.
+pub(crate) fn drag_select(
+    app: &TestApp,
+    from: gpui_kit::Point<gpui_kit::Pixels>,
+    to: gpui_kit::Point<gpui_kit::Pixels>,
+    cx: &mut TestAppContext,
+) -> String {
+    use gpui_kit::{InputEvent as _, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+    let modifiers = gpui_kit::Modifiers::default();
+    app.in_window(cx, |window, cx| {
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position: from,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    });
+    app.in_window(cx, |window, cx| {
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: to,
+                pressed_button: Some(MouseButton::Left),
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    });
+    app.in_window(cx, |window, cx| {
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position: to,
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    });
+    app.in_window(cx, |window, cx| {
+        gpui_kit::base::TextSelection::selected_text(window, cx)
+    })
+}
+
+// #40: el mensaje de un commit ya hecho solo se podía leer.
+#[gpui_kit::test]
+async fn the_title_and_the_body_can_be_selected(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let commit = summary_commit();
+    mount_header(&app, commit.clone(), false, cx);
+    let inset = gpui_kit::point(gpui_kit::px(1.), gpui_kit::px(4.));
+
+    let title = app.bounds(cx, "summary-title");
+    assert_eq!(
+        drag_select(&app, title.origin + inset, title.bottom_right() - inset, cx),
+        commit.message
+    );
+
+    let body = app.bounds(cx, "summary-body");
+    assert_eq!(
+        drag_select(&app, body.origin + inset, body.bottom_right() - inset, cx),
+        commit.message_body
+    );
+}
+
+// Plegado solo se copia lo que se ve, aunque el ratón siga hacia abajo.
+#[gpui_kit::test]
+async fn selecting_a_clamped_body_copies_only_what_is_shown(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let commit = CommitRow {
+        message_body: "uno\ndos\ntres\ncuatro\ncinco".to_string(),
+        ..summary_commit()
+    };
+    mount_header(&app, commit, false, cx);
+    let inset = gpui_kit::point(gpui_kit::px(1.), gpui_kit::px(4.));
+    let body = app.bounds(cx, "summary-body");
+    assert_eq!(
+        drag_select(&app, body.origin + inset, body.bottom_right() - inset, cx),
+        "uno\ndos\ntres"
+    );
+    let below = body.bottom_right() + gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(60.));
+    assert!(!drag_select(&app, body.origin + inset, below, cx).contains("cuatro"));
+
+    app.click(cx, "summary-toggle");
+    let body = app.bounds(cx, "summary-body");
+    assert_eq!(
+        drag_select(&app, body.origin + inset, body.bottom_right() - inset, cx),
+        "uno\ndos\ntres\ncuatro\ncinco"
+    );
+}
+
+// Un párrafo sin saltos se corta donde acaba su tercera línea en pantalla.
+#[gpui_kit::test]
+async fn a_clamped_paragraph_is_selected_up_to_its_third_visual_line(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let paragraph = "áéí palabra ".repeat(60).trim_end().to_string();
+    let commit = CommitRow {
+        message_body: paragraph.clone(),
+        ..summary_commit()
+    };
+    mount_header(&app, commit, false, cx);
+    let inset = gpui_kit::point(gpui_kit::px(1.), gpui_kit::px(4.));
+    let body = app.bounds(cx, "summary-body");
+    assert_eq!(
+        body.size.height,
+        gpui_kit::px(mergeon_view_commits::BODY_LINE_HEIGHT * 3.)
+    );
+    let selected = drag_select(&app, body.origin + inset, body.bottom_right() - inset, cx);
+    assert!(paragraph.starts_with(&selected));
+    assert!(selected.len() > 60 && selected.len() < paragraph.len());
+}
+
 #[gpui_kit::test]
 async fn clamps_a_long_body_and_opens_it_on_demand(cx: &mut TestAppContext) {
     let app = TestApp::new(cx);

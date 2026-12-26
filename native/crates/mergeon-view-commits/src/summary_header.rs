@@ -1,11 +1,12 @@
 //! Cabecera del commit seleccionado
 //! (`src/components/repository/CommitSummaryHeader.vue`, rehecha con el `.dh`
-//! de Señal): hash copiable y acciones, título, cuerpo del mensaje y la línea
-//! de autor, correo, fecha y padres.
+//! de Señal): hash copiable y acciones, título y cuerpo del mensaje (los dos se
+//! pueden seleccionar y copiar) y la línea de autor, correo, fecha y padres.
 
 use std::rc::Rc;
 
-use gpui_kit::base::{Button as BaseButton, TestSupportExt as _};
+use gpui_kit::base::{Button as BaseButton, SelectableText, TestSupportExt as _};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
@@ -130,34 +131,57 @@ pub fn split_trailers(body: &str) -> MessageBody<'_> {
 /// Líneas que ocupa `text` pintado con la tipografía del cuerpo en `width`:
 /// cada línea del texto más las veces que se parte por no caber.
 pub fn visual_line_count(text: &str, width: Pixels, window: &Window) -> usize {
+    measure_body(text, width, window).0
+}
+
+/// Las líneas visuales de `text` ([`visual_line_count`]) y dónde acaba, en
+/// bytes, la última que se ve con el cuerpo plegado.
+fn measure_body(text: &str, width: Pixels, window: &Window) -> (usize, usize) {
     if text.is_empty() {
-        return 0;
+        return (0, 0);
     }
     let run = window.text_style().to_run(text.len());
-    window
-        .text_system()
-        .shape_text(
-            SharedString::from(text.to_string()),
-            px(BODY_FONT_SIZE),
-            &[run],
-            Some(width),
-            None,
-        )
-        .map(|lines| {
-            lines
-                .iter()
-                .map(|line| line.wrap_boundaries.len() + 1)
-                .sum()
-        })
-        .unwrap_or_else(|_| text.lines().count())
+    let shaped = window.text_system().shape_text(
+        SharedString::from(text.to_string()),
+        px(BODY_FONT_SIZE),
+        &[run],
+        Some(width),
+        None,
+    );
+    // Dónde acaba cada línea visual.
+    let mut ends = Vec::new();
+    match shaped {
+        Ok(lines) => {
+            let mut start = 0;
+            for line in &lines {
+                ends.extend(line.wrap_boundaries.iter().map(|boundary| {
+                    start
+                        + line.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
+                            .index
+                }));
+                ends.push(start + line.len());
+                start += line.len() + 1;
+            }
+        }
+        Err(_) => ends.extend(
+            text.match_indices('\n')
+                .map(|(index, _)| index)
+                .chain([text.len()]),
+        ),
+    }
+    let clamped = ends
+        .get(BODY_CLAMP_LINES - 1)
+        .copied()
+        .unwrap_or(text.len());
+    (ends.len(), clamped)
 }
 
 /// Lo que la cabecera recuerda entre frames: el ancho real del cuerpo (para
-/// contar sus líneas visuales), el recuento hecho con él y el scroll del
+/// contar sus líneas visuales), la medida hecha con él y el scroll del
 /// cuerpo desplegado, que vuelve arriba al cambiar de commit.
 struct BodyState {
     width: Option<Pixels>,
-    count: Option<(SharedString, Pixels, usize)>,
+    count: Option<(SharedString, Pixels, (usize, usize))>,
     scroll: ScrollHandle,
     commit: String,
 }
@@ -449,16 +473,43 @@ impl RenderOnce for CommitSummaryHeader {
             );
 
         // --- título y cuerpo -----------------------------------------------------
+        // El id de cada texto lleva el hash: al cambiar de commit no queda
+        // seleccionado el mismo tramo del mensaje siguiente.
+        let selection_color = cx.theme().selection;
+        let selectable = |part: &'static str, text: String| {
+            SelectableText::new(
+                SharedString::from(format!("{part}:{}", commit.full_hash)),
+                text,
+            )
+            .selection_color(selection_color)
+        };
         let title = div()
             .id("summary-title")
             .test_support()
             .aria_label(SharedString::from(commit.message.clone()))
-            .flex_shrink_0()
+            .flex_1()
+            .min_w_0()
+            .cursor_text()
             .text_size(px(16.))
             .font_weight(FontWeight::SEMIBOLD)
             .line_height(px(22.))
             .text_color(palette.text_1)
-            .child(commit.message.clone());
+            .child(selectable("summary-title-text", commit.message.clone()));
+        let copy_message = self.on_command.clone().map(|on_command| {
+            mergeon_ui::button("summary-copy-message")
+                .ghost()
+                .xs()
+                .icon(Lucide::Copy)
+                .tooltip("Copy commit message")
+                .on_click(move |_, window, cx| on_command(CommitCommand::CopyMessage, window, cx))
+        });
+        let title = div()
+            .flex()
+            .flex_shrink_0()
+            .items_start()
+            .gap(px(8.))
+            .child(title)
+            .children(copy_message);
 
         // El texto cuenta para el recorte; los trailers van aparte y solo se
         // ven desplegado (o si el texto ya cabe entero y no hay botón).
@@ -482,12 +533,12 @@ impl RenderOnce for CommitSummaryHeader {
             .width
             .unwrap_or(px(BODY_MAX_WIDTH))
             .min(px(BODY_MAX_WIDTH));
-        let lines = match &state.read(cx).count {
+        let (lines, clamped_end) = match &state.read(cx).count {
             Some((text, counted_width, lines)) if *text == body_text && *counted_width == width => {
                 *lines
             }
             _ => {
-                let lines = visual_line_count(&body_text, width, window);
+                let lines = measure_body(&body_text, width, window);
                 state.update(cx, |state, _| {
                     state.count = Some((body_text.clone(), width, lines));
                 });
@@ -507,23 +558,34 @@ impl RenderOnce for CommitSummaryHeader {
                 .text_size(px(11.))
                 .line_height(px(16.))
                 .text_color(palette.text_3)
-                .child(message.trailers.to_string())
+                .cursor_text()
+                .child(selectable(
+                    "summary-trailers-text",
+                    message.trailers.to_string(),
+                ))
         });
+        // El recorte va en el texto y no en `line_clamp`: un texto que gpui
+        // acorta por su cuenta no se puede seleccionar, y así la selección
+        // tampoco alcanza lo que no se ve.
+        let clamped = long_body && !expanded;
+        let shown_text = if clamped {
+            body_text[..clamped_end].trim_end().to_string()
+        } else {
+            body_text.to_string()
+        };
         let text = (!body_text.is_empty()).then(|| {
             div()
                 .flex_shrink_0()
                 .text_size(px(BODY_FONT_SIZE))
                 .line_height(px(BODY_LINE_HEIGHT))
                 .text_color(palette.text_2)
-                .when(long_body && !expanded, |text| {
-                    // `line_clamp` solo cuenta las líneas partidas por ancho
-                    // si hay con qué truncar; el alto máximo asegura las tres.
-                    text.max_h(px(BODY_LINE_HEIGHT * BODY_CLAMP_LINES as f32))
+                .cursor_text()
+                .when(clamped, |text| {
+                    // Plegado son siempre esas líneas justas.
+                    text.h(px(BODY_LINE_HEIGHT * BODY_CLAMP_LINES as f32))
                         .overflow_hidden()
-                        .text_ellipsis()
-                        .line_clamp(BODY_CLAMP_LINES)
                 })
-                .child(body_text.clone())
+                .child(selectable("summary-body-text", shown_text))
         });
         let measure = {
             let state = state.clone();
