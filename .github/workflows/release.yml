@@ -5,16 +5,18 @@ name: Release
 #
 # UN job (prepare) crea el release como borrador, cada job de build sube sus
 # artefactos y su manifiesto de actualizacion (latest*.yml) a ese borrador, y
-# un ultimo job (publish) lo publica cuando todos los builds pedidos
-# terminaron bien y las pruebas de Linux de "Quality" pasaron en ese commit. La app instalada se actualiza desde releases/latest, asi que
-# el release se publica como "latest" salvo RELEASE_PRERELEASE=true.
+# un ultimo job (publish) lo publica cuando Linux y Windows terminaron bien y
+# las pruebas de Linux de "Quality" pasaron en ese commit. macOS es beta: si
+# falla, el release sale sin el y con un aviso. La app instalada se actualiza
+# desde releases/latest, asi que el release se publica como "latest" salvo
+# RELEASE_PRERELEASE=true.
 #
 # Runners y variables de repositorio (Settings > Secrets and variables > Actions):
 #   CI_RUNNER                   runner de prepare, linux y publish. Por defecto
 #                               ubuntu-latest; self-hosted = runner propio (con
 #                               docker) u otra etiqueta personalizada.
 #   RELEASE_WINDOWS=false       no construye Windows.
-#   RELEASE_MAC=true            construye macOS (macos-latest).
+#   RELEASE_MAC=false           no construye macOS (macos-latest).
 #   MAC_ARCH                    arm64 (por defecto), x86_64 o universal.
 #   RELEASE_PRERELEASE=true     publica como prerelease: no toca
 #                               releases/latest, asi que las apps instaladas
@@ -115,9 +117,9 @@ jobs:
             echo "tag=$tag"
             echo "version=$version"
             if [ "${RELEASE_WINDOWS:-}" = "false" ]; then echo "windows=false"; else echo "windows=true"; fi
-            if [ "${RELEASE_MAC:-}" = "true" ]; then echo "mac=true"; else echo "mac=false"; fi
+            if [ "${RELEASE_MAC:-}" = "false" ]; then echo "mac=false"; else echo "mac=true"; fi
           } >> "$GITHUB_OUTPUT"
-          echo "Release objetivo: $tag (Linux; Windows: ${RELEASE_WINDOWS:-true}; macOS: ${RELEASE_MAC:-false})"
+          echo "Release objetivo: $tag (Linux; Windows: ${RELEASE_WINDOWS:-true}; macOS: ${RELEASE_MAC:-true})"
 
       - name: Create draft release
         shell: bash
@@ -356,6 +358,8 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.mac == 'true'
     runs-on: macos-latest
+    # publish espera a este job aunque falle: atascado retendria el release.
+    timeout-minutes: 60
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -396,6 +400,10 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: native/packaging/macos/build-macos.sh --arch "$MAC_ARCH"
+
+      - name: Check that the app opens
+        shell: bash
+        run: native/packaging/macos/smoke-test.sh native/dist/Mergeon-"$VERSION"-*mac.zip
 
       - name: Generate, sign and verify update manifest
         shell: bash
@@ -447,17 +455,18 @@ jobs:
           gh release upload "$TAG" --clobber "${assets[@]}"
 
   publish:
-    # Solo corre si todos los builds pedidos subieron sus artefactos y las
-    # pruebas pasaron en este commit. Si algo falla, el release se queda en
-    # borrador y no llega a los usuarios.
+    # Solo corre si Linux y Windows subieron sus artefactos y las pruebas
+    # pasaron en este commit. Si algo de eso falla, el release se queda en
+    # borrador y no llega a los usuarios. macOS se espera, pero no lo bloquea:
+    # relanzando su job, el zip se agrega al release ya publicado.
+    # `!cancelled()` y no `always()`: cancelar el workflow no debe publicarlo.
     needs: [prepare, quality, linux, windows, macos]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
       needs.quality.result == 'success' &&
       needs.linux.result == 'success' &&
-      (needs.windows.result == 'success' || needs.windows.result == 'skipped') &&
-      (needs.macos.result == 'success' || needs.macos.result == 'skipped')
+      (needs.windows.result == 'success' || needs.windows.result == 'skipped')
     runs-on: ${{ vars.CI_RUNNER == 'github' && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     # Este job no hace checkout, asi que gh necesita saber el repo explicitamente.
     env:
@@ -469,7 +478,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
           WITH_WINDOWS: ${{ needs.prepare.outputs.windows }}
-          WITH_MAC: ${{ needs.prepare.outputs.mac }}
+          MAC_RESULT: ${{ needs.macos.result }}
           MERGEON_UPDATE_PUBLIC_KEY: ${{ vars.MERGEON_UPDATE_PUBLIC_KEY }}
         run: |
           set -euo pipefail
@@ -487,7 +496,10 @@ jobs:
               patterns+=('latest.yml.sig')
             fi
           fi
-          if [ "$WITH_MAC" = "true" ]; then
+          if [ "$MAC_RESULT" != "success" ] && [ "$MAC_RESULT" != "skipped" ]; then
+            echo "::warning::macOS no se pudo construir ($MAC_RESULT): $TAG sale sin el"
+          fi
+          if [ "$MAC_RESULT" = "success" ]; then
             patterns+=('*-mac.zip' 'latest-mac.yml')
             if [ -n "${MERGEON_UPDATE_PUBLIC_KEY:-}" ]; then
               patterns+=('latest-mac.yml.sig')

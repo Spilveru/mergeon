@@ -263,7 +263,7 @@ jobs:
       # binario principal (`crates/mergeon/src/main.rs`), así que un `build`
       # previo duplicaría compilación y enlace.
       - name: Build (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && !(github.event_name == 'workflow_dispatch' && inputs.test_args == 'package')
         run: cargo build -p mergeon --locked
 
       # Toda la suite también en Windows (rutas con `\`, CRLF, procesos de git,
@@ -306,4 +306,28 @@ jobs:
         with:
           name: mergeon-windows-live-canvas-preview
           path: native/dist/windows-preview/*
+          retention-days: 14
+
+      # Lo mismo en macOS (workflow_dispatch con test_args=package y sin
+      # windows_only): el zip del release, abierto una vez en el runner.
+      - name: Build macOS preview artifact (zip)
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.test_args == 'package'
+        env:
+          CARGO_BUILD_FLAGS: --locked
+        run: |
+          set -euo pipefail
+          packaging/macos/build-macos.sh --arch arm64
+          packaging/macos/smoke-test.sh dist/Mergeon-*-arm64-mac.zip dist/macos-window.png
+          python3 packaging/update-manifest.py --platform mac \
+            --version "$(source packaging/common.sh && mergeon_version)" --dir dist
+
+      - name: Upload macOS preview artifact
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.test_args == 'package'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mergeon-macos-preview
+          path: |
+            native/dist/Mergeon-*-mac.zip
+            native/dist/latest-mac.yml
+            native/dist/macos-window.png
           retention-days: 14

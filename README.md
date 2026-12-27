@@ -71,10 +71,20 @@ Download prebuilt packages from [GitHub Releases](https://github.com/Spilveru/me
 
 - **Linux (x86_64):** `.AppImage` (supports signed auto-updates) and `.deb` (Debian/Ubuntu, glibc ≥ 2.35)
 - **Windows (x86_64) *(Beta)*:** `Mergeon-Setup-<version>.exe` (per-user NSIS installer)
-- **macOS *(Beta)*:** `Mergeon-<version>-arm64-mac.zip` (when built with macOS release enabled)
+- **macOS (Apple Silicon) *(Beta)*:** `Mergeon-<version>-arm64-mac.zip` (from the release after 0.22.2) — see [first launch on macOS](#first-launch-on-macos)
 - **Remote Watch Daemon (Linux x86_64):** `mergeon-watch-<version>-linux-x86_64.tar.gz` — standalone read-only headless daemon for watching repositories on a VPS over Tailscale (glibc ≥ 2.35)
 
 > **Note:** Linux packages are built and verified end-to-end on real targets. Windows and macOS builds are compiled in CI and currently considered **beta** until broader real-hardware testing is complete — bug reports are very welcome!
+
+### First launch on macOS
+
+The app is not notarized by Apple, so macOS blocks it the first time:
+
+1. Unzip the file and move `Mergeon.app` to *Applications*.
+2. Open it and close the warning.
+3. Go to *System Settings → Privacy & Security*, scroll to *Security* and click *Open Anyway*.
+
+macOS builds tell you when there is a new version, but you install it by hand.
 
 ## Live Canvas & Remote Watch
 

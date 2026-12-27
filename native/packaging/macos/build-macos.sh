@@ -16,8 +16,9 @@
 #                  para probar este script fuera de macOS: NO es publicable.
 #
 # Firma (mismas variables que usaba electron-builder):
-#   sin variables                      firma ad-hoc (`codesign --sign -`): la app
-#                                      abre tras "clic derecho > Abrir"
+#   sin variables                      firma ad-hoc (`codesign --sign -`): la
+#                                      primera vez hay que autorizarla en Ajustes
+#                                      > Privacidad y seguridad
 #   CSC_LINK + CSC_KEY_PASSWORD        certificado "Developer ID Application"
 #                                      (.p12 en base64 o ruta a un archivo)
 #   MACOS_SIGN_IDENTITY                identidad ya presente en el llavero
@@ -43,7 +44,7 @@ while [ $# -gt 0 ]; do
     --skip-build) SKIP_BUILD=1 ;;
     --layout-only) LAYOUT_ONLY=1 ;;
     --bin) LAYOUT_BIN="${2:?--bin necesita una ruta}"; shift ;;
-    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     *) die "argumento desconocido: $1" ;;
   esac
   shift
@@ -169,7 +170,7 @@ if [ -n "$IDENTITY" ]; then
     --entitlements "$HERE/entitlements.plist" --sign "$IDENTITY" "$APP"
 else
   # Sin certificado de Apple: firma ad-hoc. Un binario arm64 sin firma no
-  # arranca; con ad-hoc abre tras "clic derecho > Abrir". Sin hardened runtime.
+  # arranca; con ad-hoc abre tras autorizarlo. Sin hardened runtime.
   log "firma ad-hoc (sin certificado Developer ID)"
   codesign --force --sign - "$APP"
 fi
