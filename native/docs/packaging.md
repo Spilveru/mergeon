@@ -129,6 +129,9 @@ zip con `ditto --keepParent`, que deja `Mergeon.app` en la raíz del zip.
   en base64 o ruta) y `CSC_KEY_PASSWORD`, Developer ID con hardened runtime.
   Con `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` y `APPLE_TEAM_ID`, además
   notariza (`notarytool`) y grapa el ticket antes de crear el zip.
+- **Comprobación**: `smoke-test.sh <zip>` lo descomprime, revisa la firma y abre
+  la app unos segundos; sin eso el release no sube el zip. Para armar uno sin
+  publicar: "Quality" a mano con `test_args=package`.
 
 ## Manifiestos de actualización
 
@@ -169,6 +172,10 @@ verifican su manifiesto, suben al borrador) → `publish` (comprueba los
 artefactos y publica como "latest"). El tag tiene que coincidir con la versión
 de `native/Cargo.toml`.
 
+macOS es beta y no bloquea a los demás: si su job falla o pasa de 60 minutos, el
+release sale sin el zip y con un aviso. Al relanzar ese job, el zip y su
+manifiesto se agregan al release ya publicado.
+
 En paralelo, `quality` espera a que las pruebas de Linux de "Quality" pasen en
 ese mismo commit (`packaging/require-quality.sh`); sin eso, `publish` no corre y
 el release se queda en borrador. Si fallaron por algo ajeno al código, o un push
@@ -180,7 +187,7 @@ fallidos del release.
 | `CI_RUNNER`                 | runner de los jobs Linux: `ubuntu-latest` por defecto; `self-hosted` u otra etiqueta de runner personalizada |
 | `CI_CROSS=always`           | builds de comprobación en Windows y macOS también en cada push                                              |
 | `RELEASE_WINDOWS=false`     | el release no construye Windows                                                                             |
-| `RELEASE_MAC=true`          | el release construye macOS                                                                                  |
+| `RELEASE_MAC=false`         | el release no construye macOS                                                                               |
 | `MAC_ARCH`                  | `arm64` (por defecto), `x86_64` o `universal`                                                               |
 | `RELEASE_PRERELEASE=true`   | publica como prerelease en vez de "latest" (las apps instaladas no se actualizan)                           |
 | `CARGO_JOBS`                | límite de procesos de compilación                                                                           |
