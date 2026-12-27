@@ -459,9 +459,10 @@ jobs:
     # pasaron en este commit. Si algo de eso falla, el release se queda en
     # borrador y no llega a los usuarios. macOS se espera, pero no lo bloquea:
     # relanzando su job, el zip se agrega al release ya publicado.
+    # `!cancelled()` y no `always()`: cancelar el workflow no debe publicarlo.
     needs: [prepare, quality, linux, windows, macos]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
       needs.quality.result == 'success' &&
       needs.linux.result == 'success' &&
