@@ -259,14 +259,14 @@ versión.
   encima de la versión Electron.
 - Sin firma de código: SmartScreen avisará.
 
-**macOS:** los releases no lo construyen salvo con `RELEASE_MAC=true`; el CI solo
-compila el binario.
+**macOS:** `release.yml` lo construye por defecto desde la versión siguiente a la
+0.22.2. En `macos-latest` se comprobó que el zip arm64 con firma ad-hoc se arma,
+que su firma es válida y que la app abre y dibuja su ventana.
 
-- `build-macos.sh` solo consta ejecutado con `--layout-only` en Linux (estructura
-  del bundle, `Info.plist` válido, `Mergeon.app` en la raíz del zip). No se
-  probaron `lipo`, `codesign`, el llavero temporal, `notarytool`, `ditto` ni
-  la compatibilidad con bash 3.2.
-- Que la app firmada ad-hoc abra, y el paso "Ensure Metal toolchain".
+- Nadie la ha usado todavía en un Mac: falta el paso por Gatekeeper con el zip
+  descargado del navegador y el uso normal.
+- No se probaron `universal` (`lipo -create`), el certificado Developer ID (el
+  llavero temporal) ni la notarización.
 
 **Linux:**
 
