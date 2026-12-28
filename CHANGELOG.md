@@ -10,6 +10,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 - **Versión para macOS (beta):** los releases incluyen un `.zip` para Mac con Apple Silicon. La app no está notarizada por Apple, así que la primera vez hay que autorizarla en *Ajustes → Privacidad y seguridad*; el README explica cómo. Avisa cuando hay una versión nueva, pero se instala a mano.
 - **Reusar el mensaje de un commit:** el menú del commit tiene *Use as commit message*, que pone su mensaje entero en la caja de commit de *Local Changes* y te lleva ahí. Si tenías otro a medio escribir, pregunta antes de reemplazarlo. (#40)
 
+### Seguridad
+
+- **`zbus` actualizado en Linux:** otro programa de la misma sesión podía cortar la conexión de Mergeon con los servicios del escritorio, como las notificaciones (RUSTSEC-2026-0724). El acceso al llavero todavía usa una versión sin arreglo publicado, pero abre una conexión nueva en cada uso.
+
 ## [0.22.2] — 2026-12-26
 
 ### Añadido

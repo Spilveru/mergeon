@@ -8,6 +8,12 @@ ignore = [
     # Unmaintained, not vulnerable: there is no fixed version, and GPUI depends
     # on it too. Remove once GPUI and our crates move to another date crate.
     { id = "RUSTSEC-2026-0543", reason = "chrono: no fixed version, required by gpui-pre" },
+    # Only for zbus 4.4.0, which keyring 3 needs: it has no fixed version. Its
+    # impact there is small, because keyring opens a connection for each
+    # operation. GPUI's zbus 5 is already fixed (5.19.1 or later). This also
+    # hides the advisory for zbus 5, so do not go back to an older one. Remove
+    # once there is a stable keyring that uses zbus 6.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 4: no fixed version, required by keyring 3" },
 ]
 
 [licenses]
