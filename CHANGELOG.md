@@ -5,6 +5,8 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+## [0.23.0] — 2026-12-28
+
 ### Añadido
 
 - **Versión para macOS (beta):** los releases incluyen un `.zip` para Mac con Apple Silicon. La app no está notarizada por Apple, así que la primera vez hay que autorizarla en *Ajustes → Privacidad y seguridad*; el README explica cómo. Avisa cuando hay una versión nueva, pero se instala a mano.
