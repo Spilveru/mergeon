@@ -44,7 +44,9 @@ use mergeon_model::diff_preferences::DiffPreferences;
 use mergeon_model::notify::{NotifyOptions, NotifyType};
 use mergeon_model::operation_types::OperationResult as OperationSummary;
 use mergeon_model::repositories::RepoLifecycleState;
-use mergeon_model::workspace_tabs::{FileTab, FileTabDescriptor, Scroll, TabSource};
+use mergeon_model::workspace_tabs::{
+    FileTab, FileTabDescriptor, Scroll, TabSource, WorkspaceSection,
+};
 use mergeon_ui::menu::MenuItem;
 use mergeon_ui::theme::with_alpha;
 use mergeon_ui::{ActivePaletteExt as _, InputEvent, InputState, TextareaState};
@@ -926,6 +928,12 @@ impl ChangesView {
                     .ok();
                 })
                 .detach();
+            }
+            AppEvent::CommitMessageRequested { repo_path, message }
+                if !self.is_file_tab()
+                    && self.repo_path(cx).as_deref() == Some(repo_path.as_str()) =>
+            {
+                self.use_commit_message(message.clone(), cx);
             }
             // Una relectura que deja el mismo estado (el archivo ya estaba
             // modificado y volvió a cambiar) no pasa por el `watch` de arriba,
@@ -2577,6 +2585,64 @@ impl ChangesView {
             let body = body.trim_end().to_string();
             self.set_commit_message_parts(title, body, window, cx);
         }
+    }
+
+    /// "Use as commit message" de un commit del historial: pone `message` en
+    /// la caja y muestra "Local Changes". Con otro mensaje a medio escribir
+    /// pregunta antes; cancelar no cambia nada, tampoco la pestaña a la vista.
+    fn use_commit_message(&mut self, message: String, cx: &mut Context<Self>) {
+        // Al terminar, el commit en marcha vacía la caja: se llevaría el
+        // mensaje recién puesto.
+        if self.busy_action.is_some_and(BusyAction::is_commit) {
+            self.model.update(cx, |model, cx| {
+                model.notify_info("Wait for the current commit to finish.", cx);
+            });
+            return;
+        }
+        let same = self.commit_message(cx).trim() == message.trim();
+        let confirm = (!same && !self.message_is_untouched(cx)).then(|| {
+            self.model.update(cx, |model, cx| {
+                model.confirm(
+                    ConfirmOptions {
+                        title: Some("Replace your commit message?".to_string()),
+                        description: Some(
+                            "Local Changes already has a commit message. It will be replaced with the message of this commit."
+                                .to_string(),
+                        ),
+                        confirm_text: Some("Replace".to_string()),
+                        cancel_text: Some("Cancel".to_string()),
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            })
+        });
+        let window = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            if let Some(confirm) = confirm
+                && !confirm.await
+            {
+                return;
+            }
+            cx.update_window(window, |_, window, cx| {
+                this.update(cx, |this, cx| {
+                    let (title, body) = logic::split_commit_message(&message);
+                    this.set_commit_message_parts(title, body, window, cx);
+                    this.message_was_empty = false;
+                    // Ponerlo desde aquí no avisa como al escribirlo.
+                    this.remember_commit_draft(cx);
+                    if let Some(path) = this.repo_path(cx) {
+                        this.model.update(cx, |model, cx| {
+                            model.show_workspace_home(&path, Some(WorkspaceSection::Changes), cx);
+                        });
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Escribe asunto y cuerpo (enmendar, vaciar tras el commit).

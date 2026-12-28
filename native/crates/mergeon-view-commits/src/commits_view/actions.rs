@@ -68,6 +68,9 @@ pub enum CommitCommand {
     CopySha,
     /// "Copy commit message": el mensaje entero ([`full_message`]).
     CopyMessage,
+    /// "Use as commit message": el mensaje entero, a la caja de commit de
+    /// "Local Changes".
+    UseMessage,
     /// "Copy GitHub link": `https://github.com/<owner>/<repo>/commit/<sha>`.
     /// Solo está en el menú si el repositorio tiene un remoto de GitHub.
     CopyGitHubLink,
@@ -187,6 +190,11 @@ pub fn commit_menu(
                 CommitCommand::CopyMessage,
                 "Copy commit message",
                 Lucide::Copy,
+            ),
+            entry(
+                CommitCommand::UseMessage,
+                "Use as commit message",
+                Lucide::FilePenLine,
             ),
         ]
         .into_iter()
@@ -561,8 +569,20 @@ impl CommitsView {
             CommitCommand::ResetHard => self.handle_reset(commit.clone(), "hard", cx),
             CommitCommand::CopySha => self.copy_to_clipboard(&commit.full_hash, cx),
             CommitCommand::CopyMessage => self.copy_to_clipboard(&full_message(commit), cx),
+            CommitCommand::UseMessage => self.use_commit_message(commit, cx),
             CommitCommand::CopyGitHubLink => self.copy_github_commit_link(commit, cx),
         }
+    }
+
+    /// "Use as commit message": pide a "Local Changes" que ponga el mensaje
+    /// entero de `commit` en su caja.
+    fn use_commit_message(&mut self, commit: &CommitRow, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo(cx) else {
+            return;
+        };
+        self.model.update(cx, |model, cx| {
+            model.request_commit_message(&repo.path, &full_message(commit), cx);
+        });
     }
 
     /// `runCommitMutation`: una sola mutación de cada tipo a la vez por
@@ -2003,7 +2023,7 @@ mod tests {
                 vec!["Create fixup for this commit", "Autosquash fixups"],
                 vec!["Cherry-pick", "Revert"],
                 vec!["Reset (Soft)", "Reset (Mixed)", "Reset (Hard)"],
-                vec!["Copy SHA", "Copy commit message"],
+                vec!["Copy SHA", "Copy commit message", "Use as commit message"],
             ]
         );
         let dangerous: Vec<&str> = menu
@@ -2035,7 +2055,15 @@ mod tests {
         let menu = commit_menu(&commit("", "1111111111111111"), "main", true);
         assert_eq!(
             labels(&menu).last().map(Vec::as_slice),
-            Some(["Copy SHA", "Copy commit message", "Copy GitHub link"].as_slice())
+            Some(
+                [
+                    "Copy SHA",
+                    "Copy commit message",
+                    "Use as commit message",
+                    "Copy GitHub link"
+                ]
+                .as_slice()
+            )
         );
         let menu = commit_menu(&commit("", "1111111111111111"), "main", false);
         assert!(

@@ -8,6 +8,7 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 ### Añadido
 
 - **Versión para macOS (beta):** los releases incluyen un `.zip` para Mac con Apple Silicon. La app no está notarizada por Apple, así que la primera vez hay que autorizarla en *Ajustes → Privacidad y seguridad*; el README explica cómo. Avisa cuando hay una versión nueva, pero se instala a mano.
+- **Reusar el mensaje de un commit:** el menú del commit tiene *Use as commit message*, que pone su mensaje entero en la caja de commit de *Local Changes* y te lleva ahí. Si tenías otro a medio escribir, pregunta antes de reemplazarlo. (#40)
 
 ## [0.22.2] — 2026-12-26
 

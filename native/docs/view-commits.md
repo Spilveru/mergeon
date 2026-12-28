@@ -744,6 +744,9 @@ repositorios git reales y un `RecordingUiHost`).
   remoto del upstream de la rama actual o de `origin`; si ninguno es de GitHub
   la entrada no aparece. La lista "Changed Files" del inspector no tenía menú:
   ahora tiene "Copy Path" y, en GitHub, "Copy GitHub link".
+- "Use as commit message" (menú del commit) no toca la caja de commit: llama a
+  `AppModel::request_commit_message` y la vista de cambios locales decide (ver
+  `view-changes.md`).
 - La lista del historial y el árbol están virtualizados; el ancla del scroll al
   refrescar se calcula con el índice del primer commit anterior.
 - El ancho del historial se adopta en todas las vistas abiertas cuando cambia el
