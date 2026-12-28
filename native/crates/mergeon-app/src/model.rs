@@ -69,6 +69,10 @@ pub enum AppEvent {
     /// Deshacer un commit devolvió su mensaje a la caja de commit (si estaba
     /// vacía): la vista de cambios locales rellena Summary y Description.
     CommitDraftRestored { repo_path: String, message: String },
+    /// "Use as commit message" de un commit del historial: la vista de cambios
+    /// locales del repositorio pone ese mensaje en su caja (preguntando antes
+    /// si hay otro a medio escribir) y pasa a verse.
+    CommitMessageRequested { repo_path: String, message: String },
     /// Un flujo pide abrir un diálogo de la cáscara.
     ShowDialog(DialogRequest),
     /// El tema cambió (`applyTheme`): la cáscara lo aplica a la ventana.

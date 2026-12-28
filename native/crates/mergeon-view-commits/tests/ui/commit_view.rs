@@ -3,9 +3,13 @@
 //! para que git responda lo mismo y se comprueba el efecto (rama actual,
 //! commits, selección, ajustes guardados).
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, SharedString, TestAppContext, point, px};
 
+use mergeon_app::AppEvent;
 use mergeon_backend::CommitOptions;
 use mergeon_model::notify::NotifyType;
 use mergeon_model::workspace_tabs::{CHANGES_TAB, HOME_TAB};
@@ -1283,6 +1287,40 @@ async fn copies_the_whole_message_of_a_commit(cx: &mut TestAppContext) {
     assert_eq!(app.clipboard(cx), selected);
 }
 
+// La caja de commit es de "Local Changes": aquí solo se le pide, con el mensaje
+// entero.
+#[gpui_kit::test]
+async fn asks_local_changes_to_use_the_whole_message_of_a_commit(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let repo = TestRepo::empty();
+    let message = "older commit\n\nWhy it was needed.\n\nSigned-off-by: Ana <a@x.cl>";
+    repo.commit_file("older.txt", "old\n", message);
+    repo.commit_file("current.txt", "current\n", "current branch commit");
+    let (_, view) = open_view(&app, &repo, true, cx).await;
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let _subscription = cx.update(|cx| {
+        let requests = requests.clone();
+        cx.subscribe(&app.model, move |_, event: &AppEvent, _| {
+            if let AppEvent::CommitMessageRequested { repo_path, message } = event {
+                requests
+                    .borrow_mut()
+                    .push((repo_path.clone(), message.clone()));
+            }
+        })
+    });
+    let path = app.model.read_with(cx, |model, _| {
+        model.active_repository().map(|repo| repo.path.clone())
+    });
+
+    open_row_menu(&app, &view, "older commit", cx);
+    app.click_menu_item(cx, commit_menu_index("Use as commit message"));
+
+    assert_eq!(
+        *requests.borrow(),
+        [(path.expect("the repository is open"), message.to_string())]
+    );
+}
+
 // Con el ratón y la tecla de copiar: el clic deja el foco en la vista, que es
 // por donde llega la tecla.
 #[gpui_kit::test]
@@ -1321,7 +1359,7 @@ async fn copies_the_github_link_of_a_commit(cx: &mut TestAppContext) {
     );
 }
 
-/// Sin remoto de GitHub el menú acaba en "Copy commit message".
+/// Sin remoto de GitHub el menú acaba en "Use as commit message".
 #[gpui_kit::test]
 async fn a_repository_off_github_has_no_github_link(cx: &mut TestAppContext) {
     let app = TestApp::new(cx);
@@ -1337,7 +1375,7 @@ async fn a_repository_off_github_has_no_github_link(cx: &mut TestAppContext) {
     open_row_menu(&app, &view, "older commit", cx);
     assert_eq!(
         app.menu_len(cx),
-        commit_menu_index("Copy commit message") + 1
+        commit_menu_index("Use as commit message") + 1
     );
 }
 

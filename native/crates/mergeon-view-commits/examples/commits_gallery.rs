@@ -740,6 +740,7 @@ fn command(name: &str) -> Option<CommitCommand> {
         "reset-mixed" => CommitCommand::ResetMixed,
         "reset-hard" => CommitCommand::ResetHard,
         "copy-sha" => CommitCommand::CopySha,
+        "use-message" => CommitCommand::UseMessage,
         _ => return None,
     })
 }

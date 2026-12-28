@@ -4,6 +4,8 @@
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Bounds, ElementId, Entity, Pixels, TestAppContext, px};
+use mergeon_model::notify::NotifyType;
+use mergeon_model::workspace_tabs::{CHANGES_TAB, HOME_TAB, WorkspaceSection};
 use mergeon_view_changes::{ChangesMode, ChangesView, ChangesViewEvent};
 
 use crate::support::{TestApp, TestRepo};
@@ -399,6 +401,159 @@ async fn an_untouched_template_gives_way_to_the_amended_message(cx: &mut TestApp
         commit_parts(&view, cx),
         ("Add a".to_string(), "With a body.".to_string())
     );
+}
+
+/// "Use as commit message" del historial, con la caja vacía: el mensaje queda
+/// repartido en asunto y cuerpo, guardado como borrador, y se ve Local Changes.
+#[gpui_kit::test]
+async fn a_message_from_the_history_fills_the_empty_box_and_shows_it(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let repo = TestRepo::new();
+    repo.write("src/a.js", "a\n");
+    let repo_id = app.open(&repo, cx).await;
+    let path = app.repo_path(cx, &repo_id);
+    let view = app.mount(cx, &repo_id, ChangesMode::List);
+    app.settle(cx, &view);
+    show_commits(&app, &path, cx);
+
+    request_message(&app, &path, "Add a\n\nWhy.\n\nRefs: #1", cx);
+
+    assert_eq!(
+        commit_parts(&view, cx),
+        ("Add a".to_string(), "Why.\n\nRefs: #1".to_string())
+    );
+    assert!(app.host.confirms().is_empty());
+    app.model.read_with(cx, |model, _| {
+        assert_eq!(model.commit_draft(&path), "Add a\n\nWhy.\n\nRefs: #1");
+        assert_eq!(model.repository_workspace(&path).active_tab, CHANGES_TAB);
+    });
+
+    // Pedir el mismo otra vez no tiene nada que reemplazar: solo lo muestra.
+    show_commits(&app, &path, cx);
+    request_message(&app, &path, "Add a\n\nWhy.\n\nRefs: #1", cx);
+    assert!(app.host.confirms().is_empty());
+    app.model.read_with(cx, |model, _| {
+        assert_eq!(model.repository_workspace(&path).active_tab, CHANGES_TAB);
+    });
+}
+
+/// Con un mensaje a medio escribir pregunta antes: cancelar lo deja todo como
+/// estaba (también la pestaña) y aceptar reemplaza el asunto y el cuerpo.
+#[gpui_kit::test]
+async fn a_message_from_the_history_asks_before_replacing_a_draft(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let repo = TestRepo::new();
+    repo.write("src/a.js", "a\n");
+    let repo_id = app.open(&repo, cx).await;
+    let path = app.repo_path(cx, &repo_id);
+    app.model.update(cx, |model, cx| {
+        model.set_commit_draft(&path, "Half a subject\n\nHalf a body", cx);
+    });
+    let view = app.mount(cx, &repo_id, ChangesMode::List);
+    app.settle(cx, &view);
+    show_commits(&app, &path, cx);
+
+    app.host.answer_confirm(false);
+    request_message(&app, &path, "Add a", cx);
+    assert_eq!(app.host.confirms().len(), 1);
+    assert_eq!(
+        commit_parts(&view, cx),
+        ("Half a subject".to_string(), "Half a body".to_string())
+    );
+    app.model.read_with(cx, |model, _| {
+        assert_eq!(model.repository_workspace(&path).active_tab, HOME_TAB);
+    });
+
+    app.host.answer_confirm(true);
+    request_message(&app, &path, "Add a", cx);
+    assert_eq!(app.host.confirms().len(), 2);
+    assert_eq!(
+        commit_parts(&view, cx),
+        ("Add a".to_string(), String::new())
+    );
+    app.model.read_with(cx, |model, _| {
+        assert_eq!(model.commit_draft(&path), "Add a");
+        assert_eq!(model.repository_workspace(&path).active_tab, CHANGES_TAB);
+    });
+}
+
+/// La plantilla sin tocar no es un mensaje a medio escribir, y al volver a
+/// "Local Changes" no se pone encima del mensaje elegido.
+#[gpui_kit::test]
+async fn a_message_from_the_history_replaces_an_untouched_template(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let repo = repo_with_template();
+    let repo_id = app.open(&repo, cx).await;
+    let path = app.repo_path(cx, &repo_id);
+    let view = app.mount(cx, &repo_id, ChangesMode::List);
+    app.wait_until(cx, "the template", |cx| {
+        commit_parts(&view, cx).0 == "feat: "
+    });
+
+    request_message(&app, &path, "Add a", cx);
+    view.update(cx, |view, cx| {
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+    });
+    app.settle(cx, &view);
+
+    assert!(app.host.confirms().is_empty());
+    assert_eq!(
+        commit_parts(&view, cx),
+        ("Add a".to_string(), String::new())
+    );
+}
+
+/// El commit en marcha vacía la caja al terminar: mientras tanto no se pone
+/// otro mensaje, y se dice.
+#[gpui_kit::test]
+async fn a_message_from_the_history_waits_for_a_running_commit(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let repo = TestRepo::new();
+    repo.write("src/a.js", "a\n");
+    repo.git(&["add", "src/a.js"]);
+    let repo_id = app.open(&repo, cx).await;
+    let path = app.repo_path(cx, &repo_id);
+    app.model.update(cx, |model, cx| {
+        model.set_commit_draft(&path, "Add a", cx);
+    });
+    let view = app.mount(cx, &repo_id, ChangesMode::List);
+    app.settle(cx, &view);
+
+    view.update(cx, |view, cx| {
+        view.commit(cx);
+        assert!(view.busy_action().is_some());
+    });
+    app.model.update(cx, |model, cx| {
+        model.request_commit_message(&path, "Another", cx);
+    });
+    app.wait_until(cx, "the commit", |cx| {
+        view.read_with(cx, |view, _| view.busy_action().is_none())
+    });
+    app.settle(cx, &view);
+
+    assert!(
+        app.host
+            .has_message(NotifyType::Info, "Wait for the current commit to finish.")
+    );
+    assert!(app.host.confirms().is_empty());
+    assert_eq!(repo.git(&["log", "-1", "--format=%B"]), "Add a");
+    assert_eq!(commit_parts(&view, cx), (String::new(), String::new()));
+}
+
+fn show_commits(app: &TestApp, path: &str, cx: &mut TestAppContext) {
+    app.model.update(cx, |model, cx| {
+        model.show_workspace_home(path, Some(WorkspaceSection::Commits), cx);
+    });
+    cx.run_until_parked();
+}
+
+/// Lo que hace "Use as commit message" en el menú de un commit.
+fn request_message(app: &TestApp, path: &str, message: &str, cx: &mut TestAppContext) {
+    app.model.update(cx, |model, cx| {
+        model.request_commit_message(path, message, cx);
+    });
+    cx.run_until_parked();
 }
 
 /// "Amend last commit" refleja el nuevo HEAD tras hacer un commit y tras

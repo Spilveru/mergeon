@@ -298,6 +298,11 @@ sigue guardando como una sola cadena con ese formato; al cargarlo,
 resto al cuerpo), así que los borradores de la caja única de antes migran
 solos.
 
+`AppEvent::CommitMessageRequested` ("Use as commit message" del historial) pone
+otro mensaje en la caja y muestra la pestaña. Si hay algo escrito pregunta
+antes, y cancelar no cambia nada; la plantilla sin tocar no cuenta como
+escrito. Con un commit en marcha no lo pone, porque al terminar vacía la caja.
+
 ```rust
 CommitPanel::new(&title_state, &body_state)
     .shortcut_hints(bool)              // recuadro "[Space] stage / unstage · [D] discard · [↑][↓] move"

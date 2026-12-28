@@ -465,6 +465,17 @@ impl AppModel {
         });
     }
 
+    /// Pide a "Local Changes" de un repositorio que use `message` como mensaje
+    /// del próximo commit ([`AppEvent::CommitMessageRequested`]). Lo que haya
+    /// escrito lo decide esa vista: es la que distingue un borrador de la
+    /// plantilla de commit sin tocar.
+    pub fn request_commit_message(&mut self, path: &str, message: &str, cx: &mut Context<Self>) {
+        cx.emit(AppEvent::CommitMessageRequested {
+            repo_path: path.to_string(),
+            message: message.to_string(),
+        });
+    }
+
     /// Si los commits de un repositorio se firman ("Sign" de la caja de commit).
     pub fn commit_sign(&self, path: &str) -> bool {
         self.repositories
