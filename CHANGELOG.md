@@ -9,6 +9,7 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 - **«Amend» se desmarca después de enmendar:** la casilla quedaba marcada y el siguiente commit reescribía el anterior en vez de crear uno nuevo. Si el commit falla, sigue marcada para reintentarlo. (#45)
 - **El mensaje de un commit ya hecho no vuelve a aparecer:** quedaba guardado como borrador y reaparecía en la caja al reabrir el repositorio o la aplicación.
+- **Un commit rechazado por un hook que no dice nada ya no pasa por creado:** si el hook terminaba sin escribir ningún mensaje, Mergeon daba el commit por hecho y vaciaba la caja. Ahora avisa y conserva lo escrito.
 
 ## [0.23.0] — 2026-12-28
 
