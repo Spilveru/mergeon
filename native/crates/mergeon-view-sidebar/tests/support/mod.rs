@@ -18,7 +18,7 @@ use gpui_kit::{
 use mergeon_app::testing::{RecordingUiHost, TestBackend};
 use mergeon_app::{AddRepository, AppModel, OpenRepository};
 use mergeon_gitcmd::Git;
-use mergeon_view_sidebar::{MenuEntry, Sidebar, SidebarEvent, SidebarResizer};
+use mergeon_view_sidebar::{MenuEntry, Sidebar, SidebarCommand, SidebarEvent, SidebarResizer};
 
 /// Margen para todo lo que en un test "tiene que acabar pasando".
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -73,6 +73,16 @@ impl TestRepo {
         repo.git(&["checkout", "-b", "feature"]);
         repo.commit_file("feature.txt", "feature\n", "Add feature");
         repo.git(&["checkout", "main"]);
+        repo
+    }
+
+    /// `main` más ramas locales en carpetas: `feature/`, `feature/auth/` y
+    /// `fix/`.
+    pub fn with_nested_branches() -> Self {
+        let repo = Self::new();
+        repo.git(&["branch", "feature/login"]);
+        repo.git(&["branch", "feature/auth/oauth"]);
+        repo.git(&["branch", "fix/bug"]);
         repo
     }
 
@@ -259,6 +269,13 @@ impl Harness {
         harness
     }
 
+    pub fn run_command(&self, cx: &mut TestAppContext, command: SidebarCommand) {
+        self.in_window(cx, |window, cx| {
+            self.sidebar
+                .update(cx, |sidebar, cx| sidebar.run_command(command, window, cx));
+        });
+    }
+
     /// Monta el sidebar sin abrir ningún repositorio.
     pub fn mount(sidebar_sections: Option<serde_json::Value>, cx: &mut TestAppContext) -> Self {
         let store = TestBackend::memory_store();
@@ -272,14 +289,46 @@ impl Harness {
 
     /// Monta el sidebar sobre un backend de prueba ya preparado (store
     /// sembrado, GitHub guionizado...).
-    pub fn mount_with(mut test_backend: TestBackend, cx: &mut TestAppContext) -> Self {
+    pub fn mount_with(test_backend: TestBackend, cx: &mut TestAppContext) -> Self {
+        let (model, host) = Self::init_model(test_backend, cx);
+        Self::mount_model(model, host, |_, _| {}, cx)
+    }
+
+    /// Monta el sidebar sobre un modelo que ya tiene `repo` abierto y ejecuta
+    /// `before_load` antes de que lleguen los ajustes guardados del sidebar.
+    pub async fn mount_on_open_repository(
+        repo: &TestRepo,
+        sidebar_sections: serde_json::Value,
+        before_load: impl FnOnce(&mut Sidebar, &mut Context<Sidebar>),
+        cx: &mut TestAppContext,
+    ) -> Self {
+        let store = TestBackend::memory_store();
+        store
+            .update_settings_json(&serde_json::json!({ "sidebarSections": sidebar_sections }))
+            .expect("seed settings");
+        let (model, host) = Self::init_model(TestBackend::new().with_store(store), cx);
+        model
+            .update(cx, |model, cx| {
+                model.add_repository(&repo.path_string(), AddRepository::default(), cx)
+            })
+            .await
+            .expect("add repository");
+        let mut harness = Self::mount_model(model, host, before_load, cx);
+        harness.repo_id = repo.id();
+        harness
+    }
+
+    fn init_model(
+        mut test_backend: TestBackend,
+        cx: &mut TestAppContext,
+    ) -> (Entity<AppModel>, Rc<RecordingUiHost>) {
         // Los eventos del backend llegan desde sus propios hilos.
         cx.executor().allow_parking();
 
         let (backend, backend_events) = test_backend.build();
         let host = RecordingUiHost::new();
 
-        let (model, window, sidebar) = cx.update(|cx| {
+        let model = cx.update(|cx| {
             mergeon_ui::init(cx);
             mergeon_view_sidebar::init(cx);
             // Las animaciones de entrada usan el reloj real; sin movimiento
@@ -288,7 +337,18 @@ impl Harness {
 
             let model = AppModel::init(backend, backend_events, cx);
             model.update(cx, |model, cx| model.set_ui_host(host.clone(), cx));
+            model
+        });
+        (model, host)
+    }
 
+    fn mount_model(
+        model: Entity<AppModel>,
+        host: Rc<RecordingUiHost>,
+        before_load: impl FnOnce(&mut Sidebar, &mut Context<Sidebar>),
+        cx: &mut TestAppContext,
+    ) -> Self {
+        let (window, sidebar) = cx.update(|cx| {
             let (window, view) = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -306,7 +366,8 @@ impl Harness {
             )
             .expect("no se pudo abrir la ventana de prueba");
             let sidebar = view.read(cx).sidebar.clone();
-            (model, window, sidebar)
+            sidebar.update(cx, before_load);
+            (window, sidebar)
         });
 
         let events = Rc::new(RefCell::new(Vec::new()));

@@ -690,6 +690,38 @@ fn unknown_keys_survive_every_rewrite() {
     assert_eq!(accounts[0].extra["displayName"], "The Octocat");
 }
 
+/// El sidebar guarda las carpetas plegadas de cada repositorio en una clave que
+/// el store no conoce: `sidebarSections` se mezcla por dentro, así que omitir
+/// la clave la conserva y solo un `{}` explícito la vacía.
+#[test]
+fn an_unknown_sidebar_key_is_kept_when_omitted_and_replaced_when_sent() {
+    let fixture = Fixture::new();
+    let collapsed = json!({ "/work/alpha": { "branch": ["feature"] } });
+    let store = fixture.open();
+    for sections in [
+        json!({ "collapsedFolders": collapsed }),
+        json!({ "remotes": true }),
+    ] {
+        store
+            .update_settings_json(&json!({ "sidebarSections": sections }))
+            .expect("settings");
+    }
+    drop(store);
+
+    let reopened = fixture.open();
+    let sections = reopened.get_settings().sidebar_sections;
+    assert!(sections.remotes);
+    assert_eq!(sections.extra["collapsedFolders"], collapsed);
+
+    reopened
+        .update_settings_json(&json!({ "sidebarSections": { "collapsedFolders": {} } }))
+        .expect("settings");
+    assert_eq!(
+        fixture.on_disk()["settings"]["sidebarSections"]["collapsedFolders"],
+        json!({})
+    );
+}
+
 // ---- Importación desde la app Electron ----
 
 fn electron_config() -> Value {

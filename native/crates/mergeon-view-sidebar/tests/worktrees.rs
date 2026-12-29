@@ -43,13 +43,6 @@ async fn open(repo: &TestRepo, cx: &mut TestAppContext) -> Harness {
     h
 }
 
-fn run(h: &Harness, cx: &mut TestAppContext, command: SidebarCommand) {
-    h.in_window(cx, |window, cx| {
-        h.sidebar
-            .update(cx, |sidebar, cx| sidebar.run_command(command, window, cx));
-    });
-}
-
 fn worktree_count(h: &Harness, cx: &mut TestAppContext) -> usize {
     h.sidebar
         .read_with(cx, |sidebar, _| sidebar.worktrees().len())
@@ -232,7 +225,7 @@ async fn removes_a_clean_worktree_and_asks_before_losing_changes(cx: &mut TestAp
     });
 
     h.host.answer_confirm_with_option(true, false);
-    run(&h, cx, SidebarCommand::RemoveWorktree(text(&clean)));
+    h.run_command(cx, SidebarCommand::RemoveWorktree(text(&clean)));
     h.wait_app(cx, "the removal", |_| !clean.exists());
     h.wait_app(cx, "the shorter list", |cx| {
         h.sidebar.read(cx).worktrees().len() == 2
@@ -247,7 +240,7 @@ async fn removes_a_clean_worktree_and_asks_before_losing_changes(cx: &mut TestAp
         h.sidebar.read(cx).worktree_has_changes(&text(&dirty)) == Some(true)
     });
     h.host.answer_confirm_with_option(true, false);
-    run(&h, cx, SidebarCommand::RemoveWorktree(text(&dirty)));
+    h.run_command(cx, SidebarCommand::RemoveWorktree(text(&dirty)));
     h.wait_app(cx, "the refusal", |_| {
         h.host
             .toasts()
@@ -265,7 +258,7 @@ async fn removes_a_clean_worktree_and_asks_before_losing_changes(cx: &mut TestAp
     );
 
     h.host.answer_confirm_with_option(true, true);
-    run(&h, cx, SidebarCommand::RemoveWorktree(text(&dirty)));
+    h.run_command(cx, SidebarCommand::RemoveWorktree(text(&dirty)));
     h.wait_app(cx, "the forced removal", |_| !dirty.exists());
 }
 
@@ -301,7 +294,7 @@ async fn a_branch_checked_out_elsewhere_is_not_checked_out_here(cx: &mut TestApp
     });
 
     h.host.answer_confirm(false);
-    run(&h, cx, SidebarCommand::CheckoutBranch("feature".into()));
+    h.run_command(cx, SidebarCommand::CheckoutBranch("feature".into()));
     h.wait_app(cx, "the warning", |_| !h.host.confirms().is_empty());
     let confirm = h.host.confirms().pop().unwrap();
     assert_eq!(
@@ -314,7 +307,7 @@ async fn a_branch_checked_out_elsewhere_is_not_checked_out_here(cx: &mut TestApp
 
     // Aceptar abre ese worktree.
     h.host.answer_confirm(true);
-    run(&h, cx, SidebarCommand::CheckoutBranch("feature".into()));
+    h.run_command(cx, SidebarCommand::CheckoutBranch("feature".into()));
     h.wait(cx, "the worktree tab", |model| {
         model.open_repositories().len() == 2
     });
@@ -332,7 +325,7 @@ async fn locks_unlocks_and_prunes(cx: &mut TestAppContext) {
         h.sidebar.read(cx).worktrees().len() == 3
     });
 
-    run(&h, cx, SidebarCommand::LockWorktree(text(&locked)));
+    h.run_command(cx, SidebarCommand::LockWorktree(text(&locked)));
     h.wait_app(cx, "the lock", |cx| {
         h.sidebar
             .read(cx)
@@ -361,7 +354,7 @@ async fn locks_unlocks_and_prunes(cx: &mut TestAppContext) {
         h.sidebar.read(cx).worktrees().len() == 2
     });
     // El bloqueado no se poda hasta desbloquearlo.
-    run(&h, cx, SidebarCommand::UnlockWorktree(text(&locked)));
+    h.run_command(cx, SidebarCommand::UnlockWorktree(text(&locked)));
     h.wait_app(cx, "the unlock", |cx| {
         h.sidebar
             .read(cx)
@@ -369,7 +362,7 @@ async fn locks_unlocks_and_prunes(cx: &mut TestAppContext) {
             .iter()
             .all(|worktree| !worktree.locked)
     });
-    run(&h, cx, SidebarCommand::PruneWorktrees);
+    h.run_command(cx, SidebarCommand::PruneWorktrees);
     h.wait_app(cx, "the second prune", |cx| {
         h.sidebar.read(cx).worktrees().len() == 1
     });
@@ -382,7 +375,7 @@ async fn existing_branch_mode_picks_from_the_local_branches(cx: &mut TestAppCont
     repo.git(&["branch", "another"]);
     let h = open(&repo, cx).await;
 
-    run(&h, cx, SidebarCommand::NewWorktree);
+    h.run_command(cx, SidebarCommand::NewWorktree);
     let dialog = h
         .sidebar
         .read_with(cx, |sidebar, _| sidebar.new_worktree_dialog().cloned())
@@ -422,7 +415,7 @@ async fn existing_branch_mode_picks_from_the_local_branches(cx: &mut TestAppCont
     });
 
     // Abrir otro no deja el anterior huérfano.
-    run(&h, cx, SidebarCommand::NewWorktree);
+    h.run_command(cx, SidebarCommand::NewWorktree);
     assert_eq!(h.dialog_titles(cx).len(), 1);
 }
 
@@ -430,7 +423,7 @@ async fn existing_branch_mode_picks_from_the_local_branches(cx: &mut TestAppCont
 async fn copying_a_worktree_path_says_so(cx: &mut TestAppContext) {
     let repo = TestRepo::new();
     let h = open(&repo, cx).await;
-    run(&h, cx, SidebarCommand::CopyWorktreePath(text(&repo.path)));
+    h.run_command(cx, SidebarCommand::CopyWorktreePath(text(&repo.path)));
     assert!(h.host.has_message(
         mergeon_model::notify::NotifyType::Success,
         "Worktree path copied to clipboard"
@@ -462,7 +455,7 @@ async fn a_mutation_rereads_only_this_worktree_state(cx: &mut TestAppContext) {
     // la lista, que no cambia.
     h.host.answer_prompt("v1");
     h.host.cancel_prompt();
-    run(&h, cx, SidebarCommand::CreateTag);
+    h.run_command(cx, SidebarCommand::CreateTag);
     h.wait_app(cx, "the list to be read again", |cx| {
         h.sidebar.read(cx).worktree_reads() > list_reads
     });
