@@ -779,8 +779,21 @@ pub fn commit_operation(
         if options.sign {
             arguments.push("-S");
         }
-        let output = match raw(&git(repo_path), &arguments).map_err(OperationError::from) {
+        // Con `raw`, un hook que rechaza el commit sin escribir nada pasaría por
+        // un commit creado: aquí manda el código de salida.
+        let output = match exec_checked(&git(repo_path), &arguments).map_err(OperationError::from) {
             Ok(output) => output,
+            Err(error) if error.control_code().is_none() && js_trim(&error.message).is_empty() => {
+                return Ok(finalize_mutation_result(
+                    repo_path,
+                    MutationPayload::failure(
+                        Operation::Commit,
+                        Outcome::Failed,
+                        Code::GitError,
+                        "Git did not create the commit and gave no reason. A hook of this repository may have rejected it.",
+                    ),
+                ));
+            }
             // Sin clave configurada git solo dice "failed to write commit
             // object": se explica qué falta en vez de un error genérico.
             Err(error)

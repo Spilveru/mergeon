@@ -677,7 +677,7 @@ async fn a_failed_amend_stays_ready_to_retry(cx: &mut TestAppContext) {
     let repo = TestRepo::new();
     let head = repo.head();
     let hook = repo.path.join(".git/hooks/pre-commit");
-    std::fs::write(&hook, "#!/bin/sh\necho rejected >&2\nexit 1\n").expect("hook");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("hook");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -699,6 +699,8 @@ async fn a_failed_amend_stays_ready_to_retry(cx: &mut TestAppContext) {
     app.settle(cx, &view);
 
     assert_eq!(repo.head(), head);
+    // El hook no dice nada: Mergeon sí avisa.
+    assert_eq!(app.host.messages(NotifyType::Error).len(), 1);
     assert!(view.read_with(cx, |view, _| view.is_amend()));
     assert_eq!(commit_parts(&view, cx).0, "Better subject");
 }

@@ -616,6 +616,51 @@ fn a_commit_that_cannot_be_signed_explains_what_is_missing() {
     assert_eq!(index_of(&result, "file.txt").as_deref(), Some("M"));
 }
 
+/// Un hook puede rechazar el commit sin escribir nada: git sale con 1 y sin
+/// stderr, y eso no es un commit creado.
+#[test]
+fn a_commit_rejected_by_a_silent_hook_is_a_failure() {
+    let (_root, repo_path) = create_repository();
+    std::fs::write(repo_path.join("file.txt"), "changed\n").unwrap();
+    stage_operation(&repo_path, "file.txt");
+    let before = head(&repo_path);
+
+    for hook in ["pre-commit", "commit-msg"] {
+        let path = repo_path.join(".git").join("hooks").join(hook);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        for amend in [false, true] {
+            let options = CommitOptions {
+                amend,
+                ..Default::default()
+            };
+            let result = commit_operation(&repo_path, "update file", &options);
+
+            assert!(!result.success, "{hook}, amend: {amend}");
+            assert_eq!(result.outcome, Outcome::Failed);
+            assert_eq!(result.code, Code::GitError);
+            assert_eq!(
+                result.message,
+                "Git did not create the commit and gave no reason. A hook of this repository may have rejected it."
+            );
+            assert_eq!(head(&repo_path), before);
+            assert_eq!(index_of(&result, "file.txt").as_deref(), Some("M"));
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    // Sin el hook, el mismo commit se crea.
+    let result = commit_operation(&repo_path, "update file", &CommitOptions::default());
+    assert!(result.success, "{}", result.message);
+    assert_ne!(head(&repo_path), before);
+}
+
 #[test]
 fn blocks_commit_while_another_operation_is_in_progress() {
     let fixture = create_diverged_repository();
