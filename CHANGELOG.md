@@ -5,6 +5,8 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+## [0.23.1] — 2026-12-29
+
 ### Corregido
 
 - **«Amend» se desmarca después de enmendar:** la casilla quedaba marcada y el siguiente commit reescribía el anterior en vez de crear uno nuevo. Si el commit falla, sigue marcada para reintentarlo. (#45)
