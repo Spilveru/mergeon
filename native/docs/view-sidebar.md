@@ -41,8 +41,15 @@ div().flex().child(sidebar.clone()).child(SidebarResizer::new(&sidebar)).child(c
   `settings.sidebarSections` (las nuevas, `pullRequests` y `worktrees`, como
   claves que el store conserva sin conocerlas).
 - En Remotes cada remoto (`remote:<nombre>`) se pliega con un clic, como una
-  carpeta de ramas (#25): `Sidebar::toggle_remote`, `collapsed_remotes`. Como el
-  plegado de carpetas, vive en memoria y se reinicia al cambiar de repositorio.
+  carpeta de ramas (#25): `Sidebar::toggle_remote`.
+- Las carpetas plegadas (las de Branches, las de Remotes y los remotos enteros) se
+  recuerdan por repositorio (`collapsed_folders.rs`): cada plegado las guarda en
+  `settings.sidebarSections.collapsedFolders[id]` (otra clave que el store conserva
+  sin conocerla) y se recuperan al arrancar la aplicación y al cambiar de pestaña,
+  en vez de reiniciarse. El HEAD con el que arranca un repositorio no despliega su
+  carpeta; solo lo hace un checkout. No se guarda nada hasta que llegan los ajustes
+  guardados, y cada guardado olvida las carpetas y los remotos que el repositorio ya
+  no tiene (solo en las secciones ya leídas).
 - `Sidebar::new` usa `AppModel::global(cx)`, lee `settings.sidebarSections`
   (`load_sidebar_sections`) y el ancho guardado (`load_sidebar_width`), y carga las
   secciones que arrancan desplegadas. Tags, stashes y submódulos se leen siempre
@@ -332,6 +339,11 @@ sin conocerla, así que `mergeon-store` no cambia).
   del propio repositorio (diálogo "Track Remote Branch").
   `Harness::mount_with(TestBackend, cx)` monta el sidebar sobre un backend ya
   preparado.
+- `tests/collapsed_folders.rs`: las carpetas plegadas se recuerdan por repositorio
+  (8): al cerrar y volver a abrir (carpetas de ramas, carpetas remotas y remotos
+  plegados, y la carpeta de la rama actual), cada repositorio por su lado, ajustes
+  guardados con mala forma, plegar antes de que carguen los ajustes, carpetas que ya
+  no existen y un checkout desde un HEAD desanclado.
 
 Las fixtures están en `tests/support/mod.rs` (`TestRepo`, `Harness`). Los elementos se
 buscan por id de dominio: `branch:<nombre>`, `starred:<nombre>`, `star:<nombre>`,

@@ -29,6 +29,7 @@ use mergeon_model::workspace_tabs::WorkspaceSection;
 use mergeon_ui::theme::with_alpha;
 use mergeon_ui::{ActivePaletteExt as _, IconTone, InputEvent, InputState, Lucide, Radius};
 
+use crate::collapsed_folders::{CollapsedFolders, sections_without_folders};
 use crate::dialogs::{
     AddRemoteDialog, BranchActionDialog, CheckoutBranchDialog, CleanupBranchesDialog,
     CreateBranchDialog, TagDetailsDialog,
@@ -345,7 +346,7 @@ impl RenderKey {
             active_view: model.active_view(),
             width: width.width,
             resizing: width.resizing,
-            sections: model.sidebar_sections().clone(),
+            sections: sections_without_folders(model.sidebar_sections()),
             current_branch: repository.and_then(|repository| repository.current_branch.clone()),
             detached_head_ref: repository
                 .and_then(|repository| repository.detached_head_ref.clone()),
@@ -496,13 +497,12 @@ pub struct Sidebar {
     /// Cuántas veces se pintó (tests).
     renders: usize,
     filter_cache: Option<FilterCache>,
-    /// Carpetas plegadas en Branches (ruta completa, p. ej. `"feature/auth"`).
-    /// Las carpetas arrancan desplegadas.
-    pub(crate) collapsed_branch_folders: HashSet<String>,
-    /// Carpetas plegadas en Remotes, por `(remoto, ruta)`.
-    pub(crate) collapsed_remote_branch_folders: HashSet<(String, String)>,
-    /// Remotos plegados en Remotes, por nombre. Arrancan desplegados.
-    pub(crate) collapsed_remotes: HashSet<String>,
+    /// Carpetas plegadas de Branches y Remotes, y remotos enteros. Arrancan
+    /// desplegadas, salvo las que el repositorio dejó guardadas.
+    pub(crate) collapsed_folders: CollapsedFolders,
+    /// Ya llegaron los ajustes guardados: desde entonces los plegados se
+    /// guardan.
+    pub(crate) saved_folders_loaded: bool,
     branch_folder_version: u64,
     remote_folder_version: u64,
     branch_rows_cache: Option<BranchRowsCache>,
@@ -640,9 +640,8 @@ impl Sidebar {
             render_key,
             renders: 0,
             filter_cache: None,
-            collapsed_branch_folders: HashSet::new(),
-            collapsed_remote_branch_folders: HashSet::new(),
-            collapsed_remotes: HashSet::new(),
+            collapsed_folders: CollapsedFolders::default(),
+            saved_folders_loaded: false,
             branch_folder_version: 0,
             remote_folder_version: 0,
             branch_rows_cache: None,
@@ -669,8 +668,14 @@ impl Sidebar {
         let sections = model.update(cx, |model, cx| model.load_sidebar_sections(cx));
         cx.spawn(async move |this, cx| {
             sections.await;
-            this.update(cx, |this, cx| this.load_expanded_sections(cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                // El repositorio pudo activarse antes de que llegaran los
+                // ajustes: sus carpetas guardadas se leen también aquí.
+                this.saved_folders_loaded = true;
+                this.restore_collapsed_folders(cx);
+                this.load_expanded_sections(cx)
+            })
+            .ok();
         })
         .detach();
 
@@ -910,7 +915,7 @@ impl Sidebar {
             }
             _ => {
                 let rows: Rc<[BranchTreeRow<usize>]> = flatten_branch_tree(&branch_tree, |path| {
-                    filter_active || !self.collapsed_branch_folders.contains(path)
+                    filter_active || !self.collapsed_folders.has_branch(path)
                 })
                 .into();
                 self.branch_rows_cache = Some(BranchRowsCache {
@@ -939,7 +944,7 @@ impl Sidebar {
                     .enumerate()
                 {
                     let remote_name = remote.name.as_str();
-                    let expanded = !self.collapsed_remotes.contains(remote_name);
+                    let expanded = !self.collapsed_folders.has_remote(remote_name);
                     rows.push(RemoteRow::Remote {
                         remote: remote_ix,
                         expanded,
@@ -947,10 +952,8 @@ impl Sidebar {
                     if !expanded {
                         continue;
                     }
-                    let collapsed = &self.collapsed_remote_branch_folders;
                     let flat = flatten_branch_tree(tree, |path| {
-                        collapsed.is_empty()
-                            || !collapsed.contains(&(remote_name.to_string(), path.to_string()))
+                        !self.collapsed_folders.has_remote_branch(remote_name, path)
                     });
                     for item in flat {
                         match item {
@@ -1054,15 +1057,23 @@ impl Sidebar {
     /// Vuelve a recoger del modelo lo que se pinta fuera de los datos. Para
     /// cambios que el modelo no avisa (el ancho a cada píxel de un arrastre
     /// del divisor). Devuelve si cambió.
-    pub(crate) fn sync_render_key(&mut self, cx: &App) -> bool {
+    pub(crate) fn sync_render_key(&mut self, cx: &mut Context<Self>) -> bool {
         let key = RenderKey::read(self.model.read(cx));
         if self.render_key == key {
             return false;
         }
-        let branch_changed = self.render_key.current_branch != key.current_branch;
-        self.render_key = key;
-        if branch_changed && let Some(current) = self.render_key.current_branch.clone() {
-            self.expand_branch_ancestors(&current);
+        let previous = std::mem::replace(&mut self.render_key, key);
+        // Solo es un checkout un HEAD que cambia dentro del mismo repositorio.
+        // El primero que llega es aquel con el que arranca: se respetan sus
+        // carpetas plegadas.
+        let checkout = previous.repo_id == self.render_key.repo_id
+            && previous.current_branch.is_some()
+            && previous.current_branch != self.render_key.current_branch;
+        if checkout
+            && let Some(current) = self.render_key.current_branch.clone()
+            && self.expand_branch_ancestors(&current)
+        {
+            self.persist_collapsed_folders(cx);
         }
         true
     }
@@ -1167,13 +1178,8 @@ impl Sidebar {
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.panel_mode = PanelMode::Repository;
         self.dragged_branch = None;
-        self.collapsed_branch_folders.clear();
-        self.collapsed_remote_branch_folders.clear();
-        self.collapsed_remotes.clear();
-        self.branch_folder_version = self.branch_folder_version.wrapping_add(1);
-        self.remote_folder_version = self.remote_folder_version.wrapping_add(1);
-        self.branch_rows_cache = None;
-        self.remote_rows_cache = None;
+        // Las carpetas, como las dejó este repositorio (guardadas).
+        self.restore_collapsed_folders(cx);
         // Una navegación en vuelo era del repositorio anterior.
         self.navigate_token += 1;
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
@@ -1255,9 +1261,9 @@ impl Sidebar {
         let Some(repo) = self.active_repo(cx) else {
             return;
         };
-        let sections = self.model.read(cx).sidebar_sections().clone();
+        let remotes_expanded = self.model.read(cx).sidebar_sections().remotes;
         let request = SyncRequest::new()
-            .remotes(sections.remotes)
+            .remotes(remotes_expanded)
             .tags(true)
             .stashes(true)
             .submodules(true);
@@ -1312,35 +1318,48 @@ impl Sidebar {
         flows::ensure_loaded(&self.model, &repo.id, request, cx);
     }
 
-    /// Pliega o despliega una carpeta de ramas locales (por su ruta completa).
-    pub(crate) fn toggle_branch_folder(&mut self, path: &str, cx: &mut Context<Self>) {
-        if !self.collapsed_branch_folders.remove(path) {
-            self.collapsed_branch_folders.insert(path.to_string());
-        }
+    /// Pliega o despliega una carpeta de ramas locales (por su ruta completa) y
+    /// lo guarda para el repositorio.
+    #[doc(hidden)]
+    pub fn toggle_branch_folder(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.collapsed_folders.toggle_branch(path);
         self.branch_folder_version = self.branch_folder_version.wrapping_add(1);
+        self.persist_collapsed_folders(cx);
         cx.notify();
     }
 
-    /// Pliega o despliega una carpeta de ramas dentro de un remoto.
+    /// Pliega o despliega una carpeta de ramas dentro de un remoto y lo guarda
+    /// para el repositorio.
     pub(crate) fn toggle_remote_branch_folder(
         &mut self,
         remote: &str,
         path: &str,
         cx: &mut Context<Self>,
     ) {
-        let key = (remote.to_string(), path.to_string());
-        if !self.collapsed_remote_branch_folders.remove(&key) {
-            self.collapsed_remote_branch_folders.insert(key);
-        }
+        self.collapsed_folders.toggle_remote_branch(remote, path);
         self.remote_folder_version = self.remote_folder_version.wrapping_add(1);
+        self.persist_collapsed_folders(cx);
         cx.notify();
     }
 
-    /// Pliega o despliega un remoto entero (sus ramas y carpetas).
+    /// Pliega o despliega un remoto entero (sus ramas y carpetas) y lo guarda
+    /// para el repositorio.
     pub(crate) fn toggle_remote(&mut self, remote: &str, cx: &mut Context<Self>) {
-        if !self.collapsed_remotes.remove(remote) {
-            self.collapsed_remotes.insert(remote.to_string());
-        }
+        self.collapsed_folders.toggle_remote(remote);
+        self.remote_folder_version = self.remote_folder_version.wrapping_add(1);
+        self.persist_collapsed_folders(cx);
+        cx.notify();
+    }
+
+    /// Sustituye las carpetas plegadas; se recalculan las filas de los dos
+    /// árboles.
+    pub(crate) fn set_collapsed_folders(
+        &mut self,
+        folders: CollapsedFolders,
+        cx: &mut Context<Self>,
+    ) {
+        self.collapsed_folders = folders;
+        self.branch_folder_version = self.branch_folder_version.wrapping_add(1);
         self.remote_folder_version = self.remote_folder_version.wrapping_add(1);
         cx.notify();
     }
@@ -1350,7 +1369,7 @@ impl Sidebar {
     fn expand_branch_ancestors(&mut self, branch_name: &str) -> bool {
         let mut changed = false;
         for ancestor in branch_ancestor_folders(branch_name) {
-            if self.collapsed_branch_folders.remove(&ancestor) {
+            if self.collapsed_folders.expand_branch(&ancestor) {
                 changed = true;
             }
         }

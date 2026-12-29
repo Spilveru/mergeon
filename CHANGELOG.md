@@ -5,6 +5,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+### Corregido
+
+- **Las carpetas plegadas de la barra lateral se recuerdan:** las carpetas de *Branches* y *Remotes*, y los remotos plegados enteros, volvían a desplegarse al cambiar de pestaña o reabrir la aplicación. Ahora cada repositorio las conserva como las dejaste; un checkout sigue desplegando la carpeta de la rama.
+
 ## [0.23.1] — 2026-12-29
 
 ### Corregido

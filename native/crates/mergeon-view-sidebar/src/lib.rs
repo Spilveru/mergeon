@@ -14,6 +14,7 @@
 //! ```
 
 mod actions;
+mod collapsed_folders;
 pub mod dialogs;
 mod flows;
 pub mod logic;

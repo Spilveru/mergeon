@@ -3018,17 +3018,9 @@ async fn unrelated_model_notifications_do_not_repaint_the_sidebar(cx: &mut TestA
 // Subcarpetas de ramas
 // ---------------------------------------------------------------------------
 
-fn repo_with_nested_branches() -> TestRepo {
-    let repo = TestRepo::new();
-    repo.git(&["branch", "feature/login"]);
-    repo.git(&["branch", "feature/auth/oauth"]);
-    repo.git(&["branch", "fix/bug"]);
-    repo
-}
-
 #[gpui_kit::test]
 async fn groups_local_branches_into_collapsible_folders(cx: &mut TestAppContext) {
-    let repo = repo_with_nested_branches();
+    let repo = TestRepo::with_nested_branches();
     let h = Harness::open(&repo, cx).await;
 
     // Todas las carpetas arrancan desplegadas con sus ramas visibles.
@@ -3078,7 +3070,7 @@ async fn groups_local_branches_into_collapsible_folders(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 async fn branch_filter_auto_expands_collapsed_folders_with_matches(cx: &mut TestAppContext) {
-    let repo = repo_with_nested_branches();
+    let repo = TestRepo::with_nested_branches();
     let h = Harness::open(&repo, cx).await;
 
     h.click(cx, "branch-folder:feature");
@@ -3103,7 +3095,7 @@ async fn branch_filter_auto_expands_collapsed_folders_with_matches(cx: &mut Test
 
 #[gpui_kit::test]
 async fn checking_out_a_branch_inside_a_collapsed_folder_reveals_it(cx: &mut TestAppContext) {
-    let repo = repo_with_nested_branches();
+    let repo = TestRepo::with_nested_branches();
     let h = Harness::open(&repo, cx).await;
 
     h.click(cx, "branch-folder:feature/auth");
