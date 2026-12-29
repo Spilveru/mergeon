@@ -502,6 +502,7 @@ async fn keeps_the_created_commit_when_push_after_commit_fails(cx: &mut TestAppC
     app.settle(cx, &view);
 
     type_message(&app, cx, "Ship it");
+    app.click(cx, "amend-last-commit");
     app.click(cx, "push-after-commit");
     app.click(cx, "commit");
     app.wait_until(cx, "the push failure", |_| {
@@ -530,6 +531,8 @@ async fn keeps_the_created_commit_when_push_after_commit_fails(cx: &mut TestAppC
         view.read_with(cx, |view, cx| view.commit_message(cx).to_string()),
         ""
     );
+    // El commit ya se enmendó, aunque no se haya subido.
+    assert!(!view.read_with(cx, |view, _| view.is_amend()));
 }
 
 #[gpui_kit::test]
@@ -605,6 +608,99 @@ async fn an_amend_starts_from_the_head_commit_message(cx: &mut TestAppContext) {
             && app.events.borrow().len() == 1
     });
     assert_eq!(repo.git(&["rev-list", "--count", "HEAD"]), "2");
+}
+
+// Enmendar es para un solo commit: al terminar, la casilla se desmarca y el
+// siguiente crea uno nuevo en vez de reescribir otra vez el último (#45).
+#[gpui_kit::test]
+async fn an_amend_lasts_for_a_single_commit(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let repo = TestRepo::new();
+    repo.commit_file("src/a.js", "a\n", "Add a");
+    let before: u32 = repo.git(&["rev-list", "--count", "HEAD"]).parse().unwrap();
+    repo.write("src/a.js", "b\n");
+    repo.git(&["add", "src/a.js"]);
+    let repo_id = app.open(&repo, cx).await;
+    let path = app.repo_path(cx, &repo_id);
+    let view = app.mount(cx, &repo_id, ChangesMode::List);
+    app.wait_until(cx, "the amend checkbox", |cx| {
+        app.exists(cx, "amend-last-commit")
+    });
+
+    type_message(&app, cx, "Add b");
+    app.click(cx, "amend-last-commit");
+    app.click(cx, "commit");
+    app.wait_until(cx, "the amend", |cx| {
+        view.read_with(cx, |view, _| view.busy_action().is_none()) && app.events.borrow().len() == 1
+    });
+    app.settle(cx, &view);
+
+    assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "Add b");
+    assert!(!view.read_with(cx, |view, _| view.is_amend()));
+    assert_eq!(app.label(cx, "commit-action").as_deref(), Some("Commit"));
+    assert_eq!(commit_parts(&view, cx), (String::new(), String::new()));
+    // El mensaje ya usado tampoco vuelve al reabrir el repositorio.
+    assert_eq!(
+        app.model
+            .read_with(cx, |model, _| model.commit_draft(&path)),
+        ""
+    );
+
+    repo.write("src/c.js", "c\n");
+    repo.git(&["add", "src/c.js"]);
+    app.model
+        .update(cx, |model, cx| {
+            model.sync_repository_read_model(
+                repo_id.as_str(),
+                mergeon_app::SyncRequest::new().status(true),
+                cx,
+            )
+        })
+        .await;
+    app.settle(cx, &view);
+    type_message(&app, cx, "Add c");
+    app.click(cx, "commit");
+    app.wait_until(cx, "the next commit", |cx| {
+        view.read_with(cx, |view, _| view.busy_action().is_none()) && app.events.borrow().len() == 2
+    });
+
+    assert_eq!(repo.git(&["log", "-2", "--format=%s"]), "Add c\nAdd b");
+    let after: u32 = repo.git(&["rev-list", "--count", "HEAD"]).parse().unwrap();
+    assert_eq!(after, before + 1);
+}
+
+// Si git rechaza el commit no se ha enmendado nada: la casilla y el mensaje
+// siguen ahí para reintentarlo.
+#[gpui_kit::test]
+async fn a_failed_amend_stays_ready_to_retry(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let repo = TestRepo::new();
+    let head = repo.head();
+    let hook = repo.path.join(".git/hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\necho rejected >&2\nexit 1\n").expect("hook");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let repo_id = app.open(&repo, cx).await;
+    let view = app.mount(cx, &repo_id, ChangesMode::List);
+    app.wait_until(cx, "the amend checkbox", |cx| {
+        app.exists(cx, "amend-last-commit")
+    });
+
+    type_message(&app, cx, "Better subject");
+    app.click(cx, "amend-last-commit");
+    app.click_now(cx, "commit");
+    assert!(view.read_with(cx, |view, _| view.busy_action().is_some()));
+    app.wait_until(cx, "the failure", |cx| {
+        view.read_with(cx, |view, _| view.busy_action().is_none())
+    });
+    app.settle(cx, &view);
+
+    assert_eq!(repo.head(), head);
+    assert!(view.read_with(cx, |view, _| view.is_amend()));
+    assert_eq!(commit_parts(&view, cx).0, "Better subject");
 }
 
 // ---------------------------------------------------------------------------

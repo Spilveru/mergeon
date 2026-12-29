@@ -146,10 +146,11 @@ preparar no salta al preparado); si desaparece, la selección se vacía.
   cuerpo se rellenan con la plantilla sin sus líneas `#`
   (`logic::commit_template_message`). Nunca pisa un borrador ni lo que se
   escriba mientras se lee; no se guarda como borrador. Tras un commit la caja
-  vuelve a la plantilla, y con la plantilla sin tocar "Amend last commit"
-  parte del mensaje de HEAD como con la caja vacía. No se cachea toda la
-  sesión: al abrir la vista, al volver a "Local Changes", tras un commit y
-  al quedar la caja vacía se relee en un hilo de fondo
+  vuelve a la plantilla, el borrador guardado se vacía y "Amend last commit" se
+  desmarca (si el commit falla, nada de eso cambia). Con la plantilla sin
+  tocar, "Amend last commit" parte del mensaje de HEAD como con la caja vacía.
+  No se cachea toda la sesión: al abrir la vista, al volver a "Local Changes",
+  tras un commit y al quedar la caja vacía se relee en un hilo de fondo
   (`mergeon_git_query::read_commit_template_if_changed`: un `git config` y la
   fecha y el tamaño del archivo; el archivo solo se lee si cambió). Si la
   plantilla cambió o se quitó y la caja está vacía o con la plantilla anterior
