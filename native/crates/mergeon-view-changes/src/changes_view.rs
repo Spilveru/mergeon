@@ -2782,9 +2782,17 @@ impl ChangesView {
             }
 
             this.update_in(cx, |this, window, cx| {
+                // Enmendar vale para un commit: si la casilla siguiera marcada,
+                // el siguiente reescribiría este en vez de crear uno nuevo.
+                this.amend = false;
                 // Como git: el siguiente commit vuelve a partir de la plantilla
                 // (y se mira si sigue siendo la misma).
                 this.fill_with_template(window, cx);
+                // Vaciar la caja desde aquí no avisa como al escribir: sin esto
+                // el mensaje ya usado volvería al reabrir el repositorio.
+                this.model.update(cx, |model, cx| {
+                    model.set_commit_draft(&repo_path, "", cx);
+                });
                 this.refresh_commit_template(cx);
                 cx.emit(ChangesViewEvent::CommitCreated {
                     result: Box::new(commit_result),
