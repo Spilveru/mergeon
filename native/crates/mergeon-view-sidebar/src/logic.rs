@@ -587,6 +587,7 @@ mod tests {
             upstream: None,
             has_tracking: false,
             upstream_set: false,
+            upstream_gone: false,
             ahead: 0,
             behind: 0,
         }

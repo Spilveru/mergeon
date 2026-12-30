@@ -17,6 +17,7 @@ use gpui_kit::{
 use mergeon_app::AppModel;
 use mergeon_model::format::now_epoch_ms;
 use mergeon_model::operations_log::OperationsLog;
+use mergeon_model::repository_read_model::upstream_gone_message;
 use mergeon_ui::style::text;
 use mergeon_ui::{ActivePaletteExt as _, IconTone, Lucide};
 
@@ -130,6 +131,8 @@ fn last_remote_syncs<'a>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StatusLine {
     upstream: Option<String>,
+    /// El upstream está configurado pero su rama ya no existe.
+    upstream_gone: bool,
     fetched: Option<String>,
 }
 
@@ -258,6 +261,7 @@ impl StatusBarView {
             upstream: branch_entry
                 .and_then(|entry| entry.upstream.clone())
                 .filter(|upstream| !upstream.is_empty()),
+            upstream_gone: branch_entry.is_some_and(|entry| entry.upstream_gone),
             fetched: self
                 .remote_synced_at(&repository.path)
                 .map(|at| fetched_ago_label(now_epoch_ms(), at)),
@@ -292,7 +296,12 @@ impl Render for StatusBarView {
         // Lo leído al avisar el modelo (o el reloj del "fetched ago"): pintar
         // no lee el modelo, que repintaría la ventana con cada aviso suyo.
         let line = self.shown.clone();
-        let Some(StatusLine { upstream, fetched }) = line else {
+        let Some(StatusLine {
+            upstream,
+            upstream_gone,
+            fetched,
+        }) = line
+        else {
             return div().into_any_element();
         };
 
@@ -316,10 +325,23 @@ impl Render for StatusBarView {
             .text_color(palette.text_3)
             .whitespace_nowrap()
             .when_some(upstream, |bar, upstream| {
+                let (id, icon, tooltip) = if upstream_gone {
+                    (
+                        "status-upstream-gone",
+                        Lucide::CloudOff,
+                        upstream_gone_message(&upstream),
+                    )
+                } else {
+                    (
+                        "status-upstream",
+                        Lucide::Globe,
+                        "Upstream of the current branch".to_string(),
+                    )
+                };
                 let upstream = SharedString::from(upstream);
                 bar.child(
                     div()
-                        .id("status-upstream")
+                        .id(id)
                         .test_support()
                         .aria_label(upstream.clone())
                         .flex()
@@ -327,12 +349,8 @@ impl Render for StatusBarView {
                         .items_center()
                         .gap(px(4.))
                         .px(px(4.))
-                        .tooltip(mergeon_ui::tooltip("Upstream of the current branch"))
-                        .child(
-                            mergeon_ui::icon(Lucide::Globe)
-                                .size(px(12.))
-                                .tone(IconTone::Muted),
-                        )
+                        .tooltip(mergeon_ui::tooltip(tooltip))
+                        .child(mergeon_ui::icon(icon).size(px(12.)).tone(IconTone::Muted))
                         .child(upstream),
                 )
             })

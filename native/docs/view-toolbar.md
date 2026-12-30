@@ -176,9 +176,10 @@ y etiqueta accesible (`aria_label`), que es lo que consultan los tests:
   `toolbar-head`, `toolbar-pull-count`, `toolbar-push-count`,
   `toolbar-search`. El nombre del repositorio y la ventaja/retraso de la rama
   ya no se repiten (están en la pestaña y en las insignias de Pull/Push).
-- Barra de estado: `status-bar`, `status-upstream`, `status-fetched` (clic:
-  Fetch), `status-pull-request`, `status-history`. Sin repositorio, rama ni
-  versión de git (ya están a la vista o en About).
+- Barra de estado: `status-bar`, `status-upstream` (o
+  `status-upstream-gone`, con una nube tachada, si su rama ya no existe),
+  `status-fetched` (clic: Fetch), `status-pull-request`, `status-history`. Sin
+  repositorio, rama ni versión de git (ya están a la vista o en About).
 - Actividad: `operation-indicator`, `operation-popover`, `mutation-queue`,
   `queue-row-<operationId>`, `queue-cancel-<operationId>`,
   `queue-remove-<operationId>`.

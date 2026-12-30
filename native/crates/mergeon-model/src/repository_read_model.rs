@@ -11,6 +11,7 @@ pub struct BranchInfo {
     pub tracking: Option<String>,
     pub ahead: u32,
     pub behind: u32,
+    pub upstream_gone: bool,
 }
 
 /// Resultado de `git:getBranches` (lo que de él se usa aquí). Los nombres de
@@ -46,8 +47,16 @@ pub struct BranchItem {
     /// leía como verdadero/falso.)
     pub has_tracking: bool,
     pub upstream_set: bool,
+    /// El upstream configurado ya no existe en el remoto.
+    pub upstream_gone: bool,
     pub ahead: u32,
     pub behind: u32,
+}
+
+/// Tooltip de un upstream que ya no existe. No afirma que se borrara: tras
+/// clonar un repositorio vacío git da el mismo estado hasta el primer push.
+pub fn upstream_gone_message(upstream: &str) -> String {
+    format!("Upstream '{upstream}' not found (deleted or never pushed)")
 }
 
 pub fn build_branch_items(branch_data: &BranchData) -> Vec<BranchItem> {
@@ -79,6 +88,8 @@ pub fn build_branch_items(branch_data: &BranchData) -> Vec<BranchItem> {
                 upstream: tracking.map(str::to_string),
                 has_tracking: tracking.is_some() || has_remote,
                 upstream_set: tracking.is_some(),
+                upstream_gone: tracking.is_some()
+                    && branch_info.is_some_and(|info| info.upstream_gone),
                 ahead: branch_info.map_or(0, |info| info.ahead),
                 behind: branch_info.map_or(0, |info| info.behind),
             }
@@ -218,6 +229,7 @@ mod tests {
                 upstream: Some("origin/main".to_string()),
                 has_tracking: true,
                 upstream_set: true,
+                upstream_gone: false,
                 ahead: 2,
                 behind: 1,
             }
@@ -238,6 +250,33 @@ mod tests {
         assert!(items[3].has_tracking);
         assert_eq!((items[3].ahead, items[3].behind), (0, 0));
         assert!(items.iter().all(|item| !item.is_remote));
+    }
+
+    #[test]
+    fn marks_a_branch_whose_upstream_is_gone() {
+        let data: BranchData = serde_json::from_value(serde_json::json!({
+            "current": "main",
+            "all": ["stale", "remotes/fork/stale"],
+            "branches": {
+                "stale": { "tracking": "origin/stale", "upstreamGone": true }
+            }
+        }))
+        .unwrap();
+
+        let items = build_branch_items(&data);
+
+        assert!(items[0].upstream_gone);
+        // Sigue configurado: push y "Set Upstream" dependen de ello.
+        assert!(items[0].upstream_set && items[0].has_tracking);
+        assert_eq!(items[0].upstream.as_deref(), Some("origin/stale"));
+    }
+
+    #[test]
+    fn the_gone_upstream_message_names_the_upstream_and_both_causes() {
+        assert_eq!(
+            upstream_gone_message("origin/stale"),
+            "Upstream 'origin/stale' not found (deleted or never pushed)"
+        );
     }
 
     #[test]
@@ -331,6 +370,7 @@ mod tests {
                 "upstream": null,
                 "hasTracking": true,
                 "upstreamSet": false,
+                "upstreamGone": false,
                 "ahead": 0,
                 "behind": 0
             })

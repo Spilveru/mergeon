@@ -307,7 +307,12 @@ pub fn local_branch_menu(
                 Lucide::Download,
                 SidebarCommand::PullBranch(name.clone()),
             )
-            .disabled(!can_run_tracking_actions || !can_mutate_branch || is_running("pull")),
+            .disabled(
+                !can_run_tracking_actions
+                    || branch.upstream_gone
+                    || !can_mutate_branch
+                    || is_running("pull"),
+            ),
         );
         let remote_name = tracking_parts
             .as_ref()
@@ -375,6 +380,13 @@ pub fn local_branch_menu(
 
     items.push(MenuEntry::Separator);
     match &tracking_reference {
+        // Sin "Set Upstream": el backend no lo cambia mientras haya uno configurado.
+        Some(tracking_reference) if branch.upstream_gone => {
+            items.push(MenuEntry::info(
+                format!("Upstream gone: {tracking_reference}"),
+                Lucide::Unlink2,
+            ));
+        }
         Some(tracking_reference) if branch.upstream_set => {
             items.push(MenuEntry::info(
                 format!("Tracking: {tracking_reference}"),
@@ -716,6 +728,7 @@ mod tests {
             upstream: None,
             has_tracking: false,
             upstream_set: false,
+            upstream_gone: false,
             ahead: 0,
             behind: 0,
         }
@@ -837,6 +850,23 @@ mod tests {
         assert!(!entry(&menu, "Push 'main' to 'origin'").is_disabled());
         assert!(entry(&menu, "Tracking: origin/main").is_disabled());
         assert!(!entry(&menu, "New Tag...").is_disabled());
+    }
+
+    #[test]
+    fn a_gone_upstream_can_be_pushed_again_but_not_pulled() {
+        let mut repo = repo();
+        repo.branches[0].upstream_gone = true;
+        let menu = local_branch_menu(&repo, &repo.branches[0], IDLE);
+
+        assert!(entry(&menu, "Pull 'origin/main'").is_disabled());
+        assert!(entry(&menu, "Fast-Forward to 'origin/main'").is_disabled());
+        assert!(!entry(&menu, "Push 'main' to 'origin'").is_disabled());
+        assert!(entry(&menu, "Upstream gone: origin/main").is_disabled());
+        assert!(
+            !labels(&menu)
+                .iter()
+                .any(|label| label.starts_with("Tracking:"))
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@ use gpui_kit::{
 use mergeon_backend::Submodule;
 use mergeon_git_query::SubmoduleState;
 use mergeon_model::branch_tree::BranchTreeRow;
+use mergeon_model::repository_read_model::upstream_gone_message;
 use mergeon_ui::menu::{MenuItem, MenuTriggerExt as _};
 use mergeon_ui::theme::with_alpha;
 use mergeon_ui::{ActivePaletteExt as _, AppIcon, IconTone, Lucide, MergeonStyled as _, Radius};
@@ -222,6 +223,20 @@ impl Sidebar {
             .child(name.to_string())
     }
 
+    /// Ícono de estado junto al nombre de una rama.
+    fn branch_marker(
+        id: SharedString,
+        icon: Lucide,
+        tone: IconTone,
+    ) -> impl IntoElement + StatefulInteractiveElement + Styled {
+        div()
+            .id(id)
+            .test_support()
+            .flex()
+            .flex_shrink_0()
+            .child(mergeon_ui::icon(icon).size(px(12.)).tone(tone))
+    }
+
     /// Clic: ver el tip de la rama en el historial. Doble clic: checkout.
     fn branch_click_listener(
         branch_name: &str,
@@ -391,6 +406,7 @@ impl Sidebar {
         let indent = branch_indent_rems(depth);
         let tooltip =
             (depth > 0).then(|| format!("{name} · Click to view · Double-click to checkout"));
+        let gone_upstream = branch.upstream.as_deref().filter(|_| branch.upstream_gone);
         let sidebar = cx.entity().downgrade();
 
         self.branch_row(
@@ -473,30 +489,38 @@ impl Sidebar {
                 .items_center()
                 .gap(rems(0.35))
                 .child(Self::branch_name(label, branch.active))
-                .when(branch.has_tracking, |this| {
+                // El upstream sigue configurado pero su rama ya no está.
+                .when_some(gone_upstream, |this, upstream| {
                     this.child(
-                        mergeon_ui::icon(Lucide::Cloud)
-                            .size(px(12.))
-                            .tone(IconTone::Active)
-                            .opacity(0.8),
+                        Self::branch_marker(
+                            row_id("branch-upstream-gone", &name),
+                            Lucide::CloudOff,
+                            IconTone::Muted,
+                        )
+                        .tooltip(mergeon_ui::tooltip(upstream_gone_message(upstream))),
+                    )
+                })
+                .when(branch.has_tracking && !branch.upstream_gone, |this| {
+                    this.child(
+                        Self::branch_marker(
+                            row_id("branch-upstream", &name),
+                            Lucide::Cloud,
+                            IconTone::Active,
+                        )
+                        .opacity(0.8),
                     )
                 })
                 // Desprotegida en otro worktree (no se puede hacer checkout aquí).
                 .when_some(self.branch_worktree(&name), |this, path| {
                     this.child(
-                        div()
-                            .id(row_id("branch-worktree", &name))
-                            .test_support()
-                            .flex()
-                            .flex_shrink_0()
-                            .child(
-                                mergeon_ui::icon(Lucide::FolderGit2)
-                                    .size(px(12.))
-                                    .tone(IconTone::Muted),
-                            )
-                            .tooltip(mergeon_ui::tooltip(format!(
-                                "Checked out in the worktree at {path}"
-                            ))),
+                        Self::branch_marker(
+                            row_id("branch-worktree", &name),
+                            Lucide::FolderGit2,
+                            IconTone::Muted,
+                        )
+                        .tooltip(mergeon_ui::tooltip(format!(
+                            "Checked out in the worktree at {path}"
+                        ))),
                     )
                 }),
         )

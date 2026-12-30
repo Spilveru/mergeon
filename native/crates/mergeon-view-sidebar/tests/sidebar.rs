@@ -563,6 +563,105 @@ async fn a_branch_published_on_another_remote_is_tracked_there(cx: &mut TestAppC
     );
 }
 
+/// `feature` publicada en `origin` y con upstream. Devuelve la ruta de `origin`.
+fn publish_feature(repo: &TestRepo) -> std::path::PathBuf {
+    let origin = repo.publish_to_origin();
+    repo.git(&["push", "-u", "origin", "feature"]);
+    origin
+}
+
+/// Alguien borra `branch` en `origin` y aquí se hace fetch: su upstream queda
+/// `[gone]`.
+fn delete_on_origin(repo: &TestRepo, origin: &std::path::Path, branch: &str) {
+    support::git_in(
+        origin,
+        &["update-ref", "-d", &format!("refs/heads/{branch}")],
+    );
+    repo.git(&["fetch", "--prune", "origin"]);
+}
+
+#[gpui_kit::test]
+async fn marks_a_branch_whose_upstream_was_deleted_on_the_remote(cx: &mut TestAppContext) {
+    let repo = TestRepo::with_feature();
+    let origin = publish_feature(&repo);
+    let h = Harness::open(&repo, cx).await;
+    assert!(h.exists(cx, "branch-upstream:feature"));
+    assert!(!h.exists(cx, "branch-upstream-gone:feature"));
+
+    delete_on_origin(&repo, &origin, "feature");
+    h.click(cx, "sidebar-refresh");
+    h.wait_repo(cx, "the upstream to be gone", |repository| {
+        repository
+            .branches
+            .iter()
+            .any(|branch| branch.name == "feature" && branch.upstream_gone)
+    });
+    h.settle(cx);
+
+    assert!(h.exists(cx, "branch-upstream-gone:feature"));
+    assert!(!h.exists(cx, "branch-upstream:feature"));
+    assert!(h.exists(cx, "branch-upstream:main"));
+    assert!(!h.exists(cx, "branch-upstream-gone:main"));
+}
+
+#[gpui_kit::test]
+async fn a_branch_that_was_never_published_has_no_cloud(cx: &mut TestAppContext) {
+    let repo = TestRepo::with_feature();
+    repo.publish_to_origin();
+    let h = Harness::open(&repo, cx).await;
+
+    assert!(h.exists(cx, "branch:feature"));
+    assert!(!h.exists(cx, "branch-upstream:feature"));
+    assert!(!h.exists(cx, "branch-upstream-gone:feature"));
+}
+
+#[gpui_kit::test]
+async fn pushing_a_branch_with_a_gone_upstream_restores_it(cx: &mut TestAppContext) {
+    let repo = TestRepo::new();
+    let origin = repo.publish_to_origin();
+    delete_on_origin(&repo, &origin, "main");
+    let h = Harness::open(&repo, cx).await;
+    assert!(h.exists(cx, "branch-upstream-gone:main"));
+
+    let entries = h
+        .sidebar
+        .read_with(cx, |sidebar, cx| sidebar.local_branch_menu("main", cx));
+    h.choose_menu_entry(cx, "branch:main", &entries, "Push 'main' to 'origin'");
+    h.wait_repo(cx, "the upstream to be back", |repository| {
+        !repository.branches[0].upstream_gone
+    });
+    h.settle(cx);
+
+    assert!(!h.exists(cx, "branch-upstream-gone:main"));
+    assert!(h.exists(cx, "branch-upstream:main"));
+    assert_eq!(
+        support::git_in(&origin, &["rev-parse", "main"]).trim(),
+        repo.head()
+    );
+}
+
+/// Con el upstream borrado no queda copia remota que ofrecer borrar.
+#[gpui_kit::test]
+async fn deleting_a_branch_with_a_gone_upstream_does_not_offer_the_remote_copy(
+    cx: &mut TestAppContext,
+) {
+    let repo = TestRepo::with_feature();
+    let origin = publish_feature(&repo);
+    delete_on_origin(&repo, &origin, "feature");
+    let h = Harness::open(&repo, cx).await;
+    h.host.answer_confirm(false);
+
+    let entries = h
+        .sidebar
+        .read_with(cx, |sidebar, cx| sidebar.local_branch_menu("feature", cx));
+    h.choose_menu_entry(cx, "branch:feature", &entries, "Delete 'feature'...");
+    h.settle(cx);
+
+    assert!(h.host.option_confirms().is_empty());
+    assert_eq!(h.host.confirms().len(), 1);
+    assert!(repo.branches().contains(&"feature".to_string()));
+}
+
 #[gpui_kit::test]
 async fn does_not_refresh_sections_when_setup_tracking_is_already_configured(
     cx: &mut TestAppContext,
@@ -769,8 +868,7 @@ async fn renames_a_branch_and_keeps_its_star(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn deletes_a_branch_and_optionally_its_upstream(cx: &mut TestAppContext) {
     let repo = TestRepo::with_feature();
-    let origin = repo.publish_to_origin();
-    repo.git(&["push", "-u", "origin", "feature"]);
+    let origin = publish_feature(&repo);
     // Ya fusionada: git no se niega a borrarla.
     repo.git(&["merge", "feature"]);
     let h = Harness::open(&repo, cx).await;
