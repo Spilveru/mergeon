@@ -13,6 +13,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 - **Las carpetas plegadas de la barra lateral se recuerdan:** las carpetas de *Branches* y *Remotes*, y los remotos plegados enteros, volvían a desplegarse al cambiar de pestaña o reabrir la aplicación. Ahora cada repositorio las conserva como las dejaste; un checkout sigue desplegando la carpeta de la rama.
 
+### Seguridad
+
+- **`zbus` y `zvariant` actualizados en Linux:** otro programa de la misma sesión podía cortar la conexión de Mergeon con los servicios del escritorio o hacerle gastar mucha memoria (RUSTSEC-2026-0740 y RUSTSEC-2026-0741). El acceso al llavero todavía usa versiones sin arreglo publicado, pero abre una conexión nueva en cada uso.
+
 ## [0.23.1] — 2026-12-29
 
 ### Corregido
