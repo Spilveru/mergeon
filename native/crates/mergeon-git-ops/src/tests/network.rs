@@ -450,6 +450,26 @@ fn pull_reports_conflicts_with_the_repository_state() {
 }
 
 #[test]
+fn pulling_a_branch_deleted_on_the_remote_fails_without_touching_the_repository() {
+    let (_root, repo_path) = repository_behind_a_colleague("remote.txt", "remote change\n");
+    let before = head(&repo_path);
+
+    let result = pull_operation(
+        &repo_path,
+        &PullOptions {
+            branch: Some("deleted".to_string()),
+            ..Default::default()
+        },
+    );
+
+    assert!(!result.success);
+    assert_eq!(result.operation, Operation::Pull);
+    assert_eq!(result.code, Code::GitError);
+    assert_eq!(result.message, "couldn't find remote ref deleted");
+    assert_eq!(head(&repo_path), before);
+}
+
+#[test]
 fn returns_remote_not_found_when_pushing_without_origin() {
     let root = create_temp_root();
     let repo_path = root.path().join("repo");

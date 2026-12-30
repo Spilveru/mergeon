@@ -78,6 +78,7 @@ pub(crate) fn branch_data(overview: &BranchesOverview) -> BranchData {
                         tracking: branch.tracking.clone(),
                         ahead: branch.ahead,
                         behind: branch.behind,
+                        upstream_gone: branch.upstream_gone,
                     },
                 )
             })

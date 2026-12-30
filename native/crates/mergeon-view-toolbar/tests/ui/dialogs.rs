@@ -234,6 +234,35 @@ async fn pull_starts_from_the_upstream_of_the_current_branch(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+async fn pull_reports_an_upstream_deleted_on_the_remote(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let repo = TestRepo::new().with_origin();
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.git(&["push", "-q", "-u", "origin", "feature"]);
+    repo.git(&["push", "-q", "origin", "--delete", "feature"]);
+    let head = repo.head();
+    app.open(&repo, cx).await;
+    app.in_window(cx, |window, cx| {
+        open_pull_dialog(window, cx);
+    });
+
+    app.click(cx, "pull-submit");
+
+    app.wait_for(cx, "the pull to fail with the reason", |model| {
+        model.operations_log().entries.iter().any(|entry| {
+            entry.operation.as_deref() == Some("pull")
+                && entry.outcome.as_deref() == Some("failed")
+                && entry
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| message.contains("feature"))
+        })
+    });
+
+    assert_eq!(repo.head(), head);
+}
+
+#[gpui_kit::test]
 async fn pull_offers_to_stash_only_when_there_are_local_changes(cx: &mut TestAppContext) {
     let app = TestApp::new(cx);
     let repo = TestRepo::new().with_origin();

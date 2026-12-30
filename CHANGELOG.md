@@ -5,6 +5,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+### Añadido
+
+- **Se ve qué ramas perdieron su rama remota:** si la rama que sigue una rama local ya no está en el remoto, la barra lateral muestra una nube tachada en vez de la nube normal, y la barra de estado lo indica para la rama actual. El menú de la rama lo dice y desactiva *Pull*, y al borrarla ya no se propone borrar también la copia remota.
+
 ### Corregido
 
 - **Las carpetas plegadas de la barra lateral se recuerdan:** las carpetas de *Branches* y *Remotes*, y los remotos plegados enteros, volvían a desplegarse al cambiar de pestaña o reabrir la aplicación. Ahora cada repositorio las conserva como las dejaste; un checkout sigue desplegando la carpeta de la rama.

@@ -145,6 +145,7 @@ impl Sidebar {
                     upstream: None,
                     has_tracking: false,
                     upstream_set: false,
+                    upstream_gone: false,
                     ahead: 0,
                     behind: 0,
                 }),
@@ -263,7 +264,11 @@ impl Sidebar {
                 flows::rename_branch(&model, repo, name, cx).detach();
             }
             SidebarCommand::DeleteBranch(name) => {
-                let upstream = self.branch_upstream(&name, cx);
+                // Con el upstream borrado no queda copia remota que ofrecer borrar.
+                let gone = self
+                    .branch_or_stub(&name, cx)
+                    .is_some_and(|branch| branch.upstream_gone);
+                let upstream = self.branch_upstream(&name, cx).filter(|_| !gone);
                 cx.spawn(async move |_, cx| {
                     flows::delete_branch(model, repo, name, upstream, cx).await;
                 })

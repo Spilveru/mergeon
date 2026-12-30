@@ -45,6 +45,9 @@ pub struct Branch {
     pub tracking: Option<String>,
     pub ahead: u32,
     pub behind: u32,
+    /// El upstream configurado ya no existe. Un host remoto antiguo no lo manda.
+    #[serde(default)]
+    pub upstream_gone: bool,
 }
 
 /// Forma de `git:getBranches`: `{ current, all, branches }`.
@@ -301,6 +304,7 @@ pub fn get_branches(repo_path: &Path) -> QueryResult<BranchesOverview> {
                     tracking: ref_info.and_then(|info| info.upstream.clone()),
                     ahead: counted.map_or(0, |info| info.ahead),
                     behind: counted.map_or(0, |info| info.behind),
+                    upstream_gone: ref_info.is_some_and(|info| info.gone),
                     name: branch.name,
                     commit: branch.commit,
                     label: branch.label,
@@ -432,6 +436,7 @@ mod tests {
         assert_eq!(main.tracking.as_deref(), Some("origin/main"));
         assert_eq!(main.ahead, 1);
         assert_eq!(main.behind, 0);
+        assert!(!main.upstream_gone);
         assert!(main.current);
         assert_eq!(main.label, "[ahead 1] ahead commit");
         // Las remotas van en `all`, no en `branches`.
@@ -439,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_zero_when_the_upstream_is_gone() {
+    fn reports_a_gone_upstream_with_zero_counts() {
         let repo = TestRepo::new();
         repo.commit_file("file.txt", "base\n", "base");
         let remote = repo.add_bare_origin();
@@ -453,6 +458,7 @@ mod tests {
         let overview = get_branches(&repo.path).unwrap();
         let main = overview.branch("main").unwrap();
 
+        assert!(main.upstream_gone);
         assert_eq!(main.ahead, 0);
         assert_eq!(main.behind, 0);
         assert_eq!(main.tracking.as_deref(), Some("origin/main"));
@@ -470,6 +476,7 @@ mod tests {
         assert_eq!(feature.tracking, None);
         assert_eq!(feature.ahead, 0);
         assert_eq!(feature.behind, 0);
+        assert!(!feature.upstream_gone);
         assert!(!feature.current);
     }
 
@@ -539,7 +546,7 @@ mod tests {
         repo.git(&["branch", "feature/local"]);
 
         let overview = get_branches(&repo.path).unwrap();
-        let json = serde_json::to_value(&overview).unwrap();
+        let mut json = serde_json::to_value(&overview).unwrap();
 
         assert_eq!(json["current"], "main");
         assert_eq!(json["branches"]["main"]["current"], true);
@@ -549,10 +556,16 @@ mod tests {
             serde_json::Value::Null
         );
         assert_eq!(json["branches"]["feature/local"]["ahead"], 0);
+        assert_eq!(json["branches"]["main"]["upstreamGone"], false);
 
+        // Un `mergeon-watch` anterior no manda `upstreamGone`.
+        json["branches"]["main"]
+            .as_object_mut()
+            .unwrap()
+            .remove("upstreamGone");
         let back: BranchesOverview = serde_json::from_value(json).unwrap();
         assert_eq!(back.all, overview.all);
-        assert_eq!(back.branches.len(), overview.branches.len());
+        assert_eq!(back.branches, overview.branches);
     }
 
     #[test]

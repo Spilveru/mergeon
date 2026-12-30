@@ -537,10 +537,25 @@ async fn the_status_bar_only_shows_what_is_not_already_on_screen(cx: &mut TestAp
         app.label(cx, "status-upstream").as_deref(),
         Some("origin/main")
     );
+    assert!(!app.exists(cx, "status-upstream-gone"));
     // Nadie ha hablado con el remoto en esta sesión: no se inventa una hora.
     assert!(!app.exists(cx, "status-fetched"));
     // Sin historial que le dé la cáscara, no hay posición.
     assert!(!app.exists(cx, "status-history"));
+}
+
+#[gpui_kit::test]
+async fn the_status_bar_marks_a_gone_upstream(cx: &mut TestAppContext) {
+    let app = TestApp::new(cx);
+    let repo = TestRepo::new().with_origin();
+    repo.git(&["update-ref", "-d", "refs/remotes/origin/main"]);
+    app.open(&repo, cx).await;
+
+    assert_eq!(
+        app.label(cx, "status-upstream-gone").as_deref(),
+        Some("origin/main")
+    );
+    assert!(!app.exists(cx, "status-upstream"));
 }
 
 /// La rama de la barra es un botón: pide a la cáscara el selector de ramas.

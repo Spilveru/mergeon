@@ -159,6 +159,22 @@ así que un atajo o un menú de la cáscara puede lanzar la misma con `run_comma
 `command()`) o un separador; `menus::{local_branch_menu, remote_branch_menu, tag_menu,
 remote_menu}` las calculan a partir de un `OpenRepository` sin necesidad de vista.
 
+### Upstream de una rama local
+
+Junto al nombre de la rama:
+
+- **Nube**: tiene upstream, o algún remoto tiene una rama con su nombre.
+- **Nube tachada** (`branch-upstream-gone:<rama>`, `BranchItem::upstream_gone`): el
+  upstream sigue configurado pero su rama no existe (el `[gone]` de git). Se borró en
+  el remoto o, tras clonar un repositorio vacío, aún no se ha subido. El tooltip dice
+  cuál es.
+- **Nada**: ni upstream ni rama remota con su nombre.
+
+Sale de las refs locales, así que cambia después de un fetch (que ya usa `--prune`).
+Con la nube tachada el menú dice "Upstream gone: <upstream>", "Pull" va apagado y
+"Push" sigue disponible en la rama actual (vuelve a crear la rama remota), y "Delete"
+no ofrece borrar la copia remota.
+
 ### Búsqueda de commits con filtros
 
 El cuadro admite la sintaxis rápida (documentada en el tooltip del `?` junto al
