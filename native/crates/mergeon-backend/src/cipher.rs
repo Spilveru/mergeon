@@ -12,6 +12,7 @@
 //! ([`mergeon_store::StoreError::KeyringUnavailable`]) salvo consentimiento
 //! explícito vía [`KeychainCipher::set_allow_plaintext_fallback`].
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -70,7 +71,31 @@ pub trait MasterKeyStore: Send + Sync {
     fn save(&self, secret: &str) -> Result<(), KeyStoreError>;
 }
 
-/// La clave maestra en el llavero del sistema (crate `keyring`).
+/// El almacén del sistema. En Linux abre su propia conexión a D-Bus, así que se
+/// crea en cada uso: una conexión guardada dejaría de servir si el llavero se
+/// reinicia, y no habría reintento posible.
+fn system_store() -> keyring_core::Result<Arc<keyring_core::CredentialStore>> {
+    #[cfg(windows)]
+    let store = windows_native_keyring_store::Store::new()?;
+    #[cfg(target_os = "macos")]
+    let store = apple_native_keyring_store::keychain::Store::new()?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let store = zbus_secret_service_keyring_store::Store::new()?;
+    Ok(store)
+}
+
+/// La entrada de `service` y `account` en el llavero del sistema, con los mismos
+/// nombres con que la guardaba `keyring` 3 (hasta la 0.23.1).
+fn system_entry(service: &str, account: &str) -> keyring_core::Result<keyring_core::Entry> {
+    // En Secret Service, `keyring` 3 marcaba cada entrada con la colección.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let modifiers = Some(HashMap::from([("target", "default")]));
+    #[cfg(any(windows, target_os = "macos"))]
+    let modifiers: Option<HashMap<&str, &str>> = None;
+    system_store()?.build(service, account, modifiers.as_ref())
+}
+
+/// La clave maestra en el llavero del sistema.
 #[derive(Debug, Clone)]
 pub struct KeyringKeyStore {
     service: String,
@@ -90,8 +115,8 @@ impl KeyringKeyStore {
         Self::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
     }
 
-    fn entry(&self) -> Result<keyring::Entry, KeyStoreError> {
-        keyring::Entry::new(&self.service, &self.account)
+    fn entry(&self) -> Result<keyring_core::Entry, KeyStoreError> {
+        system_entry(&self.service, &self.account)
             .map_err(|error| KeyStoreError::new(error.to_string()))
     }
 }
@@ -100,7 +125,7 @@ impl MasterKeyStore for KeyringKeyStore {
     fn load(&self) -> Result<Option<String>, KeyStoreError> {
         match self.entry()?.get_password() {
             Ok(secret) => Ok(Some(secret)),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(error) => Err(KeyStoreError::new(error.to_string())),
         }
     }
@@ -586,7 +611,7 @@ mod tests {
     fn system_keyring_round_trip() {
         const SERVICE: &str = "Mergeon (test)";
         let cleanup = || {
-            if let Ok(entry) = keyring::Entry::new(SERVICE, KEYRING_ACCOUNT) {
+            if let Ok(entry) = system_entry(SERVICE, KEYRING_ACCOUNT) {
                 let _ = entry.delete_credential();
             }
         };
@@ -600,6 +625,15 @@ mod tests {
             eprintln!("system keyring not available: {:?}", store.load());
             return;
         }
+
+        // Sin la marca de `keyring` 3, una versión anterior no la encontraría.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!(
+            system_entry(SERVICE, KEYRING_ACCOUNT)
+                .and_then(|entry| entry.get_attributes())
+                .unwrap()["target"],
+            "default"
+        );
 
         let payload = cipher.encrypt("gho_token").unwrap();
         let restarted = KeychainCipher::with_store(store);
