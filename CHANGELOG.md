@@ -13,6 +13,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 - **«Restart» reinicia la aplicación al actualizar:** la versión nueva se instalaba, pero Mergeon seguía abierto con la anterior hasta cerrarlo a mano.
 
+### Seguridad
+
+- **`zbus` actualizado en Linux:** corrige un bloqueo que podía dejar sin respuesta a los servicios que una aplicación ofrece por D-Bus; Mergeon los usa para los lectores de pantalla (RUSTSEC-2026-0752).
+
 ## [0.24.0] — 2026-12-30
 
 ### Añadido
