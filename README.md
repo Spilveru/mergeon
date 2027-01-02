@@ -207,6 +207,10 @@ Mergeon currently vendors a snapshot of `gpui-pre 0.3.7` (Zed's GPUI, Apache-2.0
 
 Please report security issues privately using [GitHub Security Advisories](https://github.com/Spilveru/mergeon/security/advisories/new). See [`SECURITY.md`](SECURITY.md) for details.
 
+## Privacy
+
+Mergeon has no telemetry, analytics or Mergeon account. See [`PRIVACY.md`](PRIVACY.md) for what it stores on your computer and which services it connects to.
+
 ## Contributing
 
 Contributions, bug reports, and ideas are welcome! Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) before opening a pull request.
