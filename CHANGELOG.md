@@ -9,6 +9,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 - **Política de privacidad:** [`PRIVACY.md`](PRIVACY.md) explica qué guarda Mergeon en tu equipo, a qué servicios se conecta y cómo borrar tus datos.
 
+### Corregido
+
+- **«Restart» reinicia la aplicación al actualizar:** la versión nueva se instalaba, pero Mergeon seguía abierto con la anterior hasta cerrarlo a mano.
+
 ### Seguridad
 
 - **`zbus` actualizado en Linux:** corrige un bloqueo que podía dejar sin respuesta a los servicios que una aplicación ofrece por D-Bus; Mergeon los usa para los lectores de pantalla (RUSTSEC-2026-0752).

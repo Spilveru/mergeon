@@ -7,6 +7,7 @@ mod menus;
 mod palette;
 #[cfg(test)]
 mod palette_tests;
+mod restart;
 mod shell;
 mod shortcuts;
 mod test_mode;
@@ -185,10 +186,10 @@ fn main() {
         test_mode::install_ui_doubles(cx);
         mergeon_app::startup::trace("ui initialized");
 
-        let updater = Arc::new(AppUpdater::new(UpdaterConfig::for_current_process(
-            env!("CARGO_PKG_VERSION"),
-            is_packaged(),
-        )));
+        let (updater, quit_requests) = restart::build_updater(AppUpdater::builder(
+            UpdaterConfig::for_current_process(env!("CARGO_PKG_VERSION"), is_packaged()),
+        ));
+        let updater = Arc::new(updater);
         let mut options =
             BackendOptions::new().updater(Arc::new(AppUpdaterBridge::new(updater.clone())));
         // Perfil alternativo (desarrollo, capturas, pruebas manuales) sin tocar
@@ -214,6 +215,7 @@ fn main() {
         mergeon_app::startup::trace("backend ready");
         let model = AppModel::init(backend, events, cx);
         start_agents(&model, cx);
+        restart::restart_on_request(quit_requests, &model, cx);
 
         let pick_directory = test_mode::PickDirectoryAnswer::default();
         let window = match open_main_window(cx, pick_directory.clone()) {
