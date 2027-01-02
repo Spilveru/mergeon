@@ -9,6 +9,10 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 - **Política de privacidad:** [`PRIVACY.md`](PRIVACY.md) explica qué guarda Mergeon en tu equipo, a qué servicios se conecta y cómo borrar tus datos.
 
+### Corregido
+
+- **«Restart» reinicia la aplicación al actualizar:** la versión nueva se instalaba, pero Mergeon seguía abierto con la anterior hasta cerrarlo a mano.
+
 ## [0.24.0] — 2026-12-30
 
 ### Añadido
