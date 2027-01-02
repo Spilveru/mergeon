@@ -5,6 +5,8 @@ Los cambios notables de Mergeon se documentan en este archivo. El formato sigue
 
 ## [Sin publicar]
 
+## [0.24.1] — 2027-01-02
+
 ### Añadido
 
 - **Política de privacidad:** [`PRIVACY.md`](PRIVACY.md) explica qué guarda Mergeon en tu equipo, a qué servicios se conecta y cómo borrar tus datos.
